@@ -49,7 +49,7 @@ export function colorKeyBody() {
         sw('lsfo', 'Orange — LSFO tank or product (VLSFO sits with LSFO)'),
         sw('hsfo', 'Blue — HSFO tank or product')),
       group('Tank limits',
-        sw('over', 'Red — over net safe fill'),
+        sw('over', 'Red — over gross safe fill'),
         sw('under', 'Amber — under min circulation'),
         sw('monthend', 'Orange band — month-end gauge (Tank Projection)'))),
     h('div', { class: 'ck-col' },

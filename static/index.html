@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='3' width='12' height='11' rx='2' fill='%230b5cad'/%3E%3Crect x='4' y='8' width='8' height='4' fill='%23ffd24d'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/colors.css">
+  <link rel="stylesheet" href="/static/css/share.css">
 </head>
 <body>
   <header class="topbar">
@@ -17,6 +18,7 @@
       <button data-view="terms" title="Term contracts, paperwork to chase and unassigned documents (press 3)">Term Deals &amp; Open Docs <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
     </nav>
     <div class="spacer"></div>
+    <span class="pill share-pill hidden" id="share-pill"></span>
     <div class="backup">
       <span class="pill" id="backup-pill">Backup…</span>
       <button id="btn-backup" class="btn" title="Copy the database to OneDrive now (Ctrl+S)">Back Up Now</button>

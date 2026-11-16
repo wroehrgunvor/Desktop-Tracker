@@ -322,7 +322,7 @@ class UpgradeTest(IsolatedHome):
         self.assertEqual(db.pending_upgrades(conn), ["retired_fields", "document_types"])
         db.init_db(conn)
         self.check_upgraded(conn)
-        copies = list((path.parent / "PreUpgrade").glob("old_before_schema2_*.db"))
+        copies = list((path.parent / "PreUpgrade").glob(f"old_before_schema{db.SCHEMA_VERSION}_*.db"))
         self.assertEqual(len(copies), 1)
         self.assertFalse(list((path.parent / "PreUpgrade").glob("*.tmp")))
         before = sqlite3.connect(copies[0])

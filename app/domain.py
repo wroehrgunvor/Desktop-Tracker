@@ -148,7 +148,7 @@ def horizon(ds: Dataset, today: date, extra_days=LOOKAHEAD_DAYS) -> date:
 
 
 def limit_state(tank: dict, bal: float) -> str | None:
-    if bal > tank["net_safe_fill"] + 1e-6:
+    if bal > tank["gross_safe_fill"] + 1e-6:
         return "danger"
     if bal < tank["min_circ"] - 1e-6:
         return "warning"
@@ -214,7 +214,7 @@ def suggest_provisional_leg(ds: Dataset, m: dict, proj: Projection) -> dict | No
     day = parse_date(m["move_date"])
     net = pos["net"]
     if net > 0:
-        best = max(candidates, key=lambda t: t["net_safe_fill"] - proj.balance(day, t["id"]))
+        best = max(candidates, key=lambda t: t["gross_safe_fill"] - proj.balance(day, t["id"]))
     else:
         best = max(candidates, key=lambda t: proj.balance(day, t["id"]) - t["min_circ"])
     return {"tank_id": best["id"], "planned_bbl": round(net, 2)}
@@ -249,7 +249,7 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
                         "code": "tank_limit", "severity": "danger",
                         "title": f"{tank_id} over safe fill",
                         "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
-                                  f"{_fmt(bal - tank['net_safe_fill'])} over Net Safe Fill {_fmt(tank['net_safe_fill'])}",
+                                  f"{_fmt(bal - tank['gross_safe_fill'])} over Gross Safe Fill {_fmt(tank['gross_safe_fill'])}",
                     })
                 elif state == "warning":
                     warns.append({
@@ -477,7 +477,7 @@ def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
             if state:
                 first.setdefault(state, day.isoformat())
             if state == "danger":
-                excess = bal - t["net_safe_fill"]
+                excess = bal - t["gross_safe_fill"]
                 if worst is None or worst["kind"] != "danger" or excess > worst["excess"]:
                     worst = {"kind": "danger", "date": day.isoformat(), "bbl": bal, "excess": excess}
             elif state == "warning" and (worst is None or worst["kind"] == "warning"):
@@ -489,8 +489,8 @@ def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
         out.append({
             **t,
             "current_bbl": current,
-            "pct_net": current / t["net_safe_fill"] * 100 if t["net_safe_fill"] else 0,
-            "ullage_bbl": t["net_safe_fill"] - current,
+            "pct_net": current / t["gross_safe_fill"] * 100 if t["gross_safe_fill"] else 0,
+            "ullage_bbl": t["gross_safe_fill"] - current,
             "worst_breach": worst,
             "lookahead_days": LOOKAHEAD_DAYS,
         })

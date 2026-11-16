@@ -17,7 +17,8 @@ from .constants import (
 log = logging.getLogger("tracker.db")
 
 # 2: IOR file # and demurrage retired from movements; inspector update / final report document types.
-SCHEMA_VERSION = 2
+# 3: movements.updated_by (who last changed it, once the tracker is shared with a second PC).
+SCHEMA_VERSION = 3
 _active_path: Path | None = None
 
 
@@ -83,7 +84,8 @@ CREATE TABLE IF NOT EXISTS movements (
     notes TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime'))
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_movements_date ON movements (move_date);
 
@@ -165,6 +167,8 @@ def pending_upgrades(conn) -> list[str]:
     columns = {r[1] for r in conn.execute("PRAGMA table_info(movements)")}
     if columns & set(RETIRED_MOVEMENT_FIELDS):
         steps.append("retired_fields")
+    if "updated_by" not in columns:
+        steps.append("updated_by")
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'").fetchone()
     if row and not all("'" + t.replace("'", "''") + "'" in row[0] for t in DOC_TYPES):
         steps.append("document_types")
@@ -232,6 +236,8 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     try:
         if "retired_fields" in steps:
             _retire_movement_fields(conn)
+        if "updated_by" in steps:
+            conn.execute("ALTER TABLE movements ADD COLUMN updated_by TEXT")
         if "document_types" in steps:
             _rebuild_documents(conn)
         conn.commit()

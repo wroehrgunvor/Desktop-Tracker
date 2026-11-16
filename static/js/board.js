@@ -5,6 +5,7 @@ import {
   toast, debounce, options, addDays, parseISO, iso,
 } from './util.js';
 import { openDrawer } from './drawer.js';
+import { isConflict, resolveConflict, withWas } from './share.js';
 import { colorKey, typeChip, locClass, gradeWord, openFields } from './colorkey.js';
 
 const root = () => document.getElementById('view-board');
@@ -68,8 +69,8 @@ function renderStrip() {
   const today = state.board?.today;
   setChildren(els.strip, ...tanks.map((t) => {
     const pct = Math.max(0, Math.min(100, t.pct_net));
-    const circPct = (t.min_circ / t.net_safe_fill) * 100;
-    const over = t.current_bbl > t.net_safe_fill;
+    const circPct = (t.min_circ / t.gross_safe_fill) * 100;
+    const over = t.current_bbl > t.gross_safe_fill;
     const under = t.current_bbl < t.min_circ;
     const b = t.worst_breach;
     let outlook;
@@ -85,7 +86,7 @@ function renderStrip() {
     const active = state.filters.tank === t.id;
     return h('div', {
       class: `tank-card ${active ? 'active' : ''} ${b ? b.kind : ''}`,
-      title: `Net safe fill ${fmtNum(t.net_safe_fill)} · Gross ${fmtNum(t.gross_safe_fill)} · Min circulation ${fmtNum(t.min_circ)}\n` +
+      title: `Gross safe fill ${fmtNum(t.gross_safe_fill)} · Net ${fmtNum(t.net_safe_fill)} · Min circulation ${fmtNum(t.min_circ)}\n` +
         `Rates: in ${fmtNum(t.rate_in)}/hr · out ${fmtNum(t.rate_out)}/hr · strip ${fmtNum(t.rate_strip)}/hr\n\n` +
         (active ? 'Click to show all tanks again' : 'Click to show only movements touching this tank'),
       onclick: () => { state.filters.tank = active ? '' : t.id; applyFilters(); },
@@ -102,7 +103,7 @@ function renderStrip() {
         over
           ? h('span', { class: 'over' }, `Over by ${fmtNum(-t.ullage_bbl)}`)
           : h('span', {}, 'Room ', h('b', {}, fmtNum(t.ullage_bbl))),
-        h('span', {}, `Safe fill ${fmtNum(t.net_safe_fill)}`)),
+        h('span', {}, `Safe fill ${fmtNum(t.gross_safe_fill)}`)),
       outlook);
   }));
 }
@@ -302,8 +303,16 @@ function editable(m, field, cls, placeholder) {
       if (done) return;
       done = true;
       if (save && input.value.trim() !== (m[field] || '')) {
+        const body = { [field]: input.value };
         try {
-          await put(`/movements/${m.id}`, { [field]: input.value });
+          try {
+            await put(`/movements/${m.id}`, withWas(body, m));
+          } catch (err) {
+            if (!isConflict(err)) throw err;
+            // The other person changed this field first: show both values and let the user pick.
+            if (await resolveConflict(err) === 'mine') await put(`/movements/${m.id}`, body);
+          }
+          el.classList.remove('editing'); // lets a refresh that was waiting for this edit go ahead
           await refreshBoard();
           return;
         } catch (err) { toast(err.message, { kind: 'error' }); }
@@ -358,9 +367,9 @@ function dayRow(date, count, touched) {
         // balances that moved that day stand out; untouched tanks stay quiet
         class: `num tank eod ${b?.state || ''} ${touched?.has(t.id) ? 'changed' : ''}`,
         title: b ? `${t.id} end of ${fmtDay(date)}: ${fmtNum(b.bbl, 2)} bbl` +
-          (b.state === 'danger' ? `\n${fmtNum(b.bbl - t.net_safe_fill)} over net safe fill ${fmtNum(t.net_safe_fill)}`
+          (b.state === 'danger' ? `\n${fmtNum(b.bbl - t.gross_safe_fill)} over gross safe fill ${fmtNum(t.gross_safe_fill)}`
             : b.state === 'warning' ? `\n${fmtNum(t.min_circ - b.bbl)} under min circulation ${fmtNum(t.min_circ)}`
-            : `\nRoom to safe fill: ${fmtNum(t.net_safe_fill - b.bbl)}`) : '',
+            : `\nRoom to safe fill: ${fmtNum(t.gross_safe_fill - b.bbl)}`) : '',
       }, b ? fmtNum(b.bbl) : '');
     }),
     h('td', { colspan: 2 }));
@@ -400,7 +409,7 @@ export function renderTable() {
     h('th', {}, 'T4 # / Linkage'),
     tanks.map((t) => h('th', {
       class: `num tank ${f.tank === t.id ? 'active' : ''}`,
-      title: `${t.id} · ${t.grade} · net safe fill ${fmtNum(t.net_safe_fill)}`,
+      title: `${t.id} · ${t.grade} · gross safe fill ${fmtNum(t.gross_safe_fill)}`,
     }, t.id, h('div', { class: `th-grade grade-text-${t.grade}` }, t.grade))),
     h('th', { title: 'Linked documents' }, 'Docs'), h('th', {}, 'Needs attention')));
 

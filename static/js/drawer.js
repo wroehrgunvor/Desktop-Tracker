@@ -1,18 +1,77 @@
 import { api, post, put, del, upload } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber } from './util.js';
 import { confirmDialog } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass } from './colorkey.js';
+import { isConflict, resolveConflict, withWas, isRemote, openDocumentHere } from './share.js';
 
 const drawerEl = () => document.getElementById('drawer');
 let current = null;
 let loadSeq = 0;
+let saving = 0;      // saves on their way to the tracker
+let saveCount = 0;   // saves sent so far; a reload that started before one of them is out of date
+let staleBy = null;  // who changed this movement while the user was typing in it
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
 
 export function initDrawer() {
   on('restored', () => { if (state.drawerId) openDrawer(state.drawerId); });
+  // The other person changed something (share.js follows the tracker's change feed).
+  on('remote-change', ({ ids, deleted, by }) => {
+    if (!current || !ids.has(current.id)) return;
+    if (deleted.has(current.id)) {
+      const code = current.move_code;
+      closeDrawer();
+      toast(`${by || 'Someone else'} deleted ${code}`, { kind: 'warn', timeout: 8000 });
+      return;
+    }
+    if (isTypingInDrawer()) {
+      // Never replace a field under the cursor: say so, and catch up when the user leaves the field.
+      staleBy = by || 'Someone else';
+      showStaleNote();
+    } else {
+      reloadQuietly();
+    }
+  });
+  drawerEl().addEventListener('focusout', () => setTimeout(() => {
+    if (staleBy && !saving && !isTypingInDrawer()) reloadQuietly();
+  }, 150));
+}
+
+function isTypingInDrawer() {
+  const a = document.activeElement;
+  return !!a && drawerEl().contains(a)
+    && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && !['checkbox', 'radio', 'file'].includes(a.type)));
+}
+
+function staleNote() {
+  return h('div', { class: 'stale-note' },
+    h('span', { class: 'grow' }, h('b', {}, staleBy), ' changed this movement while you were typing. It refreshes when you leave the field.'),
+    h('button', { class: 'btn xs', onclick: reloadQuietly }, 'Refresh now'));
+}
+
+function showStaleNote() {
+  const el = drawerEl();
+  el.querySelector('.stale-note')?.remove();
+  el.querySelector('.drawer-head')?.after(staleNote());
+}
+
+/** Fetch the open movement again without disturbing the scroll position or the focused field. */
+async function reloadQuietly() {
+  if (!current || saving) return;
+  const id = current.id;
+  const mark = saveCount;
+  const mySeq = ++loadSeq;
+  try {
+    const detail = await api(`/movements/${id}`);
+    if (mySeq !== loadSeq || mark !== saveCount || state.drawerId !== id) return;
+    current = detail;
+    staleBy = null;
+    render();
+  } catch (err) {
+    if (err.status === 404 && state.drawerId === id) { closeDrawer(); toast('This movement was deleted', { kind: 'warn' }); }
+  }
 }
 
 export async function openDrawer(id) {
@@ -25,6 +84,7 @@ export async function openDrawer(id) {
     const detail = await api(`/movements/${id}`);
     if (mySeq !== loadSeq) return;
     current = detail;
+    staleBy = null;
     render();
   } catch (err) {
     toast(err.message, { kind: 'error' });
@@ -35,6 +95,7 @@ export async function openDrawer(id) {
 export function closeDrawer() {
   state.drawerId = null;
   current = null;
+  staleBy = null;
   const el = drawerEl();
   el.classList.remove('open');
   el.setAttribute('aria-hidden', 'true');
@@ -44,17 +105,41 @@ export function isDrawerOpen() {
   return !!state.drawerId;
 }
 
+/** The record a PUT edits, as this window last saw it (sent along so the tracker can spot a clash). */
+function editedRecord(path) {
+  const [, kind, id] = /^\/(movements|deals|tank-legs)\/(\d+)$/.exec(path) || [];
+  if (!kind || !current) return null;
+  if (kind === 'movements') return current.id === Number(id) ? current : null;
+  return (kind === 'deals' ? current.deals : current.tank_legs).find((x) => x.id === Number(id)) || null;
+}
+
 async function save(path, body, method = 'PUT') {
+  const send = (b) => { saveCount += 1; return api(path, { method, body: b }); };
+  let detail = null;
+  saving += 1;
   try {
-    current = await api(path, { method, body });
-    render();
-    refreshBoardSoon();
-    return true;
+    try {
+      detail = await send(method === 'PUT' ? withWas(body, editedRecord(path)) : body);
+    } catch (err) {
+      if (!isConflict(err)) throw err;
+      // The other person changed the same field first: show both values and let the user pick.
+      if (await resolveConflict(err) === 'mine') detail = await send(body);
+    }
   } catch (err) {
     toast(err.message, { kind: 'error' });
     render();
     return false;
+  } finally {
+    saving -= 1;
   }
+  if (!detail) { await reloadQuietly(); return false; } // kept the other person's value
+  if (state.drawerId === detail.id) {
+    current = detail;
+    staleBy = null;
+    render();
+  }
+  refreshBoardSoon();
+  return true;
 }
 
 // ---------------------------------------------------------------- inputs
@@ -105,13 +190,13 @@ function render() {
   const focusKey = active && el.contains(active) ? active.dataset?.key : null;
   const scrollTop = el.querySelector('.drawer-body')?.scrollTop ?? 0;
 
-  el.replaceChildren(renderHead(), h('div', { class: 'drawer-body' },
+  el.replaceChildren(...[renderHead(), staleBy ? staleNote() : null, h('div', { class: 'drawer-body' },
     renderWarnings(),
     renderFields(),
     renderDeals(),
     renderTankLegs(),
     renderChecklist(),
-    renderDocuments()));
+    renderDocuments())].filter(Boolean));
 
   const body = el.querySelector('.drawer-body');
   body.scrollTop = scrollTop;
@@ -124,7 +209,7 @@ function render() {
 async function setStage(stage) {
   if (!current || stage === current.stage) return;
   const ok = await save(`/movements/${current.id}`, { stage });
-  if (ok && current.stage_gaps.length) {
+  if (ok && current?.stage_gaps.length) {
     toast(`Marked ${stage} — still to do: ${current.stage_gaps.map((g) => g.split(': ')[1]).join(', ')}`, { kind: 'warn', timeout: 7000 });
   }
 }
@@ -175,7 +260,10 @@ function renderHead() {
       m.window_start ? h('span', {}, `window ${fmtWindow(m.window_start, m.window_end)}`) : null,
       typeChip(m.movement_type),
       h('span', { class: `tag ${locClass(m.location)}` }, m.location),
-      m.is_potential ? h('span', { class: 'pill potential' }, 'potential — not yet firm') : null),
+      m.is_potential ? h('span', { class: 'pill potential' }, 'potential — not yet firm') : null,
+      m.updated_by
+        ? h('span', { class: 'changed-by', title: 'Who last changed this movement, its deal legs or its tank legs' }, `changed ${fmtDateTime(m.updated_at)} by ${m.updated_by}`)
+        : null),
     lines.length > 1 ? h('div', { class: 'more-lines' }, lines.slice(1).join('\n')) : null,
     stepper,
     nextStepHints(m));
@@ -334,7 +422,7 @@ function renderTankLegs() {
         l.outturn_pct == null ? '' : h('span', { style: { color: l.outturn_pct < 0 ? 'var(--danger)' : 'var(--ok)' } }, `${l.outturn_pct > 0 ? '+' : ''}${l.outturn_pct.toFixed(2)}%`)),
       h('td', {
         class: `computed num bal ${ctx.state || ''}`,
-        title: ctx.state === 'danger' ? 'Over net safe fill at the end of the movement date'
+        title: ctx.state === 'danger' ? 'Over gross safe fill at the end of the movement date'
           : ctx.state === 'warning' ? 'Below min circulation at the end of the movement date'
           : 'Tank balance at the end of the movement date',
       }, fmtNum(ctx.eod_bbl)),
@@ -416,7 +504,7 @@ function renderDocuments() {
       ? h('button', { class: 'btn xs', title: 'Read this email again and choose what to apply to the movement', onclick: () => readDocument(d.id) }, 'Read')
       : null,
     h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
-    h('button', { class: 'btn xs', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
+    h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
       class: 'btn xs', title: 'Move to Unassigned Dropzone',
       onclick: async () => { await put(`/documents/${d.id}`, { movement_id: null }); await openDrawer(m.id); refreshBoardSoon(); },
@@ -428,6 +516,7 @@ function renderDocuments() {
 }
 
 export async function openDoc(id) {
+  if (isRemote()) { openDocumentHere(id); return; } // on another PC the file comes to that PC's browser
   try { await post(`/documents/${id}/open`); } catch (err) { toast(err.message, { kind: 'error' }); }
 }
 

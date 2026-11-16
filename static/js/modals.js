@@ -1,6 +1,6 @@
 import { get, post, put } from './api.js';
-import { state, refreshBoard, emit } from './state.js';
-import { h, options, toast, fmtDateTime, fmtNum } from './util.js';
+import { state, refreshBoard, emit, loadMeta } from './state.js';
+import { h, options, toast, fmtDateTime, fmtNum, parseNumber } from './util.js';
 
 let openStack = [];
 
@@ -114,7 +114,7 @@ export function helpModal() {
         swatch('lsfo', 'Orange — LSFO tank or product'),
         swatch('hsfo', 'Blue — HSFO tank or product'),
         swatch('eod', 'Grey day row — tank balance at the end of that day'),
-        swatch('over', 'Red — over net safe fill'),
+        swatch('over', 'Red — over gross safe fill'),
         swatch('under', 'Amber — under min circulation'),
         h('div', { class: 'help-text small muted' }, 'Movement type, location and stage colours: see "Colour key" above the schedule.'),
         h('h4', {}, 'Stages'),
@@ -145,7 +145,12 @@ export function helpModal() {
         key('?', 'This help'),
         h('h4', {}, 'Backups'),
         h('div', { class: 'help-text' }, 'The database lives on this PC. A copy goes to OneDrive about a minute after your last edit and when you close the window; ',
-          'the pill in the top bar shows the last successful backup.'))),
+          'the pill in the top bar shows the last successful backup.'),
+        h('h4', {}, 'Two operators'),
+        h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open the tracker from their own PC with a passcode. ',
+          'Their changes appear here within a few seconds and the row flashes blue; an open movement shows who changed it last. ',
+          'If you both change the same field, the second save shows both values and asks which to keep. ',
+          'Restore and Settings stay on the PC that holds the database.'))),
     actions: [{ label: 'Close', primary: true }],
   });
 }
@@ -187,8 +192,132 @@ export async function restoreModal() {
 
 // ---------------------------------------------------------------- settings
 
+/** How to restart, which differs while sharing: closing the window alone leaves the tracker running. */
+function restartHow(s) {
+  return s.sharing_now
+    ? 'use "Quit tracker" below, then open the tracker again'
+    : 'close this window and open the tracker again';
+}
+
+async function quitTracker() {
+  const ok = await confirmDialog(
+    'Quit the tracker on this PC? The other PC is disconnected until you open the tracker again. A backup is written to OneDrive on the way out.',
+    { okLabel: 'Quit tracker', danger: true });
+  if (!ok) return;
+  await post('/host/stop');
+  document.body.replaceChildren(h('div', { class: 'empty' },
+    h('div', { style: { fontSize: '17px', fontWeight: '700', marginBottom: '6px' } }, 'The tracker has stopped'),
+    'You can close this window. Open the tracker again from its shortcut when you need it.'));
+}
+
+/** Settings → "Share with another PC". Only the host PC ever sees this. */
+function sharingSection(s) {
+  const f = {
+    host_enabled: h('input', { type: 'checkbox', checked: s.host_enabled }),
+    host_user_name: h('input', { type: 'text', maxlength: 40, value: s.host_user_name, placeholder: 'e.g. Will' }),
+    host_passcode: h('input', {
+      type: 'text', autocomplete: 'off', spellcheck: 'false',
+      placeholder: s.host_passcode_set ? 'already set — type a new one to change it' : `at least ${s.passcode_min} characters`,
+    }),
+    host_port: h('input', { type: 'number', min: 1024, max: 65535, value: s.host_port }),
+  };
+  const address = s.host_addresses.by_name;
+  const copy = h('button', {
+    class: 'btn xs',
+    onclick: async () => {
+      try { await navigator.clipboard.writeText(address); toast('Address copied'); } catch { toast(`Copy it by hand: ${address}`, { kind: 'warn' }); }
+    },
+  }, 'Copy');
+  const status = s.share_error
+    ? h('div', { class: 'note warn' }, h('b', {}, 'Sharing did not start. '), s.share_error, ' Choose another port, save, and restart.')
+    : s.sharing_now
+      ? h('div', { class: 'note ok' },
+          h('b', {}, 'Sharing is on. '), 'On the other PC, open this address in Edge or Chrome and sign in with the passcode:',
+          h('div', { class: 'address' }, h('span', { class: 'mono' }, address), copy),
+          s.host_addresses.by_ip.length
+            ? h('div', { class: 'small', style: { marginTop: '4px' } }, 'If the name is not found (for example over VPN), try ', s.host_addresses.by_ip.join(' or '))
+            : null)
+      : s.host_enabled
+        ? h('div', { class: 'note' }, 'Once the tracker has been restarted, the other PC opens ',
+            h('span', { class: 'mono', style: { fontWeight: '700' } }, address), ' in Edge or Chrome and signs in with the passcode.')
+        : null;
+  const el = h('div', { class: 'share-box' },
+    h('h4', {}, 'Share with another PC'),
+    h('div', { class: 'lead' },
+      'Lets a second operator open this tracker from their own PC and edit at the same time. The database stays on this PC; ',
+      'their PC only shows it. This PC has to be on, awake and on the company network (or VPN) for them to connect. ',
+      'While sharing is on, the tracker keeps running after you close the window, so they stay connected.'),
+    h('label', { class: 'check-label' }, f.host_enabled, 'Share this tracker on the company network'),
+    h('div', { class: 'form-grid' },
+      h('div', { class: 'f' }, h('label', {}, 'Your name'), f.host_user_name),
+      h('div', { class: 'f span2' }, h('label', {}, 'Passcode for the other PC'), f.host_passcode),
+      h('div', { class: 'f' }, h('label', { title: 'Only change this if sharing reports the port is already in use' }, 'Port'), f.host_port)),
+    h('div', { class: 'small muted', style: { marginTop: '6px' } },
+      'Names are shown next to changes ("changed 14:05 by …"). Give the passcode to the other operator by phone or in person. ',
+      'Changing it signs the other PC out. The connection is protected by the passcode but is not encrypted, so keep it to the company network or VPN.'),
+    status,
+    s.sharing_now
+      ? h('div', { class: 'quit-row' },
+          h('button', { class: 'btn danger', onclick: () => quitTracker().catch((e) => toast(e.message, { kind: 'error' })) }, 'Quit tracker'),
+          h('span', { class: 'small muted' }, 'Stops the tracker on this PC and disconnects the other PC. Closing the window does not.'))
+      : null);
+  const values = () => {
+    const out = {
+      host_enabled: f.host_enabled.checked,
+      host_user_name: f.host_user_name.value,
+      host_port: Number(f.host_port.value),
+    };
+    if (f.host_passcode.value.trim()) out.host_passcode = f.host_passcode.value.trim();
+    return out;
+  };
+  return { el, values };
+}
+
+const TANK_FIELDS = [
+  ['gross_safe_fill', 'Gross safe fill', 'The limit the tracker warns against (red when a balance goes over it)'],
+  ['net_safe_fill', 'Net safe fill', 'Kept for reference; shown when you hover over a tank card'],
+  ['min_circ', 'Min circulation', 'Amber when a balance drops below it'],
+  ['rate_in', 'Rate in /hr', ''],
+  ['rate_out', 'Rate out /hr', ''],
+  ['rate_strip', 'Strip /hr', ''],
+];
+
+/** Settings → "Tanks": what each tank holds and its limits. Returns the rows that were changed. */
+function tanksSection() {
+  const rows = state.meta.tanks.map((t) => {
+    const grade = h('select', {}, options(['LSFO', 'HSFO'], t.grade));
+    const inputs = Object.fromEntries(TANK_FIELDS.map(([key]) =>
+      [key, h('input', { type: 'text', class: 'num', value: t[key] == null ? '' : fmtNum(t[key], Number.isInteger(t[key]) ? 0 : 2) })]));
+    return { t, grade, inputs };
+  });
+  const el = h('div', { class: 'share-box' },
+    h('h4', {}, 'Tanks'),
+    h('div', { class: 'lead' },
+      'Change what a tank holds or its limits. A new grade or limit applies to the whole schedule, past days included. ',
+      'To correct how much is ', h('b', {}, 'in'), ' a tank, enter a gauge on the Tank Projection tab instead.'),
+    h('table', { class: 'sub tank-settings' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'Tank'), h('th', {}, 'Holds'),
+        TANK_FIELDS.map(([, label, tip]) => h('th', { class: 'num', title: tip }, label)))),
+      h('tbody', {}, rows.map((r) => h('tr', {},
+        h('td', {}, h('b', {}, r.t.id)), h('td', {}, r.grade),
+        TANK_FIELDS.map(([key]) => h('td', {}, r.inputs[key])))))));
+  /** [{ id, body }] for the tanks that differ from what is stored; throws on something that is not a number. */
+  const changes = () => rows.map((r) => {
+    const body = {};
+    if (r.grade.value !== r.t.grade) body.grade = r.grade.value;
+    for (const [key, label] of TANK_FIELDS) {
+      const n = parseNumber(r.inputs[key].value);
+      if (Number.isNaN(n)) throw new Error(`Tank ${r.t.id}: ${label} is not a number`);
+      if (n !== (r.t[key] ?? null)) body[key] = n;
+    }
+    return { id: r.t.id, body };
+  }).filter((c) => Object.keys(c.body).length);
+  return { el, changes };
+}
+
 export async function settingsModal() {
   const s = await get('/settings');
+  const tanks = tanksSection();
   const f = {
     db_path: h('input', { type: 'text', value: s.db_path }),
     cloud_root: h('input', { type: 'text', value: s.cloud_root }),
@@ -196,8 +325,14 @@ export async function settingsModal() {
     backup_retention_days: h('input', { type: 'number', min: 1, max: 365, value: s.backup_retention_days }),
     paperwork_since: h('input', { type: 'date', value: s.paperwork_since }),
   };
+  // A tracker that has not been restarted since sharing was added does not know these settings yet.
+  const share = s.host_addresses ? sharingSection(s) : null;
+  const reasons = s.restart_reasons || (s.restart_required ? ['use the new database path'] : []);
   const body = h('div', {},
-    s.restart_required ? h('div', { class: 'note warn' }, `Database path changed — restart the app to switch. Running on ${s.active_db_path}`) : null,
+    reasons.length
+      ? h('div', { class: 'note warn' }, h('b', {}, `Restart needed to ${reasons.join(' and ')}: `), `${restartHow(s)}.`,
+          reasons.includes('use the new database path') ? ` Running on ${s.active_db_path}` : '')
+      : null,
     h('div', { class: 'form-grid' },
       h('div', { class: 'f span4' }, h('label', {}, 'Live database (local disk only)'), f.db_path),
       h('div', { class: 'f span4' }, h('label', {}, 'Cloud sync root (OneDrive)'), f.cloud_root,
@@ -206,6 +341,8 @@ export async function settingsModal() {
       h('div', { class: 'f' }, h('label', {}, 'Keep daily backups (days)'), f.backup_retention_days),
       h('div', { class: 'f span2' }, h('label', {}, 'Track open paperwork from'), f.paperwork_since),
     ),
+    tanks.el,
+    share?.el,
     h('div', { class: 'small muted', style: { marginTop: '10px' } }, 'Settings file: ', s.app_home, '\\settings.json'));
   openModal({
     title: 'Settings',
@@ -215,14 +352,28 @@ export async function settingsModal() {
       { label: 'Cancel' },
       {
         label: 'Save', primary: true, run: async () => {
+          const tankChanges = tanks.changes(); // checked before anything is saved
+          const regraded = tankChanges.filter((c) => c.body.grade);
+          if (regraded.length) {
+            const ok = await confirmDialog(
+              `Change ${regraded.map((c) => `${c.id} to ${c.body.grade}`).join(' and ')}? `
+              + 'The tank shows under the new grade on every day of the schedule, including past movements. What is in the tank is not changed.',
+              { okLabel: 'Change grade' });
+            if (!ok) return true; // stay in Settings
+          }
+          for (const c of tankChanges) await put(`/tanks/${encodeURIComponent(c.id)}`, c.body);
+          if (tankChanges.length) await loadMeta();
           const r = await put('/settings', {
             db_path: f.db_path.value,
             cloud_root: f.cloud_root.value,
             backup_debounce_s: Number(f.backup_debounce_s.value),
             backup_retention_days: Number(f.backup_retention_days.value),
             paperwork_since: f.paperwork_since.value,
+            ...(share ? share.values() : {}),
           });
-          toast(r.restart_required ? 'Saved. Restart the app to use the new database path.' : 'Settings saved');
+          const todo = r.restart_reasons || (r.restart_required ? ['use the new database path'] : []);
+          toast(todo.length ? `Saved. To ${todo.join(' and ')}, ${restartHow(r)}.` : 'Settings saved',
+            { timeout: todo.length ? 12000 : 4500 });
           await refreshBoard();
         },
       },

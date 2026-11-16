@@ -21,7 +21,7 @@
   --c-hsfo-line: #0a8fc4;
   --c-othergrade: #b9a58c;
 
-  /* tank limits — sheet: balance over net safe fill turns red; amber for min circulation is the tracker's own */
+  /* tank limits — sheet: balance over gross safe fill turns red; amber for min circulation is the tracker's own */
   --c-over: #c0262d;
   --c-over-fill: #f9cfd0;
   --c-over-ink: #9d151b;
@@ -114,7 +114,7 @@ table.grid.ledger th.total:last-child { border-bottom: 3px solid var(--c-hsfo); 
 .mini:has(.grade-LSFO) { border-top: 3px solid var(--c-lsfo); }
 .mini:has(.grade-HSFO) { border-top: 3px solid var(--c-hsfo); }
 
-/* ---------- tank limits: red over net safe fill, amber under min circulation ---------- */
+/* ---------- tank limits: red over gross safe fill, amber under min circulation ---------- */
 table.grid tbody tr.day-row td.eod.danger { background: var(--c-over-fill); color: var(--c-over-ink); }
 table.grid tbody tr.day-row td.eod.warning { background: var(--c-under-fill); color: var(--c-under-ink); }
 td.bal.warning, table.grid tbody tr:hover td.bal.warning { background: var(--c-under-fill); color: var(--c-under-ink); }

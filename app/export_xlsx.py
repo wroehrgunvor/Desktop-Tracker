@@ -196,7 +196,7 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     info["A4"] = "Source"
     info["B4"] = "Edit data in the Ops Tracker app; changes made in this file are not imported back."
     info["A5"] = "Colours"
-    info["B5"] = "Yellow tank cell = planned (no actual yet). Red balance = over Net Safe Fill. Amber = under Min Circ."
+    info["B5"] = "Yellow tank cell = planned (no actual yet). Red balance = over Gross Safe Fill. Amber = under Min Circ."
     info.column_dimensions["A"].width = 14
     info.column_dimensions["B"].width = 100
 

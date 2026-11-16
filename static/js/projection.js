@@ -95,9 +95,9 @@ function renderTankCharts() {
 
   const cards = data.tanks.map((t, k) => {
     const vals = days.map((d) => d.balances[t.id]);
-    const yMax = Math.max(t.net_safe_fill * 1.18, ...vals.map((v) => v * 1.06));
+    const yMax = Math.max(t.gross_safe_fill * 1.18, ...vals.map((v) => v * 1.06));
     const y = (v) => M.t + (yb - M.t) * (1 - Math.max(0, v) / yMax);
-    const yNet = y(t.net_safe_fill), yMin = y(t.min_circ);
+    const yNet = y(t.gross_safe_fill), yMin = y(t.min_circ);
     const color = t.grade === 'HSFO' ? '#0a8fc4' : '#d48a00';
     const g = svg('svg', { class: 'mini-chart', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none' });
 
@@ -108,7 +108,7 @@ function renderTankCharts() {
     g.append(svg('line', { x1: x0, x2: x1, y1: yNet, y2: yNet, stroke: '#c0262d', 'stroke-width': 1.2, 'stroke-dasharray': '5 3' }));
     g.append(svg('line', { x1: x0, x2: x1, y1: yMin, y2: yMin, stroke: '#a85d00', 'stroke-width': 1, 'stroke-dasharray': '2 3' }));
     g.append(svg('line', { x1: x0, x2: x1, y1: yb, y2: yb, stroke: '#c9cfd8' }));
-    g.append(svg('text', { x: x0 + 4, y: yNet - 4, class: 'lim over' }, `Safe fill ${fmtNum(t.net_safe_fill)}`));
+    g.append(svg('text', { x: x0 + 4, y: yNet - 4, class: 'lim over' }, `Safe fill ${fmtNum(t.gross_safe_fill)}`));
     if (yb - yMin > 3) g.append(svg('text', { x: x0 + 4, y: yMin - 3, class: 'lim under' }, `Min circ ${fmtNum(t.min_circ)}`));
 
     if (ti >= 0) {
@@ -151,7 +151,7 @@ function renderTankCharts() {
         h('div', { class: 'r' }, h('span', {}, 'End of day'), h('b', {}, `${fmtNum(v)} bbl`)),
         h('div', { class: 'r' },
           h('span', {}, st === 'danger' ? 'Over safe fill by' : st === 'warning' ? 'Under min circ by' : 'Room to safe fill'),
-          h('b', { class: st || '' }, fmtNum(st === 'danger' ? v - t.net_safe_fill : st === 'warning' ? t.min_circ - v : t.net_safe_fill - v))),
+          h('b', { class: st || '' }, fmtNum(st === 'danger' ? v - t.gross_safe_fill : st === 'warning' ? t.min_circ - v : t.gross_safe_fill - v))),
         d.moves.length ? h('div', { class: 'tip-moves' }, d.moves.slice(0, 4).map((m) => h('div', {}, (m.description || m.code).split('\n')[0].slice(0, 60)))) : null);
       tip.classList.remove('hidden');
       const host = els.chart.getBoundingClientRect();
@@ -178,7 +178,7 @@ function renderTankCharts() {
 
   const legend = h('div', { class: 'chart-legend' },
     h('span', {}, h('span', { class: 'sw box', style: { background: '#f1f8f3', borderColor: '#b9d9c1' } }), 'safe operating range'),
-    h('span', {}, h('span', { class: 'sw box', style: { background: '#fdecec', borderColor: '#eab5b5' } }), 'above net safe fill'),
+    h('span', {}, h('span', { class: 'sw box', style: { background: '#fdecec', borderColor: '#eab5b5' } }), 'above gross safe fill'),
     h('span', {}, h('span', { class: 'sw box', style: { background: '#fff4dc', borderColor: '#e6cf9a' } }), 'below min circulation'),
     h('span', { class: 'muted' }, '○ month-end gauge'),
     h('span', { class: 'muted' }, 'Hover a chart for the daily figure'),
@@ -186,7 +186,7 @@ function renderTankCharts() {
   setChildren(els.chart, legend, h('div', { class: 'tank-charts' }, cards), tip);
 }
 
-/** All series on one chart: grade totals in bbl, or every tank as % of its net safe fill. */
+/** All series on one chart: grade totals in bbl, or every tank as % of its gross safe fill. */
 function renderCombinedChart() {
   const days = data.days;
   const tanks = data.tanks;
@@ -206,16 +206,16 @@ function renderCombinedChart() {
       { name: 'HSFO', color: '#0a8fc4', tipColor: '#7fd3f5', values: days.map((d) => d.hsfo) },
     ];
     limits = [
-      { name: 'LSFO combined safe fill', color: '#d48a00', v: sumBy('LSFO', 'net_safe_fill') },
-      { name: 'HSFO combined safe fill', color: '#0a8fc4', v: sumBy('HSFO', 'net_safe_fill') },
+      { name: 'LSFO combined safe fill', color: '#d48a00', v: sumBy('LSFO', 'gross_safe_fill') },
+      { name: 'HSFO combined safe fill', color: '#0a8fc4', v: sumBy('HSFO', 'gross_safe_fill') },
     ];
     yFmt = (v) => fmtNum(v);
   } else {
     series = tanks.map((t, i) => ({
       name: t.id, color: TANK_COLORS[i % TANK_COLORS.length], tipColor: '#fff',
-      values: days.map((d) => (d.balances[t.id] / t.net_safe_fill) * 100),
+      values: days.map((d) => (d.balances[t.id] / t.gross_safe_fill) * 100),
     }));
-    limits = [{ name: 'Net safe fill (100%)', color: '#c0262d', v: 100 }];
+    limits = [{ name: 'Gross safe fill (100%)', color: '#c0262d', v: 100 }];
     yFmt = (v) => `${fmtNum(v)}%`;
   }
   const yMin = Math.min(0, ...series.flatMap((s) => s.values));
@@ -289,7 +289,7 @@ function renderGrid(gauges) {
   const tanks = data.tanks;
   const head = h('thead', {}, h('tr', {},
     h('th', {}, 'Date'), h('th', {}, 'Movements'),
-    tanks.map((t) => h('th', { class: 'num', title: `Net safe fill ${fmtNum(t.net_safe_fill)} · min circulation ${fmtNum(t.min_circ)}` },
+    tanks.map((t) => h('th', { class: 'num', title: `Gross safe fill ${fmtNum(t.gross_safe_fill)} · min circulation ${fmtNum(t.min_circ)}` },
       t.id, h('div', { class: `th-grade grade-text-${t.grade}` }, t.grade))),
     h('th', { class: 'num total' }, 'LSFO', h('div', { class: 'th-grade' }, 'total')),
     h('th', { class: 'num total' }, 'HSFO', h('div', { class: 'th-grade' }, 'total'))));
@@ -321,7 +321,7 @@ function renderGrid(gauges) {
         return h('td', {
           class: `num bal ${st || ''}`,
           title: gg ? `Gauged ${fmtNum(gg.gauged_bbl, 2)}\nBook ${fmtNum(gg.prior_book_bbl, 2)}\nVariance ${fmtSigned(gg.variance_bbl, 2)}`
-            : st === 'danger' ? `${fmtNum(d.balances[t.id] - t.net_safe_fill)} over net safe fill`
+            : st === 'danger' ? `${fmtNum(d.balances[t.id] - t.gross_safe_fill)} over gross safe fill`
             : st === 'warning' ? `${fmtNum(t.min_circ - d.balances[t.id])} under min circulation` : '',
         },
           Math.abs(delta) >= 0.5 ? h('span', { class: `delta ${delta > 0 ? 'pos' : 'neg'}` }, fmtSigned(delta)) : null,
@@ -364,7 +364,7 @@ function renderGrid(gauges) {
       h('h3', {}, 'Daily end-of-day balances',
         h('span', { class: 'small muted' }, 'small figure = that day\'s change'),
         h('span', { class: 'legend' },
-          h('span', {}, h('span', { class: 'sw over' }), 'over net safe fill'),
+          h('span', {}, h('span', { class: 'sw over' }), 'over gross safe fill'),
           h('span', {}, h('span', { class: 'sw under' }), 'under min circulation'))),
       h('div', { class: 'scroll' }, h('table', { class: 'grid ledger' }, head, body))),
     h('div', { class: 'panel' },

@@ -1,0 +1,85 @@
+/* Sharing the tracker with a second PC: sign-in screen, who is online, live-change cues, conflicts. */
+
+/* Things that act on the host PC itself are not offered on the other PC. */
+body.remote #btn-restore,
+body.remote #btn-settings,
+body.remote .host-only { display: none !important; }
+
+/* ---- sign-in / "sharing is off" screen (other PC only) */
+.gate {
+  position: fixed; inset: 0; z-index: 200;
+  background: #13263d;
+  display: flex; align-items: flex-start; justify-content: center; padding-top: 14vh;
+}
+.gate-card {
+  background: #fff; border-radius: 10px; width: min(380px, 92vw); padding: 22px 24px 24px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .4);
+}
+.gate-brand { font-size: 19px; font-weight: 700; }
+.gate-sub { color: var(--muted); margin: 2px 0 16px; }
+.gate-text { margin: 0 0 16px; line-height: 1.45; }
+.gate-card form { display: flex; flex-direction: column; }
+.gate-card .f { display: flex; flex-direction: column; gap: 3px; margin-bottom: 12px; }
+.gate-card .f label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.gate-card input { font: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; }
+.gate-card input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.gate-card .btn { padding: 8px 14px; font-size: 14.5px; align-self: flex-start; }
+.gate-error { color: var(--danger); font-weight: 600; min-height: 20px; margin-bottom: 6px; }
+
+/* ---- top bar: who else has the tracker open */
+.share-pill { white-space: nowrap; flex: 0 0 auto; }
+/* With one more pill in the bar, a long backup message shortens instead of wrapping the tabs. */
+.topbar .brand, .topbar .tabs, .topbar .tabs button, .topbar .btn { white-space: nowrap; flex-shrink: 0; }
+.topbar .backup { min-width: 0; flex: 0 1 auto; }
+.topbar #backup-pill { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.share-pill.clickable { cursor: pointer; }
+.share-pill.clickable:hover { filter: brightness(1.2); }
+
+/* ---- connection lost */
+.offline-banner {
+  position: fixed; left: 50%; top: 52px; transform: translateX(-50%); z-index: 150;
+  background: #8e1b21; color: #fff; padding: 9px 16px; border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .3); max-width: 92vw;
+}
+
+/* ---- a row the other person just changed */
+@keyframes changed-flash {
+  0%, 35% { box-shadow: inset 0 0 0 9999px rgba(42, 122, 214, .22); }
+  100% { box-shadow: inset 0 0 0 9999px rgba(42, 122, 214, 0); }
+}
+tr.changed-flash > td { animation: changed-flash 3s ease-out; }
+
+/* ---- drawer: "changed by …" and the notice shown while you are typing */
+.drawer-head .meta-line .changed-by { color: var(--muted); }
+.stale-note {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--accent-soft); color: #0a3f78; border-bottom: 1px solid #bcd5f0;
+  padding: 7px 16px; font-size: 13.5px;
+}
+.stale-note .grow { flex: 1; }
+
+/* ---- "you both changed this" */
+.conflict-lead { margin-bottom: 12px; line-height: 1.45; }
+.conflict-row { display: grid; grid-template-columns: 170px 1fr; gap: 10px; align-items: start; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 6px; margin-bottom: 6px; }
+.conflict-row label { font-size: 12.5px; font-weight: 600; color: var(--muted); padding-top: 1px; }
+.conflict-row .val { white-space: pre-wrap; word-break: break-word; font-weight: 600; }
+.conflict-row.mine { background: var(--accent-soft); border-color: #bcd5f0; }
+
+/* ---- Settings: tanks */
+.tank-settings { width: 100%; }
+.tank-settings td { padding: 3px 4px; }
+.tank-settings td:first-child { white-space: nowrap; }
+.tank-settings td:nth-child(2) { width: 92px; min-width: 92px; }
+.tank-settings input, .tank-settings select { width: 100%; min-width: 0; font: inherit; padding: 3px 6px; }
+.tank-settings input.num { text-align: right; }
+
+/* ---- Settings: sharing (the tanks box uses the same frame) */
+.share-box { border: 1px solid var(--line); border-radius: 7px; padding: 12px 14px; margin-top: 14px; }
+.share-box h4 { margin: 0 0 4px; font-size: 14.5px; }
+.share-box .lead { color: var(--muted); font-size: 13px; margin-bottom: 10px; line-height: 1.45; }
+.share-box .check-label { display: flex; align-items: center; gap: 7px; font-weight: 600; margin-bottom: 10px; }
+.share-box .note { margin: 10px 0 0; }
+.share-box .note.ok { background: var(--ok-soft); color: #14532a; }
+.share-box .address { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.share-box .address .mono { font-family: var(--mono); font-weight: 700; font-size: 14px; user-select: all; }
+.share-box .quit-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; }

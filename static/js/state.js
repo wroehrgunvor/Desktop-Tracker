@@ -17,6 +17,8 @@ export const state = {
     to: '',
     issue: '', // '' | 'action' (anything needing action) | a warning code
   },
+  // Who is using this window (share.js fills it in). `legacy` = the running tracker predates sharing.
+  session: { legacy: true, sharing: false, is_host: true, signed_in: true, name: null, host_pc: null, host_user: null },
 };
 
 const listeners = {};

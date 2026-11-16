@@ -1,5 +1,10 @@
+/** One id per window, so the change feed can tell this window's own saves from everybody else's. */
+export const CLIENT = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+let reloading = false;
+
 export async function api(path, { method = 'GET', body, form } = {}) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: { 'X-FOT-Client': CLIENT } };
   if (form) opts.body = form;
   else if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
@@ -18,6 +23,12 @@ export async function api(path, { method = 'GET', body, form } = {}) {
     }
     const err = new Error(msg);
     err.status = res.status;
+    err.data = data;
+    // Signed out on the host (passcode changed, or the sign-in ran out): back to the sign-in screen.
+    if (res.status === 401 && data?.sign_in && !reloading) {
+      reloading = true;
+      setTimeout(() => location.reload(), 50);
+    }
     throw err;
   }
   return data;
@@ -34,4 +45,24 @@ export function upload(files, { movementId = null, docType = null } = {}) {
   if (movementId) form.append('movement_id', movementId);
   if (docType) form.append('doc_type', docType);
   return api('/documents/upload', { method: 'POST', form });
+}
+
+/** Fetch a file from the tracker and hand it to the browser as a download (used from another PC). */
+export async function download(path, fallbackName) {
+  const res = await fetch('/api' + path, { headers: { 'X-FOT-Client': CLIENT } });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch { /* not JSON */ }
+    throw new Error(msg);
+  }
+  const named = /filename\*?=(?:utf-8'')?"?([^";]+)"?/i.exec(res.headers.get('Content-Disposition') || '');
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = named ? decodeURIComponent(named[1]) : fallbackName;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return a.download;
 }

@@ -108,12 +108,16 @@ class TrackerSmokeTest(unittest.TestCase):
             board = c.get("/api/board").json()
             self.assertEqual([t["id"] for t in board["tanks"]], ["30-1", "30-2", "100-14", "100-16", "200-3", "200-7"])
             t2007 = next(t for t in board["tanks"] if t["id"] == "200-7")
-            self.assertEqual(t2007["worst_breach"]["kind"], "danger")  # imported PMI 185kb planned on Nov 14
-            self.assertEqual(t2007["worst_breach"]["since"], "2026-11-16")  # already over today
+            # Limits are measured against GROSS safe fill: after the imported PMI 185kb the tank is above
+            # its net safe fill (186,500) but still inside gross (192,116), so it is not a breach.
+            self.assertGreater(t2007["current_bbl"], t2007["net_safe_fill"])
+            self.assertLess(t2007["current_bbl"], t2007["gross_safe_fill"])
+            self.assertIsNone(t2007["worst_breach"])
+            self.assertAlmostEqual(t2007["ullage_bbl"], t2007["gross_safe_fill"] - t2007["current_bbl"])
             # Board day rows carry the end-of-day balance per tank (the Excel T:Y running balance)
             eod_today = board["eod"]["2026-11-16"]
             self.assertAlmostEqual(eod_today["200-7"]["bbl"], t2007["current_bbl"])
-            self.assertEqual(eod_today["200-7"]["state"], "danger")
+            self.assertIsNone(eod_today["200-7"]["state"])
             self.assertIsNone(eod_today["30-1"]["state"])
             self.assertTrue(all(m["move_date"] in board["eod"] for m in board["movements"]))
 

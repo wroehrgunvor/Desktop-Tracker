@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import threading
 from datetime import date
 from pathlib import Path
@@ -20,6 +21,12 @@ DEFAULTS = {
     "backup_debounce_s": 60,
     "backup_retention_days": 30,
     "paperwork_since": "",
+    # Sharing with a second PC on the company network (see sharing.py). Off unless switched on in Settings.
+    "host_enabled": False,
+    "host_port": 8765,
+    "host_user_name": "",
+    "host_passcode_hash": "",  # never the passcode itself
+    "host_secret": "",         # signs the other PC's sign-in cookie
 }
 
 
@@ -133,6 +140,20 @@ def save_settings(updates: dict) -> dict:
         merged["backup_retention_days"] = retention
 
         merged["paperwork_since"] = date.fromisoformat(str(merged["paperwork_since"])).isoformat()
+
+        merged["host_enabled"] = bool(merged["host_enabled"])
+        port = int(merged["host_port"])
+        if not 1024 <= port <= 65535:
+            raise ValueError("The sharing port must be between 1024 and 65535")
+        merged["host_port"] = port
+        merged["host_user_name"] = str(merged["host_user_name"] or "").strip()[:40]
+        if merged["host_enabled"]:
+            if not merged["host_user_name"]:
+                raise ValueError("Enter your name before sharing the tracker")
+            if not merged["host_passcode_hash"]:
+                raise ValueError("Set a passcode before sharing the tracker")
+            if not merged["host_secret"]:
+                merged["host_secret"] = secrets.token_hex(32)
 
         persisted = {k: merged[k] for k in DEFAULTS}
         _write_json_atomic(_settings_file(), persisted)

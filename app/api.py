@@ -7,15 +7,16 @@ import os
 import sqlite3
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, domain, export_xlsx, intake, mailread, vault
+from . import config, db, domain, export_xlsx, intake, mailread, sharing, vault
 from .backup import BackupEngine
 from .constants import (
     DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES, SIDES, STAGES, UNITS,
@@ -25,9 +26,12 @@ from .constants import (
 log = logging.getLogger("tracker.api")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 NO_DIRTY_PREFIXES = ("/api/backup", "/api/export", "/api/heartbeat", "/api/settings",
-                     "/api/documents/auto-match")
+                     "/api/documents/auto-match", "/api/session", "/api/host/")
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 engine = BackupEngine(exporter=lambda: export_xlsx.write_snapshot())
+feed = sharing.ChangeFeed()
+sign_in_guard = sharing.SignInGuard()
 
 
 def today() -> date:
@@ -48,21 +52,101 @@ async def lifespan(app: FastAPI):
     engine.shutdown()
 
 
-app = FastAPI(title="Fuel Oil Ops Tracker", lifespan=lifespan)
+# No interactive API pages: once the tracker is shared they would be open to anyone on the network.
+app = FastAPI(title="Fuel Oil Ops Tracker", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+# The launcher sets these for a real run; on their own they describe a tracker only this PC can reach.
+app.state.hosting = False
+app.state.port = None
+app.state.share_error = None
+app.state.stop_requested = False
+
+
+def on_network() -> bool:
+    """True when the launcher started this run reachable from other PCs (sharing was on at start-up)."""
+    return bool(getattr(app.state, "hosting", False))
+
+
+def _host_only(path: str) -> bool:
+    """Things that act on the host PC itself: its settings, its backups, opening files on its screen."""
+    return (path == "/api/settings"
+            or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/host/", "/api/tanks/"))
+            or path == "/api/export/open" or path.endswith(("/open", "/reveal")))
+
+
+def _change_kind(method: str, path: str) -> str:
+    if path == "/api/movements" or path.endswith("/duplicate"):
+        return "create"
+    if method == "DELETE" and path.startswith("/api/movements/"):
+        return "delete"
+    if path.startswith("/api/tanks/"):
+        return "tanks"  # other windows reload the tank list as well as the schedule
+    return "update"
+
+
+def _refuse(status: int, detail: str, **extra) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"detail": detail, **extra})
 
 
 @app.middleware("http")
-async def track_writes(request: Request, call_next):
-    response = await call_next(request)
+async def gatekeeper(request: Request, call_next):
+    """Works out who is asking, keeps other PCs out until they have signed in, and records what changed."""
     path = request.url.path
-    if (request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/")
-            and response.status_code < 400
-            and not path.startswith(NO_DIRTY_PREFIXES)
-            and not path.endswith(("/open", "/reveal"))):
-        engine.mark_dirty()
+    is_api = path.startswith("/api/")
+    peer = request.client.host if request.client else ""
+    who = sharing.Caller(is_host=not on_network() or peer in sharing.LOOPBACK,
+                         client=request.headers.get("x-fot-client", "")[:40])
+    if is_api:
+        settings = config.load_settings()
+        if who.is_host:
+            who.name = settings["host_user_name"] or None
+        elif not settings["host_enabled"]:
+            if path != "/api/session":
+                return _refuse(403, "Sharing is switched off on the host PC")
+        else:
+            who.name = sharing.read_token(request.cookies.get(sharing.COOKIE), settings)
+            if path != "/api/session":
+                if who.name is None:
+                    return _refuse(401, "Sign in with the tracker passcode", sign_in=True)
+                if _host_only(path):
+                    return _refuse(403, "That can only be done on the host PC")
+        # A web page somewhere else must not be able to post to the tracker through this browser.
+        origin = request.headers.get("origin")
+        if (request.method in WRITE_METHODS and origin
+                and urlsplit(origin).netloc.lower() != (request.headers.get("host") or "").lower()):
+            return _refuse(403, "Request refused: it did not come from the tracker window")
+
+    token = sharing.enter(who)
+    try:
+        response = await call_next(request)
+    finally:
+        sharing.leave(token)
+
+    if is_api and request.method in WRITE_METHODS and response.status_code < 400:
+        if not path.startswith(NO_DIRTY_PREFIXES) and not path.endswith(("/open", "/reveal")):
+            engine.mark_dirty()
+            feed.add(who, _change_kind(request.method, path), who.touched)
+        elif path == "/api/backup/restore":
+            feed.add(who, "restore")
+        elif path == "/api/settings":
+            feed.add(who, "settings")
     if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+class EditConflict(Exception):
+    """Somebody else changed the same field after this window last loaded it."""
+
+    def __init__(self, info: dict):
+        super().__init__(info["label"])
+        self.info = info
+
+
+@app.exception_handler(EditConflict)
+async def edit_conflict_handler(request: Request, exc: EditConflict):
+    who = exc.info.get("by") or "Someone else"
+    return JSONResponse(status_code=409, content={
+        "detail": f"{who} changed {exc.info['label']} while you had this open", "conflict": exc.info})
 
 
 @app.exception_handler(ValueError)
@@ -185,9 +269,81 @@ def _insert(conn, table: str, values: dict) -> int:
     return conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(values.values())).lastrowid
 
 
+def _stamp() -> dict:
+    """When, and by whom when the tracker knows (the name set for sharing, or the other PC's sign-in)."""
+    return {"updated_at": datetime.now().isoformat(timespec="seconds"), "updated_by": sharing.caller().name}
+
+
 def _touch(conn, movement_id: int) -> None:
-    conn.execute("UPDATE movements SET updated_at = ? WHERE id = ?",
-                 (datetime.now().isoformat(timespec="seconds"), movement_id))
+    stamp = _stamp()
+    conn.execute("UPDATE movements SET updated_at = ?, updated_by = ? WHERE id = ?",
+                 (stamp["updated_at"], stamp["updated_by"], movement_id))
+    sharing.caller().touched.add(movement_id)
+
+
+@contextmanager
+def _writing(conn):
+    """One write at a time: the write lock is taken before anything is read, so two people saving at the
+    same moment cannot both act on the same 'before' picture (same next move code, same old value)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
+
+
+FIELD_LABELS = {
+    "move_date": "the date", "window_start": "the laycan start", "window_end": "the laycan end", "stage": "the stage",
+    "is_potential": "the potential flag", "movement_type": "the type", "location": "the location",
+    "description": "the description", "transport": "the transport", "t4_number": "the T4 #", "linkage": "the linkage",
+    "inspector": "the inspector", "notes": "the notes", "side": "the side", "trade_number": "the trade #",
+    "counterparty": "the counterparty", "grade": "the grade", "incoterm": "the incoterm",
+    "contract_qty": "the quantity", "contract_unit": "the unit", "est_bbl_per_unit": "the bbl per unit",
+    "is_platts_window": "the Platts window flag", "term_stem": "the term contract #",
+    "term_lifting_no": "the lifting #", "tank_id": "the tank", "planned_bbl": "the planned volume",
+    "bol_bbl": "the BOL volume", "actual_bbl": "the actual volume", "measured_sg": "the SG",
+}
+
+
+def _same(a, b) -> bool:
+    def norm(v):
+        if isinstance(v, str):
+            v = v.strip()
+        if v == "":
+            return None
+        return float(v) if isinstance(v, (int, float)) else v
+    a, b = norm(a), norm(b)
+    if isinstance(a, float) and isinstance(b, float):
+        return abs(a - b) < 1e-9
+    return a == b
+
+
+def _guard(table: str, row, values: dict, was, movement) -> None:
+    """Refuse to overwrite a field that somebody else changed since this window last loaded it.
+
+    `was` is what the window believed each field held before the edit. If the stored value is neither that
+    nor the value being saved, the other person got there first and the user is asked which one to keep."""
+    if not isinstance(was, dict):
+        return
+    for name, new in values.items():
+        if name not in was or name not in FIELDS[table]:
+            continue
+        try:
+            before = clean(table, {name: was[name]})[name]
+        except HTTPException:
+            continue
+        now = row[name]
+        if _same(now, before) or _same(now, new):
+            continue
+        by = movement["updated_by"]
+        raise EditConflict({
+            "field": name, "label": FIELD_LABELS.get(name, name), "current": now, "yours": new,
+            # The last person to touch the movement; if that is the asker, it was another window of theirs.
+            "by": by if by != sharing.caller().name else None, "at": movement["updated_at"],
+        })
 
 
 def _movement_or_404(conn, movement_id: int) -> dict:
@@ -206,13 +362,77 @@ def _check_tank(conn, tank_id):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "db": str(db.active_path())}
+    return {"ok": True, "db": str(db.active_path())} if sharing.caller().is_host else {"ok": True}
 
 
 @app.post("/api/heartbeat")
 def heartbeat(request: Request):
     request.app.state.last_heartbeat = time.monotonic()
     return {"ok": True}
+
+
+# --------------------------------------------------------------------------- sharing with a second PC
+
+def _session(who: sharing.Caller, settings: dict) -> dict:
+    return {
+        "sharing": on_network() and bool(settings["host_enabled"]),
+        "is_host": who.is_host,
+        "signed_in": who.is_host or who.name is not None,
+        "name": who.name,
+        "host_pc": sharing.host_name(),
+        "host_user": settings["host_user_name"] or None,
+        "share_error": getattr(app.state, "share_error", None) if who.is_host else None,
+    }
+
+
+@app.get("/api/session")
+def session_info():
+    return _session(sharing.caller(), config.load_settings())
+
+
+@app.post("/api/session")
+def sign_in(request: Request, response: Response, payload: dict = Body(...)):
+    who = sharing.caller()
+    settings = config.load_settings()
+    if who.is_host:
+        return _session(who, settings)
+    if not settings["host_enabled"]:
+        raise HTTPException(403, "Sharing is switched off on the host PC")
+    peer = request.client.host if request.client else ""
+    if sign_in_guard.locked(peer):
+        raise HTTPException(429, "Too many wrong passcodes. Wait a few minutes and try again.")
+    name = " ".join(str(payload.get("name") or "").split())[:sharing.NAME_MAX]
+    if not name:
+        raise HTTPException(422, "Enter your name")
+    if not sharing.verify_passcode(str(payload.get("passcode") or ""), settings["host_passcode_hash"]):
+        sign_in_guard.failed(peer)
+        log.warning("Wrong tracker passcode from %s", peer)
+        raise HTTPException(401, "Wrong passcode")
+    sign_in_guard.passed(peer)
+    log.info("%s signed in from %s", name, peer)
+    response.set_cookie(sharing.COOKIE, sharing.make_token(name, settings), max_age=sharing.SESSION_DAYS * 86400,
+                        httponly=True, samesite="strict", path="/")
+    who.name = name
+    return _session(who, settings)
+
+
+@app.delete("/api/session")
+def sign_out(response: Response):
+    response.delete_cookie(sharing.COOKIE, path="/")
+    return {"signed_in": False}
+
+
+@app.get("/api/changes")
+def changes(since: int = -1, boot: str = ""):
+    """What other windows changed since `since`, and who else has the tracker open. Polled every few seconds."""
+    return feed.poll(since, boot, sharing.caller())
+
+
+@app.post("/api/host/stop")
+def host_stop(request: Request):
+    """Quit the tracker on the host PC (while sharing, closing the window alone leaves it running)."""
+    request.app.state.stop_requested = True
+    return {"stopping": True}
 
 
 @app.get("/api/meta")
@@ -228,6 +448,56 @@ def meta():
             u: {g: default_bbl_per_unit(u, g) for g in GRADES} for u in UNITS
         },
     }
+
+
+TANK_GRADES = ("LSFO", "HSFO")
+TANK_NUMBERS = {  # field: (label, may be left blank)
+    "gross_safe_fill": ("gross safe fill", False), "net_safe_fill": ("net safe fill", False),
+    "min_circ": ("min circulation", False), "rate_in": ("rate in", True), "rate_out": ("rate out", True),
+    "rate_strip": ("strip rate", True),
+}
+
+
+@app.put("/api/tanks/{tank_id}")
+def update_tank(tank_id: str, payload: dict = Body(...)):
+    """Change what a tank holds (LSFO / HSFO) or its limits and rates. Done from Settings on the host PC."""
+    values = {}
+    if "grade" in payload:
+        if payload["grade"] not in TANK_GRADES:
+            raise HTTPException(422, f"A tank holds {' or '.join(TANK_GRADES)}")
+        values["grade"] = payload["grade"]
+    for name, (label, blank_ok) in TANK_NUMBERS.items():
+        if name not in payload:
+            continue
+        raw = payload[name]
+        if raw in (None, ""):
+            if not blank_ok:
+                raise HTTPException(422, f"Tank {tank_id}: enter the {label}")
+            values[name] = None
+            continue
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            raise HTTPException(422, f"Tank {tank_id}: the {label} is not a number") from None
+        if isinstance(raw, bool) or number != number or number < 0 or (number == 0 and name != "min_circ"):
+            raise HTTPException(422, f"Tank {tank_id}: the {label} must be more than zero")
+        values[name] = number
+    unknown = set(payload) - set(values)
+    if unknown:
+        raise HTTPException(422, f"Unknown tank field: {', '.join(sorted(unknown))}")
+    with db.session() as conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM tanks WHERE id = ?", (tank_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Tank {tank_id} not found")
+            merged = {**dict(row), **values}
+            if merged["net_safe_fill"] > merged["gross_safe_fill"]:
+                raise HTTPException(422, f"Tank {tank_id}: net safe fill cannot be more than gross safe fill")
+            if merged["min_circ"] >= merged["gross_safe_fill"]:
+                raise HTTPException(422, f"Tank {tank_id}: min circulation must be below gross safe fill")
+            if values:
+                _update(conn, "tanks", tank_id, values)
+        return dict(conn.execute("SELECT * FROM tanks WHERE id = ?", (tank_id,)).fetchone())
 
 
 @app.get("/api/board")
@@ -295,20 +565,26 @@ def create_movement(payload: dict = Body(...)):
     payload.setdefault("location", "BOSTCO")
     values = clean("movements", payload, required=("move_date", "movement_type", "location"))
     with db.session() as conn:
-        with conn:
+        with _writing(conn):
             values["move_code"] = domain.next_move_code(conn, values["move_date"])
+            values["updated_by"] = sharing.caller().name
             mid = _insert(conn, "movements", values)
+            sharing.caller().touched.add(mid)
         return movement_detail(conn, mid)
 
 
 @app.put("/api/movements/{movement_id}")
 def update_movement(movement_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    was = payload.pop("_was", None)
     values = clean("movements", payload)
     with db.session() as conn:
-        with conn:
-            _movement_or_404(conn, movement_id)
-            values["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        with _writing(conn):
+            row = _movement_or_404(conn, movement_id)
+            _guard("movements", row, values, was, row)
+            values.update(_stamp())
             _update(conn, "movements", movement_id, values)
+            sharing.caller().touched.add(movement_id)
         return movement_detail(conn, movement_id)
 
 
@@ -322,19 +598,22 @@ def delete_movement(movement_id: int):
                 new_rel = vault.relocate(d["rel_path"], vault.folder_for(None))
                 conn.execute("UPDATE documents SET movement_id = NULL, rel_path = ? WHERE id = ?", (new_rel, d["id"]))
             conn.execute("DELETE FROM movements WHERE id = ?", (movement_id,))
+        sharing.caller().touched.add(movement_id)
     return {"deleted": movement_id, "documents_unassigned": len(docs)}
 
 
 @app.post("/api/movements/{movement_id}/duplicate")
 def duplicate_movement(movement_id: int):
     with db.session() as conn:
-        src = _movement_or_404(conn, movement_id)
-        with conn:
+        with _writing(conn):
+            src = _movement_or_404(conn, movement_id)
             copy = {k: src[k] for k in ("move_date", "window_start", "window_end", "is_potential", "movement_type",
                                         "location", "description", "transport", "inspector", "notes")}
             copy["stage"] = "Booked"
             copy["move_code"] = domain.next_move_code(conn, src["move_date"])
+            copy["updated_by"] = sharing.caller().name
             new_id = _insert(conn, "movements", copy)
+            sharing.caller().touched.add(new_id)
             for d in conn.execute("SELECT * FROM deal_legs WHERE movement_id = ?", (movement_id,)).fetchall():
                 row = {k: d[k] for k in d.keys() if k not in ("id", "movement_id", "trade_number", "term_lifting_no")}
                 row["movement_id"] = new_id
@@ -379,12 +658,15 @@ def create_deal(movement_id: int, payload: dict = Body(...)):
 
 @app.put("/api/deals/{deal_id}")
 def update_deal(deal_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    was = payload.pop("_was", None)
     values = clean("deal_legs", payload)
     with db.session() as conn:
-        row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, f"Deal leg {deal_id} not found")
-        with conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Deal leg {deal_id} not found")
+            _guard("deal_legs", row, values, was, _movement_or_404(conn, row["movement_id"]))
             values = _deal_defaults(values, dict(row), payload)
             _update(conn, "deal_legs", deal_id, values)
             _touch(conn, row["movement_id"])
@@ -442,14 +724,17 @@ def create_provisional_leg(movement_id: int, payload: dict = Body(default={})):
 
 @app.put("/api/tank-legs/{leg_id}")
 def update_tank_leg(leg_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    was = payload.pop("_was", None)
     values = clean("tank_legs", payload)
     with db.session() as conn:
-        row = conn.execute("SELECT movement_id FROM tank_legs WHERE id = ?", (leg_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, f"Tank leg {leg_id} not found")
         if "tank_id" in values:
             _check_tank(conn, values["tank_id"])
-        with conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM tank_legs WHERE id = ?", (leg_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Tank leg {leg_id} not found")
+            _guard("tank_legs", row, values, was, _movement_or_404(conn, row["movement_id"]))
             _update(conn, "tank_legs", leg_id, values)
             _touch(conn, row["movement_id"])
         return movement_detail(conn, row["movement_id"])
@@ -706,6 +991,24 @@ def delete_document(doc_id: int):
     return {"deleted": doc_id}
 
 
+INLINE_TYPES = (".pdf", ".txt", ".png", ".jpg", ".jpeg", ".gif")
+
+
+@app.get("/api/documents/{doc_id}/file")
+def document_file(doc_id: int):
+    """The file itself, for a browser on another PC ("Open" on the host PC launches it there instead)."""
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+    try:
+        path = vault.abs_path(doc["rel_path"])
+    except ValueError:
+        raise HTTPException(404, "The document's path is outside the document vault") from None
+    if not path.is_file():
+        raise HTTPException(404, "The file is not on the host PC (OneDrive may not have downloaded it yet)")
+    inline = path.suffix.lower() in INLINE_TYPES
+    return FileResponse(path, filename=doc["filename"], content_disposition_type="inline" if inline else "attachment")
+
+
 @app.post("/api/documents/{doc_id}/open")
 def open_document(doc_id: int):
     with db.session() as conn:
@@ -877,7 +1180,7 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
         p = intake.propose(message, ds, kind=payload.get("kind"), choice=choice, linked_id=doc["movement_id"],
                            today=today())
         applied = []
-        with conn:
+        with _writing(conn):
             if p.mode == "new":
                 if not (p.allow_new and p.new_movement):
                     raise HTTPException(422, "This kind of email cannot create a movement")
@@ -959,20 +1262,56 @@ def export_open():
     return {"ok": True}
 
 
+@app.get("/api/export/download")
+def export_download():
+    """A fresh Excel snapshot as a download, for a browser on another PC."""
+    try:
+        path = export_xlsx.write_snapshot()
+    except PermissionError as exc:
+        raise HTTPException(423, str(exc)) from None
+    return FileResponse(path, filename=path.name,
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+SECRET_SETTINGS = ("host_passcode_hash", "host_secret")
+
+
 @app.get("/api/settings")
 def get_settings():
     s = config.load_settings()
+    sharing_now = on_network()
+    reasons = []
+    if Path(s["db_path"]).resolve() != db.active_path().resolve():
+        reasons.append("use the new database path")
+    if bool(s["host_enabled"]) != sharing_now:
+        reasons.append("start sharing" if s["host_enabled"] else "stop sharing")
+    elif sharing_now and getattr(app.state, "port", s["host_port"]) != s["host_port"]:
+        reasons.append("use the new sharing port")
     return {
-        **s,
+        **{k: v for k, v in s.items() if k not in SECRET_SETTINGS},
         "active_db_path": str(db.active_path()),
-        "restart_required": Path(s["db_path"]).resolve() != db.active_path().resolve(),
+        "restart_required": bool(reasons),
+        "restart_reasons": reasons,
         "detected_cloud_root": str(config.detect_cloud_root()),
         "app_home": str(config.app_home()),
+        "host_passcode_set": bool(s["host_passcode_hash"]),
+        "passcode_min": sharing.PASSCODE_MIN,
+        "sharing_now": sharing_now,
+        "share_error": getattr(app.state, "share_error", None),
+        "host_pc": sharing.host_name(),
+        "host_addresses": sharing.addresses(int(s["host_port"])),
     }
 
 
 @app.put("/api/settings")
 def put_settings(payload: dict = Body(...)):
+    payload = {k: v for k, v in dict(payload).items() if k not in SECRET_SETTINGS}
+    passcode = payload.pop("host_passcode", None)
+    if passcode not in (None, ""):
+        passcode = str(passcode).strip()
+        if len(passcode) < sharing.PASSCODE_MIN:
+            raise ValueError(f"The passcode needs at least {sharing.PASSCODE_MIN} characters")
+        payload["host_passcode_hash"] = sharing.hash_passcode(passcode)  # also signs the other PC out
     config.save_settings(payload)
     return get_settings()
 

@@ -7,6 +7,7 @@ import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection } from './projection.js';
 import { initTerms, showTerms } from './terms.js';
 import { newMovementModal, restoreModal, settingsModal, helpModal, closeTopModal } from './modals.js';
+import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
 const VIEWS = ['board', 'tanks', 'terms'];
 
@@ -64,6 +65,11 @@ async function backupNow() {
 }
 
 async function exportNow() {
+  if (isRemote()) {
+    // On another PC the snapshot comes to this browser as a download (the host's copy is refreshed too).
+    try { await downloadSnapshot(); } catch (err) { toast(err.message, { kind: 'error', timeout: 9000 }); }
+    return;
+  }
   try {
     const r = await post('/export');
     toast(`Snapshot written: ${r.path}`, { action: { label: 'Open', run: () => post('/export/open').catch((e) => toast(e.message, { kind: 'error' })) }, timeout: 8000 });
@@ -122,6 +128,7 @@ function onKey(e) {
 
 async function boot() {
   try {
+    await startSession(); // on another PC this waits at the sign-in screen
     await loadMeta();
   } catch (err) {
     document.body.innerHTML = `<div class="empty">Cannot reach the tracker server: ${err.message}</div>`;
@@ -173,8 +180,12 @@ async function boot() {
   else if (deep === 'help') helpModal();
   refreshBackup();
   setInterval(refreshBackup, 5000);
-  setInterval(() => post('/heartbeat').catch(() => {}), 15000);
-  post('/heartbeat').catch(() => {});
+  startLive(); // while the tracker is shared: the other person's changes, and who is online
+  if (!isRemote()) {
+    // Tells the launcher this PC's window is still open.
+    setInterval(() => post('/heartbeat').catch(() => {}), 15000);
+    post('/heartbeat').catch(() => {});
+  }
   setInterval(() => { if (document.visibilityState === 'visible' && !document.querySelector('.modal-backdrop') && !isDrawerOpen()) refreshBoard().catch(() => {}); }, 60000);
 }
 
