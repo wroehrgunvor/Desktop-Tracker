@@ -1,0 +1,10 @@
+fastapi>=0.163,<1
+uvicorn>=0.54,<1
+openpyxl>=3.1.5,<4
+python-multipart>=0.0.34
+# reads Outlook .msg emails (pure Python, no installer)
+olefile>=0.47
+# optional: PDF text for document Auto-Match and email attachments
+pypdf>=7.1
+# tests only (FastAPI TestClient)
+httpx>=0.28

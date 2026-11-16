@@ -1,0 +1,50 @@
+import { get } from './api.js';
+import { addDays } from './util.js';
+
+export const state = {
+  meta: null,
+  board: null,
+  view: 'board',
+  selectedId: null,
+  drawerId: null,
+  filters: {
+    q: '',
+    stages: new Set(),
+    location: '',
+    tank: '',
+    period: 'recent', // recent | upcoming | month | all | custom
+    from: null,
+    to: '',
+    issue: '', // '' | 'action' (anything needing action) | a warning code
+  },
+};
+
+const listeners = {};
+
+export function on(evt, fn) {
+  (listeners[evt] ||= new Set()).add(fn);
+}
+
+export function emit(evt, payload) {
+  for (const fn of listeners[evt] || []) fn(payload);
+}
+
+export async function loadMeta() {
+  state.meta = await get('/meta');
+  if (state.filters.from === null) state.filters.from = addDays(state.meta.today, -21);
+  return state.meta;
+}
+
+export async function refreshBoard() {
+  state.board = await get('/board');
+  emit('board', state.board);
+  return state.board;
+}
+
+export function movementById(id) {
+  return state.board?.movements.find((m) => m.id === id) || null;
+}
+
+export function tankById(id) {
+  return state.meta?.tanks.find((t) => t.id === id) || null;
+}

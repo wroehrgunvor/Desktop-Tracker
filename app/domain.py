@@ -1,0 +1,557 @@
+"""Projection engine, guardrails, stage checklists and roll-ups.
+
+The dataset is small (tens of movements per month), so every computation works on a
+full in-memory snapshot loaded per request.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+from .constants import (
+    FINAL_REPORT, PHYSICAL_TYPES, PRE_GAUGE_STAGES, STAGES, default_bbl_per_unit, grade_family,
+)
+
+MISMATCH_TOL = 0.10
+LOOKAHEAD_DAYS = 14
+
+
+def parse_date(value) -> date | None:
+    if not value:
+        return None
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def deal_bbl(leg: dict) -> float | None:
+    if leg.get("contract_qty") is None:
+        return None
+    factor = leg.get("est_bbl_per_unit") or default_bbl_per_unit(leg.get("contract_unit"), leg.get("grade"))
+    return float(leg["contract_qty"]) * float(factor)
+
+
+def effective_bbl(tank_leg: dict) -> float:
+    if tank_leg.get("actual_bbl") is not None:
+        return float(tank_leg["actual_bbl"])
+    return float(tank_leg.get("planned_bbl") or 0.0)
+
+
+# --------------------------------------------------------------------------- dataset
+
+@dataclass
+class Dataset:
+    tanks: list[dict]
+    movements: dict[int, dict]
+    deals: dict[int, list[dict]]
+    legs: dict[int, list[dict]]
+    docs: dict[int, list[dict]]
+    unassigned_docs: list[dict]
+    gauges: list[dict]
+    tank_by_id: dict[str, dict] = field(init=False)
+
+    def __post_init__(self):
+        self.tank_by_id = {t["id"]: t for t in self.tanks}
+
+
+def load(conn) -> Dataset:
+    def rows(sql):
+        return [dict(r) for r in conn.execute(sql)]
+
+    deals, legs, docs = defaultdict(list), defaultdict(list), defaultdict(list)
+    for d in rows("SELECT * FROM deal_legs ORDER BY id"):
+        deals[d["movement_id"]].append(d)
+    for t in rows("SELECT * FROM tank_legs ORDER BY id"):
+        legs[t["movement_id"]].append(t)
+    unassigned = []
+    for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
+        (docs[d["movement_id"]] if d["movement_id"] is not None else unassigned).append(d)
+    movements = {
+        m["id"]: m
+        for m in rows("SELECT * FROM movements ORDER BY move_date, sort_order, id")
+    }
+    return Dataset(
+        tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
+        movements=movements,
+        deals=deals,
+        legs=legs,
+        docs=docs,
+        unassigned_docs=unassigned,
+        gauges=rows("SELECT * FROM gauges ORDER BY gauge_date, tank_id"),
+    )
+
+
+# --------------------------------------------------------------------------- projection
+
+@dataclass
+class Projection:
+    start: date
+    end: date
+    eod: dict[date, dict[str, float]]
+    prior_book: dict[tuple[date, str], float]
+    tank_ids: list[str]
+
+    def balance(self, day: date, tank_id: str) -> float:
+        if day in self.eod:
+            return self.eod[day][tank_id]
+        if day < self.start:
+            return 0.0
+        return self.eod[self.end][tank_id]
+
+
+def project(ds: Dataset, end: date, include_potential=True, skip_gauge_ids=()) -> Projection:
+    """Daily end-of-day balances. A gauge on day D replaces the book balance at EOD of D."""
+    deltas: dict[tuple[date, str], float] = defaultdict(float)
+    dates: list[date] = []
+    for m in ds.movements.values():
+        if m["is_potential"] and not include_potential:
+            continue
+        d = parse_date(m["move_date"])
+        for leg in ds.legs.get(m["id"], []):
+            deltas[(d, leg["tank_id"])] += effective_bbl(leg)
+            dates.append(d)
+    gauges: dict[tuple[date, str], float] = {}
+    for g in ds.gauges:
+        if g["id"] in skip_gauge_ids:
+            continue
+        d = parse_date(g["gauge_date"])
+        gauges[(d, g["tank_id"])] = float(g["gauged_bbl"])
+        dates.append(d)
+
+    start = min(dates) if dates else end
+    end = max(end, start)
+    tank_ids = [t["id"] for t in ds.tanks]
+    bal = {t: 0.0 for t in tank_ids}
+    eod: dict[date, dict[str, float]] = {}
+    prior: dict[tuple[date, str], float] = {}
+    day = start
+    while day <= end:
+        for t in tank_ids:
+            book = bal[t] + deltas.get((day, t), 0.0)
+            if (day, t) in gauges:
+                prior[(day, t)] = book
+                book = gauges[(day, t)]
+            bal[t] = book
+        eod[day] = dict(bal)
+        day += timedelta(days=1)
+    return Projection(start, end, eod, prior, tank_ids)
+
+
+def horizon(ds: Dataset, today: date, extra_days=LOOKAHEAD_DAYS) -> date:
+    last = today
+    for m in ds.movements.values():
+        d = parse_date(m["move_date"])
+        if d and d > last:
+            last = d
+    return max(last, today) + timedelta(days=extra_days)
+
+
+def limit_state(tank: dict, bal: float) -> str | None:
+    if bal > tank["net_safe_fill"] + 1e-6:
+        return "danger"
+    if bal < tank["min_circ"] - 1e-6:
+        return "warning"
+    return None
+
+
+# --------------------------------------------------------------------------- deal economics
+
+def deal_position(ds: Dataset, movement_id: int) -> dict:
+    """Net commercial barrels (BUY positive, SELL negative) for a movement."""
+    commercial = [d for d in ds.deals.get(movement_id, []) if d["side"] in ("BUY", "SELL")]
+    buys = sells = 0.0
+    known = True
+    for d in commercial:
+        bbl = deal_bbl(d)
+        if bbl is None:
+            known = False
+            continue
+        if d["side"] == "BUY":
+            buys += bbl
+        else:
+            sells += bbl
+    has_buy = any(d["side"] == "BUY" for d in commercial)
+    has_sell = any(d["side"] == "SELL" for d in commercial)
+    net = buys - sells
+    gross = max(buys, sells)
+    if has_buy and has_sell:
+        pass_through = (not known) or (gross > 0 and abs(net) <= MISMATCH_TOL * gross)
+    else:
+        pass_through = False
+    return {
+        "commercial": bool(commercial),
+        "known": known and bool(commercial),
+        "buys": buys,
+        "sells": sells,
+        "net": net,
+        "has_buy": has_buy,
+        "has_sell": has_sell,
+        "pass_through": pass_through,
+    }
+
+
+def dominant_grade(ds: Dataset, movement_id: int) -> str | None:
+    weights = defaultdict(float)
+    for d in ds.deals.get(movement_id, []):
+        if d.get("grade"):
+            weights[d["grade"]] += abs(deal_bbl(d) or 1.0)
+    if weights:
+        return max(weights, key=weights.get)
+    for leg in ds.legs.get(movement_id, []):
+        tank = ds.tank_by_id.get(leg["tank_id"])
+        if tank:
+            return tank["grade"]
+    return None
+
+
+def suggest_provisional_leg(ds: Dataset, m: dict, proj: Projection) -> dict | None:
+    pos = deal_position(ds, m["id"])
+    if not pos["commercial"] or pos["pass_through"] or abs(pos["net"]) < 0.5:
+        return None
+    family = grade_family(dominant_grade(ds, m["id"]) or "LSFO")
+    candidates = [t for t in ds.tanks if t["grade"] == family] or ds.tanks
+    day = parse_date(m["move_date"])
+    net = pos["net"]
+    if net > 0:
+        best = max(candidates, key=lambda t: t["net_safe_fill"] - proj.balance(day, t["id"]))
+    else:
+        best = max(candidates, key=lambda t: proj.balance(day, t["id"]) - t["min_circ"])
+    return {"tank_id": best["id"], "planned_bbl": round(net, 2)}
+
+
+# --------------------------------------------------------------------------- guardrails
+
+def _fmt(v: float) -> str:
+    return f"{v:,.0f}"
+
+
+def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[dict]], Projection]:
+    proj = project(ds, horizon(ds, today), include_potential=True)
+    paperwork_since = parse_date(settings.get("paperwork_since")) or date.min
+    out: dict[int, list[dict]] = {}
+    for m in ds.movements.values():
+        warns: list[dict] = []
+        mid = m["id"]
+        day = parse_date(m["move_date"])
+        legs = ds.legs.get(mid, [])
+        pos = deal_position(ds, mid)
+        bostco_physical = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+
+        # Tank limit breach (projected, i.e. today or later)
+        if day >= today:
+            for tank_id in sorted({leg["tank_id"] for leg in legs}):
+                tank = ds.tank_by_id[tank_id]
+                bal = proj.balance(day, tank_id)
+                state = limit_state(tank, bal)
+                if state == "danger":
+                    warns.append({
+                        "code": "tank_limit", "severity": "danger",
+                        "title": f"{tank_id} over safe fill",
+                        "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
+                                  f"{_fmt(bal - tank['net_safe_fill'])} over Net Safe Fill {_fmt(tank['net_safe_fill'])}",
+                    })
+                elif state == "warning":
+                    warns.append({
+                        "code": "tank_limit", "severity": "warning",
+                        "title": f"{tank_id} below min circulation",
+                        "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
+                                  f"{_fmt(tank['min_circ'] - bal)} under Min Circ {_fmt(tank['min_circ'])}",
+                    })
+
+        # Allocation mismatch (planning stages, BOSTCO, non pass-through)
+        if (bostco_physical and legs and pos["commercial"] and pos["known"]
+                and not pos["pass_through"] and m["stage"] in PRE_GAUGE_STAGES):
+            tank_net = sum(effective_bbl(leg) for leg in legs)
+            expected = abs(pos["net"])
+            allocated = abs(tank_net)
+            if expected > 0 and abs(allocated - expected) / expected > MISMATCH_TOL:
+                warns.append({
+                    "code": "allocation_mismatch", "severity": "warning",
+                    "title": "Allocation mismatch",
+                    "detail": f"Tank legs total {_fmt(allocated)} bbl vs deal equivalent "
+                              f"{_fmt(expected)} bbl ({(allocated - expected) / expected:+.0%})",
+                })
+            elif expected > 0 and (tank_net > 0) != (pos["net"] > 0):
+                warns.append({
+                    "code": "allocation_mismatch", "severity": "warning",
+                    "title": "Allocation direction",
+                    "detail": "Tank legs move the opposite way to the net deal position",
+                })
+
+        # Unallocated BOSTCO deal
+        if (bostco_physical and not legs and pos["commercial"] and not pos["pass_through"]
+                and m["stage"] in ("Booked", "Planned")):
+            suggestion = suggest_provisional_leg(ds, m, proj) if pos["known"] else None
+            detail = "BOSTCO deal has no tank allocation"
+            if suggestion:
+                detail += f" — suggest {suggestion['planned_bbl']:+,.0f} bbl in {suggestion['tank_id']}"
+            elif not pos["known"]:
+                detail += " — enter contract quantity to estimate barrels"
+            warns.append({
+                "code": "unallocated", "severity": "warning",
+                "title": "Unallocated BOSTCO deal", "detail": detail,
+                "action": {"type": "provisional_leg", **suggestion} if suggestion else None,
+            })
+
+        # Open paperwork
+        if paperwork_since <= day < today:
+            missing = paperwork_gaps(ds, m)
+            if missing:
+                warns.append({
+                    "code": "paperwork", "severity": "info",
+                    "title": "Open paperwork", "detail": "Missing " + ", ".join(missing),
+                    "missing": missing,
+                })
+        out[mid] = warns
+    return out, proj
+
+
+def has_final_report(ds: Dataset, movement_id: int) -> bool:
+    return any(d["doc_type"] == FINAL_REPORT for d in ds.docs.get(movement_id, []))
+
+
+def paperwork_gaps(ds: Dataset, m: dict) -> list[str]:
+    """What a movement that is past its date still needs before it can be forgotten about."""
+    missing = []
+    if not (m.get("linkage") or "").strip():
+        missing.append("Linkage")
+    legs = ds.legs.get(m["id"], [])
+    if any(leg["actual_bbl"] is None for leg in legs):
+        missing.append("Actual bbl")
+    # The one document every physical movement ends with is the inspector's final report.
+    if m["movement_type"] in PHYSICAL_TYPES and not has_final_report(ds, m["id"]):
+        missing.append(FINAL_REPORT)
+    return missing
+
+
+# --------------------------------------------------------------------------- stage checklist & reminders
+
+def stage_checklist(ds: Dataset, m: dict) -> list[dict]:
+    mid = m["id"]
+    deals = ds.deals.get(mid, [])
+    legs = ds.legs.get(mid, [])
+    bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+    physical = m["movement_type"] in PHYSICAL_TYPES
+    transport = (m.get("transport") or "").strip()
+    pos = deal_position(ds, mid)
+
+    steps = {
+        "Booked": [
+            ("Deal leg(s) logged", bool(deals)),
+            ("Quantities entered", all(d.get("contract_qty") is not None for d in deals) if deals else False),
+        ],
+        "Planned": [
+            ("Tank allocation assigned",
+             bool(legs) or not bostco or pos["pass_through"]),
+        ],
+        "Nominated": [
+            ("Transport nominated (not TBN)", bool(transport) and transport.upper() != "TBN"),
+            ("Inspector appointed", bool(m.get("inspector"))),
+        ],
+        "Gauged": [
+            ("Shore actual bbl on every tank leg",
+             all(leg["actual_bbl"] is not None for leg in legs) if legs else not bostco),
+        ],
+        "Actualized": [
+            ("Linkage confirmed", bool((m.get("linkage") or "").strip())),
+        ],
+    }
+    if bostco:
+        steps["Nominated"].append(("T4 # assigned", bool((m.get("t4_number") or "").strip())))
+    if physical:
+        steps["Actualized"].append(("Inspector's final report on file", has_final_report(ds, mid)))
+
+    current = STAGES.index(m["stage"])
+    return [
+        {
+            "stage": stage,
+            "reached": i <= current,
+            "items": [{"label": label, "ok": bool(ok)} for label, ok in steps[stage]],
+        }
+        for i, stage in enumerate(STAGES)
+    ]
+
+
+def stage_gaps(ds: Dataset, m: dict) -> list[str]:
+    """Unmet requirements for every stage up to and including the current one."""
+    gaps = []
+    for step in stage_checklist(ds, m):
+        if step["reached"]:
+            gaps.extend(f"{step['stage']}: {it['label']}" for it in step["items"] if not it["ok"])
+    return gaps
+
+
+def incoterm_reminders(ds: Dataset, m: dict) -> list[dict]:
+    laycan = parse_date(m.get("window_start")) or parse_date(m["move_date"])
+    transport = (m.get("transport") or "").strip()
+    vessel_named = bool(transport) and transport.upper() != "TBN"
+    docs = {d["doc_type"] for d in ds.docs.get(m["id"], [])}
+    has_t4 = bool((m.get("t4_number") or "").strip())
+    has_inspector = bool(m.get("inspector"))
+    out = []
+    seen = set()
+    for d in ds.deals.get(m["id"], []):
+        inco, side = d.get("incoterm"), d["side"]
+        if inco not in ("FOB", "DAP", "CIF") or side not in ("BUY", "SELL"):
+            continue
+        key = (inco, side, bool(d.get("is_platts_window")))
+        if key in seen:
+            continue
+        seen.add(key)
+        who = d.get("counterparty") or "counterparty"
+        items = []
+        if inco == "FOB" and side == "SELL":
+            platts = bool(d.get("is_platts_window"))
+            items.append({
+                "text": "Our BOSTCO terminal nomination" + (" (72h pre-laycan, Platts window)" if platts else ""),
+                "due": (laycan - timedelta(days=3)).isoformat() if platts and laycan else None,
+                "ok": has_t4,
+            })
+            items.append({"text": f"COA to {who} (day before laycan)",
+                          "due": (laycan - timedelta(days=1)).isoformat() if laycan else None,
+                          "ok": "COA" in docs})
+            items.append({"text": f"{who} nominates vessel/barge", "due": None, "ok": vessel_named})
+        elif inco == "FOB" and side == "BUY":
+            items.append({"text": f"We nominate vessel/barge to {who}", "due": None, "ok": vessel_named})
+            items.append({"text": f"{who} terminal nomination + COA (day before laycan)",
+                          "due": (laycan - timedelta(days=1)).isoformat() if laycan else None,
+                          "ok": "COA" in docs})
+        elif side == "BUY":  # DAP / CIF purchase: seller delivers to us
+            items.append({"text": f"{who} nominates vessel/barge/railcars & ETA", "due": None, "ok": vessel_named})
+            items.append({"text": "We clear dock/track at terminal", "due": None, "ok": has_t4})
+            items.append({"text": "We appoint inspector", "due": None, "ok": has_inspector})
+        else:  # DAP / CIF sale: we deliver
+            items.append({"text": f"We nominate vessel/barge/railcars & ETA to {who}", "due": None, "ok": vessel_named})
+            items.append({"text": f"{who} clears dock/track & appoints inspector", "due": None, "ok": has_inspector})
+        out.append({"incoterm": inco, "side": side, "counterparty": d.get("counterparty"), "items": items})
+    return out
+
+
+# --------------------------------------------------------------------------- serialisation
+
+def leg_view(leg: dict) -> dict:
+    v = dict(leg)
+    v["effective_bbl"] = effective_bbl(leg)
+    v["is_actual"] = leg["actual_bbl"] is not None
+    v["delta_vs_planned"] = (
+        leg["actual_bbl"] - leg["planned_bbl"]
+        if leg["actual_bbl"] is not None and leg["planned_bbl"] is not None else None
+    )
+    v["outturn_pct"] = (
+        (leg["actual_bbl"] - leg["bol_bbl"]) / abs(leg["bol_bbl"]) * 100
+        if leg["actual_bbl"] is not None and leg["bol_bbl"] else None
+    )
+    return v
+
+
+def deal_view(d: dict) -> dict:
+    v = dict(d)
+    v["bbl_equiv"] = deal_bbl(d)
+    v["default_bbl_per_unit"] = default_bbl_per_unit(d.get("contract_unit"), d.get("grade"))
+    return v
+
+
+def movement_summary(ds: Dataset, m: dict, warnings: list[dict]) -> dict:
+    s = dict(m)
+    s["is_potential"] = bool(m["is_potential"])
+    s["deals"] = [deal_view(d) for d in ds.deals.get(m["id"], [])]
+    s["tank_legs"] = [leg_view(t) for t in ds.legs.get(m["id"], [])]
+    docs = ds.docs.get(m["id"], [])
+    s["doc_count"] = len(docs)
+    s["doc_types"] = sorted({d["doc_type"] for d in docs})
+    s["warnings"] = warnings
+    return s
+
+
+def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
+    out = []
+    for t in ds.tanks:
+        current = proj.balance(today, t["id"])
+        worst = None
+        first: dict[str, str] = {}
+        for i in range(0, LOOKAHEAD_DAYS + 1):
+            day = today + timedelta(days=i)
+            bal = proj.balance(day, t["id"])
+            state = limit_state(t, bal)
+            if state:
+                first.setdefault(state, day.isoformat())
+            if state == "danger":
+                excess = bal - t["net_safe_fill"]
+                if worst is None or worst["kind"] != "danger" or excess > worst["excess"]:
+                    worst = {"kind": "danger", "date": day.isoformat(), "bbl": bal, "excess": excess}
+            elif state == "warning" and (worst is None or worst["kind"] == "warning"):
+                short = t["min_circ"] - bal
+                if worst is None or short > worst["excess"]:
+                    worst = {"kind": "warning", "date": day.isoformat(), "bbl": bal, "excess": short}
+        if worst:
+            worst["since"] = first[worst["kind"]]  # first day of that breach within the look-ahead
+        out.append({
+            **t,
+            "current_bbl": current,
+            "pct_net": current / t["net_safe_fill"] * 100 if t["net_safe_fill"] else 0,
+            "ullage_bbl": t["net_safe_fill"] - current,
+            "worst_breach": worst,
+            "lookahead_days": LOOKAHEAD_DAYS,
+        })
+    return out
+
+
+def term_summary(ds: Dataset) -> list[dict]:
+    groups: dict[str, dict] = {}
+    for mid, deals in ds.deals.items():
+        m = ds.movements.get(mid)
+        if not m:
+            continue
+        for d in deals:
+            stem = d.get("term_stem")
+            if not stem:
+                continue
+            g = groups.setdefault(stem, {
+                "term_stem": stem, "sides": set(), "counterparties": set(), "grades": set(),
+                "liftings": [],
+            })
+            g["sides"].add(d["side"])
+            if d.get("counterparty"):
+                g["counterparties"].add(d["counterparty"])
+            if d.get("grade"):
+                g["grades"].add(d["grade"])
+            g["liftings"].append({
+                "lifting_no": d.get("term_lifting_no"),
+                "trade_number": d.get("trade_number"),
+                "movement_id": mid,
+                "move_code": m["move_code"],
+                "move_date": m["move_date"],
+                "stage": m["stage"],
+                "bbl_equiv": deal_bbl(d),
+                "description": m.get("description"),
+            })
+    out = []
+    for g in groups.values():
+        lifts = sorted(g["liftings"], key=lambda x: (x["lifting_no"] or 0, x["move_date"]))
+        numbers = [x["lifting_no"] for x in lifts if x["lifting_no"] is not None]
+        out.append({
+            "term_stem": g["term_stem"],
+            "side": "/".join(sorted(g["sides"])),
+            "counterparty": ", ".join(sorted(g["counterparties"])) or None,
+            "grade": ", ".join(sorted(g["grades"])) or None,
+            "lifting_count": len(lifts),
+            "latest_lifting_no": max(numbers) if numbers else None,
+            "last_date": max(x["move_date"] for x in lifts),
+            "total_bbl": sum(x["bbl_equiv"] or 0 for x in lifts),
+            "missing_numbers": sorted(set(range(1, max(numbers) + 1)) - set(numbers)) if numbers else [],
+            "liftings": lifts,
+        })
+    out.sort(key=lambda g: g["last_date"], reverse=True)
+    return out
+
+
+def next_move_code(conn, move_date) -> str:
+    d = parse_date(move_date)
+    prefix = f"FO-{d:%y%m}-"
+    best = 0
+    for row in conn.execute("SELECT move_code FROM movements WHERE move_code LIKE ?", (prefix + "%",)):
+        tail = row["move_code"][len(prefix):]
+        if tail.isdigit():
+            best = max(best, int(tail))
+    return f"{prefix}{best + 1:03d}"

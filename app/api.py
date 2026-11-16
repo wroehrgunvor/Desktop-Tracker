@@ -1,0 +1,987 @@
+"""HTTP API + static frontend."""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import sqlite3
+import tempfile
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import config, db, domain, export_xlsx, intake, mailread, vault
+from .backup import BackupEngine
+from .constants import (
+    DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES, SIDES, STAGES, UNITS,
+    default_bbl_per_unit, parse_term,
+)
+
+log = logging.getLogger("tracker.api")
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+NO_DIRTY_PREFIXES = ("/api/backup", "/api/export", "/api/heartbeat", "/api/settings",
+                     "/api/documents/auto-match")
+
+engine = BackupEngine(exporter=lambda: export_xlsx.write_snapshot())
+
+
+def today() -> date:
+    override = os.environ.get("FOT_TODAY")
+    return date.fromisoformat(override) if override else date.today()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = config.load_settings()
+    db.set_active_path(settings["db_path"])
+    with db.session() as conn:
+        db.init_db(conn)
+    app.state.last_heartbeat = time.monotonic()
+    if not os.environ.get("FOT_NO_AUTO_BACKUP"):
+        engine.start()
+    yield
+    engine.shutdown()
+
+
+app = FastAPI(title="Fuel Oil Ops Tracker", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def track_writes(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if (request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/")
+            and response.status_code < 400
+            and not path.startswith(NO_DIRTY_PREFIXES)
+            and not path.endswith(("/open", "/reveal"))):
+        engine.mark_dirty()
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, exc: ValueError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(sqlite3.IntegrityError)
+async def integrity_error_handler(request: Request, exc: sqlite3.IntegrityError):
+    return JSONResponse(status_code=409, content={"detail": f"Database constraint: {exc}"})
+
+
+# --------------------------------------------------------------------------- validation
+
+def _enum(values, nullable=True):
+    return ("enum", values, nullable)
+
+
+FIELDS = {
+    "movements": {
+        "move_date": ("date", None, False),
+        "window_start": ("date", None, True),
+        "window_end": ("date", None, True),
+        "stage": _enum(STAGES, False),
+        "is_potential": ("bool", None, False),
+        "movement_type": _enum(MOVEMENT_TYPES, False),
+        "location": _enum(LOCATIONS, False),
+        "description": ("text", None, True),
+        "transport": ("text", None, True),
+        "t4_number": ("upper", None, True),
+        "linkage": ("upper", None, True),
+        "inspector": _enum(INSPECTORS),
+        "notes": ("text", None, True),
+        "sort_order": ("int", None, False),
+    },
+    "deal_legs": {
+        "side": _enum(SIDES, False),
+        "trade_number": ("upper", None, True),
+        "counterparty": ("text", None, True),
+        "grade": _enum(GRADES),
+        "incoterm": _enum(INCOTERMS),
+        "contract_qty": ("float", None, True),
+        "contract_unit": _enum(UNITS, False),
+        "est_bbl_per_unit": ("float", None, True),
+        "is_platts_window": ("bool", None, False),
+        "term_stem": ("upper", None, True),
+        "term_lifting_no": ("int", None, True),
+        "notes": ("text", None, True),
+    },
+    "tank_legs": {
+        "tank_id": ("text", None, False),
+        "planned_bbl": ("float", None, True),
+        "bol_bbl": ("float", None, True),
+        "actual_bbl": ("float", None, True),
+        "measured_sg": ("float", None, True),
+        "notes": ("text", None, True),
+    },
+    "documents": {
+        "movement_id": ("int", None, True),
+        "doc_type": _enum(DOC_TYPES, False),
+        "notes": ("text", None, True),
+    },
+}
+
+
+def clean(table: str, data: dict, required=()) -> dict:
+    spec = FIELDS[table]
+    out = {}
+    for key, value in data.items():
+        if key not in spec:
+            raise HTTPException(422, f"Unknown field '{key}'")
+        kind, values, nullable = spec[key]
+        if isinstance(value, str):
+            value = value.strip()
+            if value == "":
+                value = None
+        if value is None:
+            if not nullable:
+                raise HTTPException(422, f"'{key}' is required")
+            out[key] = None
+            continue
+        try:
+            if kind == "date":
+                value = date.fromisoformat(str(value)[:10]).isoformat()
+            elif kind == "float":
+                value = float(str(value).replace(",", ""))
+            elif kind == "int":
+                value = int(value)
+            elif kind == "bool":
+                value = 1 if value in (True, 1, "1", "true", "True", "yes") else 0
+            elif kind == "upper":
+                value = str(value).upper()
+            elif kind == "enum":
+                value = str(value).upper() if values not in (STAGES, DOC_TYPES) else str(value)
+                if value not in values:
+                    raise ValueError
+            else:
+                value = str(value)
+        except (TypeError, ValueError):
+            raise HTTPException(422, f"Invalid value for '{key}': {data[key]!r}") from None
+        out[key] = value
+    for key in required:
+        if out.get(key) is None:
+            raise HTTPException(422, f"'{key}' is required")
+    return out
+
+
+def _update(conn, table: str, row_id: int, values: dict) -> None:
+    if not values:
+        return
+    cols = ", ".join(f"{k} = ?" for k in values)
+    cur = conn.execute(f"UPDATE {table} SET {cols} WHERE id = ?", (*values.values(), row_id))
+    if cur.rowcount == 0:
+        raise HTTPException(404, f"{table} {row_id} not found")
+
+
+def _insert(conn, table: str, values: dict) -> int:
+    cols = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    return conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", tuple(values.values())).lastrowid
+
+
+def _touch(conn, movement_id: int) -> None:
+    conn.execute("UPDATE movements SET updated_at = ? WHERE id = ?",
+                 (datetime.now().isoformat(timespec="seconds"), movement_id))
+
+
+def _movement_or_404(conn, movement_id: int) -> dict:
+    row = conn.execute("SELECT * FROM movements WHERE id = ?", (movement_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Movement {movement_id} not found")
+    return dict(row)
+
+
+def _check_tank(conn, tank_id):
+    if tank_id is not None and not conn.execute("SELECT 1 FROM tanks WHERE id = ?", (tank_id,)).fetchone():
+        raise HTTPException(422, f"Unknown tank '{tank_id}'")
+
+
+# --------------------------------------------------------------------------- meta & board
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "db": str(db.active_path())}
+
+
+@app.post("/api/heartbeat")
+def heartbeat(request: Request):
+    request.app.state.last_heartbeat = time.monotonic()
+    return {"ok": True}
+
+
+@app.get("/api/meta")
+def meta():
+    with db.session() as conn:
+        tanks = [dict(r) for r in conn.execute("SELECT * FROM tanks ORDER BY sort_order")]
+    return {
+        "today": today().isoformat(),
+        "stages": STAGES, "movement_types": MOVEMENT_TYPES, "locations": LOCATIONS,
+        "inspectors": INSPECTORS, "sides": SIDES, "grades": GRADES, "incoterms": INCOTERMS,
+        "units": UNITS, "doc_types": DOC_TYPES, "tanks": tanks,
+        "default_bbl_per_unit": {
+            u: {g: default_bbl_per_unit(u, g) for g in GRADES} for u in UNITS
+        },
+    }
+
+
+@app.get("/api/board")
+def board():
+    t = today()
+    with db.session() as conn:
+        ds = domain.load(conn)
+    warnings, proj = domain.analyze(ds, t, config.load_settings())
+    # End-of-day tank balances for every day shown on the board (the Excel T:Y running balance).
+    eod = {}
+    for iso in sorted({m["move_date"] for m in ds.movements.values()} | {t.isoformat()}):
+        day = domain.parse_date(iso)
+        if day < proj.start:
+            continue
+        eod[iso] = {
+            tid: {"bbl": proj.balance(day, tid),
+                  "state": domain.limit_state(ds.tank_by_id[tid], proj.balance(day, tid))}
+            for tid in proj.tank_ids
+        }
+    return {
+        "today": t.isoformat(),
+        "movements": [domain.movement_summary(ds, m, warnings.get(m["id"], [])) for m in ds.movements.values()],
+        "tanks": domain.tank_strip(ds, proj, t),
+        "eod": eod,
+        "unassigned_docs": len(ds.unassigned_docs),
+    }
+
+
+def movement_detail(conn, movement_id: int) -> dict:
+    _movement_or_404(conn, movement_id)
+    t = today()
+    ds = domain.load(conn)
+    warnings, proj = domain.analyze(ds, t, config.load_settings())
+    m = ds.movements[movement_id]
+    out = domain.movement_summary(ds, m, warnings.get(movement_id, []))
+    out["documents"] = ds.docs.get(movement_id, [])
+    out["checklist"] = domain.stage_checklist(ds, m)
+    out["stage_gaps"] = domain.stage_gaps(ds, m)
+    out["reminders"] = domain.incoterm_reminders(ds, m)
+    out["position"] = domain.deal_position(ds, movement_id)
+    out["provisional"] = domain.suggest_provisional_leg(ds, m, proj)
+    day = domain.parse_date(m["move_date"])
+    out["tank_context"] = {
+        leg["tank_id"]: {
+            "eod_bbl": proj.balance(day, leg["tank_id"]),
+            "state": domain.limit_state(ds.tank_by_id[leg["tank_id"]], proj.balance(day, leg["tank_id"])),
+        }
+        for leg in ds.legs.get(movement_id, [])
+    }
+    return out
+
+
+# --------------------------------------------------------------------------- movements
+
+@app.get("/api/movements/{movement_id}")
+def get_movement(movement_id: int):
+    with db.session() as conn:
+        return movement_detail(conn, movement_id)
+
+
+@app.post("/api/movements")
+def create_movement(payload: dict = Body(...)):
+    payload = dict(payload)
+    payload.setdefault("stage", "Booked")
+    payload.setdefault("location", "BOSTCO")
+    values = clean("movements", payload, required=("move_date", "movement_type", "location"))
+    with db.session() as conn:
+        with conn:
+            values["move_code"] = domain.next_move_code(conn, values["move_date"])
+            mid = _insert(conn, "movements", values)
+        return movement_detail(conn, mid)
+
+
+@app.put("/api/movements/{movement_id}")
+def update_movement(movement_id: int, payload: dict = Body(...)):
+    values = clean("movements", payload)
+    with db.session() as conn:
+        with conn:
+            _movement_or_404(conn, movement_id)
+            values["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            _update(conn, "movements", movement_id, values)
+        return movement_detail(conn, movement_id)
+
+
+@app.delete("/api/movements/{movement_id}")
+def delete_movement(movement_id: int):
+    with db.session() as conn:
+        _movement_or_404(conn, movement_id)
+        docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE movement_id = ?", (movement_id,))]
+        with conn:
+            for d in docs:
+                new_rel = vault.relocate(d["rel_path"], vault.folder_for(None))
+                conn.execute("UPDATE documents SET movement_id = NULL, rel_path = ? WHERE id = ?", (new_rel, d["id"]))
+            conn.execute("DELETE FROM movements WHERE id = ?", (movement_id,))
+    return {"deleted": movement_id, "documents_unassigned": len(docs)}
+
+
+@app.post("/api/movements/{movement_id}/duplicate")
+def duplicate_movement(movement_id: int):
+    with db.session() as conn:
+        src = _movement_or_404(conn, movement_id)
+        with conn:
+            copy = {k: src[k] for k in ("move_date", "window_start", "window_end", "is_potential", "movement_type",
+                                        "location", "description", "transport", "inspector", "notes")}
+            copy["stage"] = "Booked"
+            copy["move_code"] = domain.next_move_code(conn, src["move_date"])
+            new_id = _insert(conn, "movements", copy)
+            for d in conn.execute("SELECT * FROM deal_legs WHERE movement_id = ?", (movement_id,)).fetchall():
+                row = {k: d[k] for k in d.keys() if k not in ("id", "movement_id", "trade_number", "term_lifting_no")}
+                row["movement_id"] = new_id
+                _insert(conn, "deal_legs", row)
+            for t in conn.execute("SELECT * FROM tank_legs WHERE movement_id = ?", (movement_id,)).fetchall():
+                _insert(conn, "tank_legs", {"movement_id": new_id, "tank_id": t["tank_id"],
+                                            "planned_bbl": domain.effective_bbl(dict(t))})
+        return movement_detail(conn, new_id)
+
+
+# --------------------------------------------------------------------------- deal legs
+
+def _deal_defaults(values: dict, existing: dict | None, payload: dict) -> dict:
+    merged = {**(existing or {}), **values}
+    if "trade_number" in values and "term_stem" not in payload:
+        stem, lifting = parse_term(values["trade_number"])
+        values["term_stem"], values["term_lifting_no"] = stem, lifting
+    if existing is None and values.get("est_bbl_per_unit") is None:
+        values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit") or "BBL", merged.get("grade"))
+    elif existing is not None and ("contract_unit" in values or "grade" in values) and "est_bbl_per_unit" not in payload:
+        old_default = default_bbl_per_unit(existing.get("contract_unit"), existing.get("grade"))
+        if existing.get("est_bbl_per_unit") in (None, old_default):
+            values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit"), merged.get("grade"))
+    return values
+
+
+@app.post("/api/movements/{movement_id}/deals")
+def create_deal(movement_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    payload.setdefault("side", "BUY")
+    payload.setdefault("contract_unit", "KB")
+    values = clean("deal_legs", payload, required=("side",))
+    with db.session() as conn:
+        with conn:
+            _movement_or_404(conn, movement_id)
+            values = _deal_defaults(values, None, payload)
+            values["movement_id"] = movement_id
+            _insert(conn, "deal_legs", values)
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+@app.put("/api/deals/{deal_id}")
+def update_deal(deal_id: int, payload: dict = Body(...)):
+    values = clean("deal_legs", payload)
+    with db.session() as conn:
+        row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Deal leg {deal_id} not found")
+        with conn:
+            values = _deal_defaults(values, dict(row), payload)
+            _update(conn, "deal_legs", deal_id, values)
+            _touch(conn, row["movement_id"])
+        return movement_detail(conn, row["movement_id"])
+
+
+@app.delete("/api/deals/{deal_id}")
+def delete_deal(deal_id: int):
+    with db.session() as conn:
+        row = conn.execute("SELECT movement_id FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Deal leg {deal_id} not found")
+        with conn:
+            conn.execute("DELETE FROM deal_legs WHERE id = ?", (deal_id,))
+            _touch(conn, row["movement_id"])
+        return movement_detail(conn, row["movement_id"])
+
+
+# --------------------------------------------------------------------------- tank legs
+
+@app.post("/api/movements/{movement_id}/tank-legs")
+def create_tank_leg(movement_id: int, payload: dict = Body(...)):
+    values = clean("tank_legs", payload, required=("tank_id",))
+    with db.session() as conn:
+        _check_tank(conn, values["tank_id"])
+        with conn:
+            _movement_or_404(conn, movement_id)
+            values["movement_id"] = movement_id
+            _insert(conn, "tank_legs", values)
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+@app.post("/api/movements/{movement_id}/provisional-leg")
+def create_provisional_leg(movement_id: int, payload: dict = Body(default={})):
+    with db.session() as conn:
+        _movement_or_404(conn, movement_id)
+        ds = domain.load(conn)
+        proj = domain.project(ds, domain.horizon(ds, today()))
+        suggestion = domain.suggest_provisional_leg(ds, ds.movements[movement_id], proj)
+        if not suggestion:
+            raise HTTPException(422, "Deal legs need a quantity (and must not net to zero) to estimate barrels")
+        tank_id = payload.get("tank_id") or suggestion["tank_id"]
+        _check_tank(conn, tank_id)
+        with conn:
+            _insert(conn, "tank_legs", {"movement_id": movement_id, "tank_id": tank_id,
+                                        "planned_bbl": suggestion["planned_bbl"],
+                                        "notes": "Provisional from deal legs"})
+            m = ds.movements[movement_id]
+            if m["stage"] == "Booked":
+                conn.execute("UPDATE movements SET stage = 'Planned' WHERE id = ?", (movement_id,))
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+@app.put("/api/tank-legs/{leg_id}")
+def update_tank_leg(leg_id: int, payload: dict = Body(...)):
+    values = clean("tank_legs", payload)
+    with db.session() as conn:
+        row = conn.execute("SELECT movement_id FROM tank_legs WHERE id = ?", (leg_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Tank leg {leg_id} not found")
+        if "tank_id" in values:
+            _check_tank(conn, values["tank_id"])
+        with conn:
+            _update(conn, "tank_legs", leg_id, values)
+            _touch(conn, row["movement_id"])
+        return movement_detail(conn, row["movement_id"])
+
+
+@app.delete("/api/tank-legs/{leg_id}")
+def delete_tank_leg(leg_id: int):
+    with db.session() as conn:
+        row = conn.execute("SELECT movement_id FROM tank_legs WHERE id = ?", (leg_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Tank leg {leg_id} not found")
+        with conn:
+            conn.execute("DELETE FROM tank_legs WHERE id = ?", (leg_id,))
+            _touch(conn, row["movement_id"])
+        return movement_detail(conn, row["movement_id"])
+
+
+# --------------------------------------------------------------------------- projection & gauges
+
+@app.get("/api/projection")
+def projection(start: str | None = None, end: str | None = None, include_potential: bool = True):
+    t = today()
+    with db.session() as conn:
+        ds = domain.load(conn)
+    s = domain.parse_date(start) or (t - timedelta(days=30))
+    e = domain.parse_date(end) or domain.horizon(ds, t)
+    proj = domain.project(ds, max(e, t), include_potential=include_potential)
+    moves_by_day: dict[str, list] = {}
+    for m in ds.movements.values():
+        if m["is_potential"] and not include_potential:
+            continue
+        if ds.legs.get(m["id"]):
+            moves_by_day.setdefault(m["move_date"], []).append(
+                {"id": m["id"], "code": m["move_code"], "potential": bool(m["is_potential"]),
+                 "description": m.get("description")})
+    gauges: dict[str, dict] = {}
+    for g in ds.gauges:
+        d = domain.parse_date(g["gauge_date"])
+        prior = proj.prior_book.get((d, g["tank_id"]))
+        gauges.setdefault(g["gauge_date"], {})[g["tank_id"]] = {
+            "gauged_bbl": g["gauged_bbl"],
+            "prior_book_bbl": prior if d > proj.start else None,
+            "variance_bbl": g["gauged_bbl"] - prior if prior is not None and d > proj.start else None,
+        }
+    days = []
+    day = s
+    while day <= e:
+        bal = {tid: proj.balance(day, tid) for tid in proj.tank_ids}
+        iso = day.isoformat()
+        days.append({
+            "date": iso,
+            "balances": bal,
+            "states": {tid: domain.limit_state(ds.tank_by_id[tid], v) for tid, v in bal.items()},
+            "lsfo": sum(v for tid, v in bal.items() if ds.tank_by_id[tid]["grade"] == "LSFO"),
+            "hsfo": sum(v for tid, v in bal.items() if ds.tank_by_id[tid]["grade"] == "HSFO"),
+            "moves": moves_by_day.get(iso, []),
+            "gauges": gauges.get(iso),
+        })
+        day += timedelta(days=1)
+    return {"today": t.isoformat(), "start": s.isoformat(), "end": e.isoformat(),
+            "include_potential": include_potential, "tanks": ds.tanks, "days": days}
+
+
+@app.get("/api/gauges")
+def list_gauges():
+    with db.session() as conn:
+        ds = domain.load(conn)
+    if not ds.gauges:
+        return []
+    last = max(domain.parse_date(g["gauge_date"]) for g in ds.gauges)
+    proj = domain.project(ds, last)
+    out = []
+    for g in reversed(ds.gauges):
+        d = domain.parse_date(g["gauge_date"])
+        prior = proj.prior_book.get((d, g["tank_id"])) if d > proj.start else None
+        out.append({**g, "prior_book_bbl": prior,
+                    "variance_bbl": g["gauged_bbl"] - prior if prior is not None else None})
+    return out
+
+
+@app.get("/api/gauges/book")
+def gauge_book(on: str):
+    d = domain.parse_date(on)
+    with db.session() as conn:
+        ds = domain.load(conn)
+    same_day = {g["id"] for g in ds.gauges if g["gauge_date"] == d.isoformat()}
+    proj = domain.project(ds, d, skip_gauge_ids=same_day)
+    existing = {g["tank_id"]: g for g in ds.gauges if g["id"] in same_day}
+    return {
+        "date": d.isoformat(),
+        "tanks": [
+            {"tank_id": t["id"], "grade": t["grade"], "book_bbl": proj.balance(d, t["id"]),
+             "existing": existing.get(t["id"])}
+            for t in ds.tanks
+        ],
+    }
+
+
+@app.post("/api/gauges/batch")
+def save_gauges(payload: dict = Body(...)):
+    d = domain.parse_date(payload.get("gauge_date"))
+    if not d:
+        raise HTTPException(422, "gauge_date is required")
+    entries = payload.get("entries") or []
+    with db.session() as conn:
+        with conn:
+            for e in entries:
+                _check_tank(conn, e.get("tank_id"))
+                value = e.get("gauged_bbl")
+                if value in (None, ""):
+                    conn.execute("DELETE FROM gauges WHERE gauge_date = ? AND tank_id = ?", (d.isoformat(), e["tank_id"]))
+                    continue
+                conn.execute(
+                    "INSERT INTO gauges (gauge_date, tank_id, gauged_bbl, notes) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(gauge_date, tank_id) DO UPDATE SET gauged_bbl = excluded.gauged_bbl, "
+                    "notes = excluded.notes",
+                    (d.isoformat(), e["tank_id"], float(str(value).replace(",", "")), e.get("notes") or None),
+                )
+    return list_gauges()
+
+
+@app.delete("/api/gauges/{gauge_id}")
+def delete_gauge(gauge_id: int):
+    with db.session() as conn:
+        with conn:
+            conn.execute("DELETE FROM gauges WHERE id = ?", (gauge_id,))
+    return list_gauges()
+
+
+# --------------------------------------------------------------------------- terms & paperwork
+
+@app.get("/api/terms")
+def terms():
+    with db.session() as conn:
+        ds = domain.load(conn)
+    return domain.term_summary(ds)
+
+
+@app.get("/api/paperwork")
+def paperwork():
+    with db.session() as conn:
+        ds = domain.load(conn)
+    warnings, _ = domain.analyze(ds, today(), config.load_settings())
+    out = []
+    for m in ds.movements.values():
+        for w in warnings.get(m["id"], []):
+            if w["code"] == "paperwork":
+                out.append({"movement_id": m["id"], "move_code": m["move_code"], "move_date": m["move_date"],
+                            "description": m.get("description"), "stage": m["stage"],
+                            "movement_type": m["movement_type"], "missing": w["missing"]})
+    out.sort(key=lambda x: x["move_date"])
+    return out
+
+
+# --------------------------------------------------------------------------- documents
+
+def _doc_or_404(conn, doc_id: int) -> dict:
+    row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Document {doc_id} not found")
+    return dict(row)
+
+
+@app.get("/api/documents")
+def list_documents(unassigned: bool = False):
+    with db.session() as conn:
+        sql = "SELECT * FROM documents" + (" WHERE movement_id IS NULL" if unassigned else "") + " ORDER BY added_at DESC"
+        docs = [dict(r) for r in conn.execute(sql)]
+    for d in docs:
+        try:
+            d["exists"] = vault.abs_path(d["rel_path"]).exists()
+        except ValueError:
+            d["exists"] = False
+    return docs
+
+
+@app.post("/api/documents/upload")
+def upload_documents(files: list[UploadFile] = File(...), movement_id: int | None = Form(None),
+                     doc_type: str | None = Form(None)):
+    if doc_type and doc_type not in DOC_TYPES:
+        raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
+    results = []
+    with db.session() as conn:
+        movement = _movement_or_404(conn, movement_id) if movement_id else None
+        for upload in files:
+            filename = os.path.basename(upload.filename or "document")
+            fd, tmp_name = tempfile.mkstemp(dir=vault.staging_dir(), suffix=".upload")
+            tmp = Path(tmp_name)
+            h = hashlib.sha256()
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    for chunk in iter(lambda: upload.file.read(1024 * 1024), b""):
+                        h.update(chunk)
+                        out.write(chunk)
+                digest = h.hexdigest()
+                existing = conn.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
+                if existing:
+                    existing = dict(existing)
+                    if existing["movement_id"] is None and movement:
+                        new_rel = vault.relocate(existing["rel_path"], vault.folder_for(movement))
+                        with conn:
+                            conn.execute("UPDATE documents SET movement_id = ?, rel_path = ? WHERE id = ?",
+                                         (movement["id"], new_rel, existing["id"]))
+                            _touch(conn, movement["id"])
+                        results.append({"filename": filename, "status": "linked", "document_id": existing["id"]})
+                    else:
+                        where = None
+                        if existing["movement_id"]:
+                            mv = conn.execute("SELECT move_code FROM movements WHERE id = ?",
+                                              (existing["movement_id"],)).fetchone()
+                            where = mv["move_code"] if mv else None
+                        results.append({"filename": filename, "status": "duplicate", "document_id": existing["id"],
+                                        "existing_filename": existing["filename"], "linked_to": where})
+                    continue
+                rel = vault.place_file(tmp, vault.folder_for(movement), filename)
+                with conn:
+                    doc_id = _insert(conn, "documents", {
+                        "movement_id": movement["id"] if movement else None,
+                        "doc_type": doc_type or vault.guess_doc_type(filename),
+                        "filename": filename, "rel_path": rel, "sha256": digest,
+                    })
+                    if movement:
+                        _touch(conn, movement["id"])
+                results.append({"filename": filename, "status": "added", "document_id": doc_id, "rel_path": rel})
+            finally:
+                tmp.unlink(missing_ok=True)
+    return {"results": results}
+
+
+@app.put("/api/documents/{doc_id}")
+def update_document(doc_id: int, payload: dict = Body(...)):
+    values = clean("documents", payload)
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+        if "movement_id" in values and values["movement_id"] != doc["movement_id"]:
+            movement = _movement_or_404(conn, values["movement_id"]) if values["movement_id"] else None
+            values["rel_path"] = vault.relocate(doc["rel_path"], vault.folder_for(movement))
+        with conn:
+            _update(conn, "documents", doc_id, values)
+            for mid in {doc["movement_id"], values.get("movement_id")} - {None}:
+                _touch(conn, mid)
+        return _doc_or_404(conn, doc_id)
+
+
+@app.delete("/api/documents/{doc_id}")
+def delete_document(doc_id: int):
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+        with conn:
+            conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            if doc["movement_id"]:
+                _touch(conn, doc["movement_id"])
+    vault.remove_file(doc["rel_path"])
+    return {"deleted": doc_id}
+
+
+@app.post("/api/documents/{doc_id}/open")
+def open_document(doc_id: int):
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+    try:
+        vault.open_native(doc["rel_path"])
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return {"ok": True}
+
+
+@app.post("/api/documents/{doc_id}/reveal")
+def reveal_document(doc_id: int):
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+    vault.reveal(doc["rel_path"])
+    return {"ok": True}
+
+
+@app.post("/api/documents/auto-match")
+def auto_match():
+    with db.session() as conn:
+        ds = domain.load(conn)
+    index = vault.build_index(ds)
+    return {"results": [vault.match_document(d, ds, index) for d in ds.unassigned_docs]}
+
+
+# --------------------------------------------------------------------------- reading emails
+
+_parsed_mail: dict[str, mailread.Message] = {}  # by content hash; a dialog reads the same file several times
+
+
+def _message_for(doc: dict) -> mailread.Message | None:
+    """The parsed email behind a document, or None when the file type is not one that is read."""
+    cached = _parsed_mail.get(doc["sha256"])
+    if cached is not None:
+        return cached
+    try:
+        path = vault.abs_path(doc["rel_path"])
+    except ValueError:
+        raise mailread.Unreadable("The document's path is outside the document vault.") from None
+    if not path.exists():
+        raise mailread.Unreadable("The file is not on this PC (OneDrive may not have downloaded it yet).")
+    message = mailread.read(path)
+    if message is None:
+        return None
+    if not message.is_mail:
+        message.subject = Path(doc["filename"]).stem
+    while len(_parsed_mail) >= 12:
+        _parsed_mail.pop(next(iter(_parsed_mail)))
+    _parsed_mail[doc["sha256"]] = message
+    return message
+
+
+def _movement_choice(value):
+    if value in (None, "", "auto"):
+        return None
+    if value == "new":
+        return "new"
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(422, f"Invalid movement {value!r}") from None
+
+
+@app.get("/api/documents/{doc_id}/read")
+def read_document(doc_id: int, movement_id: str | None = None, kind: str | None = None):
+    """Read a filed email and say what it would change. Nothing is written."""
+    choice = _movement_choice(movement_id)
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+        try:
+            message = _message_for(doc)
+        except mailread.Unreadable as exc:
+            return {"readable": False, "reason": str(exc), "document": doc}
+        if message is None:
+            return {"readable": False, "reason": "Only .msg, .eml, .pdf and .txt files are read.", "document": doc}
+        ds = domain.load(conn)
+    p = intake.propose(message, ds, kind=kind, choice=choice, linked_id=doc["movement_id"], today=today())
+    target = ds.movements.get(p.movement_id) if p.mode == "existing" else None
+    doc_type = p.doc_type or doc["doc_type"]
+    return {
+        "readable": True,
+        "document": doc,
+        "kind": p.kind,
+        "kinds": [[k, label] for k, label in intake.KIND_LABELS.items()],
+        "mail": {
+            "subject": message.subject,
+            "from": " ".join(x for x in (message.sender_name, f"<{message.sender_email}>" if message.sender_email
+                                         and message.sender_email != message.sender_name else "") if x),
+            "sent": message.sent.isoformat(timespec="minutes") if message.sent else None,
+            "attachments": [a.name for a in message.attachments],
+            "is_mail": message.is_mail,
+        },
+        "facts": p.facts,
+        "doc_type": doc_type,
+        "target": {
+            "mode": p.mode,
+            "movement_id": target["id"] if target else None,
+            "move_code": target["move_code"] if target else None,
+            "label": intake.movement_label(target) if target else None,
+            "stage": target["stage"] if target else None,
+            "reason": p.reason,
+        },
+        "candidates": p.candidates,
+        "allow_new": p.allow_new,
+        "new_movement": p.new_movement,
+        "changes": [c.public() for c in p.changes],
+        "notes": p.notes,
+        # Already filed where it belongs and nothing to change: the dialog has nothing to ask.
+        "nothing_to_do": bool(target and not p.changes and doc["movement_id"] == target["id"]
+                              and doc["doc_type"] == doc_type),
+    }
+
+
+def _apply_operation(conn, movement_id: int, op: tuple) -> None:
+    action = op[0]
+    if action == "movement":
+        _update(conn, "movements", movement_id, clean("movements", dict(op[1])))
+    elif action == "deal_insert":
+        payload = dict(op[1])
+        values = _deal_defaults(clean("deal_legs", payload, required=("side",)), None, payload)
+        values["movement_id"] = movement_id
+        _insert(conn, "deal_legs", values)
+    elif action == "deal_update":
+        row = conn.execute("SELECT * FROM deal_legs WHERE id = ? AND movement_id = ?", (op[1], movement_id)).fetchone()
+        if not row:
+            raise HTTPException(409, "The deal leg changed while the email was open — read it again")
+        payload = dict(op[2])
+        _update(conn, "deal_legs", op[1], _deal_defaults(clean("deal_legs", payload), dict(row), payload))
+    elif action == "leg_insert":
+        values = clean("tank_legs", dict(op[1]), required=("tank_id",))
+        _check_tank(conn, values["tank_id"])
+        values["movement_id"] = movement_id
+        _insert(conn, "tank_legs", values)
+    elif action == "leg_update":
+        cur = conn.execute("SELECT 1 FROM tank_legs WHERE id = ? AND movement_id = ?", (op[1], movement_id)).fetchone()
+        if not cur:
+            raise HTTPException(409, "The tank leg changed while the email was open — read it again")
+        _update(conn, "tank_legs", op[1], clean("tank_legs", dict(op[2])))
+    elif action == "leg_delete":
+        conn.execute("DELETE FROM tank_legs WHERE id = ? AND movement_id = ?", (op[1], movement_id))
+    else:  # pragma: no cover - guards against a new operation being added in intake.py only
+        raise HTTPException(500, f"Unknown operation {action!r}")
+
+
+@app.post("/api/documents/{doc_id}/apply")
+def apply_document(doc_id: int, payload: dict = Body(...)):
+    """File the email on a movement and apply the changes the user ticked (none = file only)."""
+    choice = _movement_choice(payload.get("movement_id"))
+    selected = {str(c) for c in (payload.get("changes") or [])}
+    doc_type = payload.get("doc_type") or None
+    if doc_type and doc_type not in DOC_TYPES:
+        raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
+    if choice is None:
+        raise HTTPException(422, "Pick the movement this email belongs to")
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+        try:
+            message = _message_for(doc)
+        except mailread.Unreadable as exc:
+            raise HTTPException(422, str(exc)) from None
+        if message is None:
+            raise HTTPException(422, "Only .msg, .eml, .pdf and .txt files are read")
+        if isinstance(choice, int):
+            _movement_or_404(conn, choice)
+        ds = domain.load(conn)
+        # Worked out again from the data as it is now; only the ids the user ticked are applied.
+        p = intake.propose(message, ds, kind=payload.get("kind"), choice=choice, linked_id=doc["movement_id"],
+                           today=today())
+        applied = []
+        with conn:
+            if p.mode == "new":
+                if not (p.allow_new and p.new_movement):
+                    raise HTTPException(422, "This kind of email cannot create a movement")
+                fields = {k: p.new_movement.get(k) for k in
+                          ("move_date", "movement_type", "location", "description", "window_start", "window_end", "notes")}
+                overrides = payload.get("new_movement") or {}
+                fields.update({k: overrides[k] for k in ("move_date", "movement_type", "location", "description")
+                               if k in overrides})
+                fields["stage"] = "Booked"
+                values = clean("movements", fields, required=("move_date", "movement_type", "location"))
+                values["move_code"] = domain.next_move_code(conn, values["move_date"])
+                movement_id = _insert(conn, "movements", values)
+                todo = p.changes
+            elif p.mode == "existing":
+                movement_id = p.movement_id
+                todo = [c for c in p.changes if c.id in selected]
+            else:
+                raise HTTPException(422, "Pick the movement this email belongs to")
+            for change in todo:
+                for op in change.ops:
+                    _apply_operation(conn, movement_id, op)
+                applied.append(change.label)
+            movement = _movement_or_404(conn, movement_id)
+            filing = {}
+            if doc["movement_id"] != movement_id:
+                filing["movement_id"] = movement_id
+                filing["rel_path"] = vault.relocate(doc["rel_path"], vault.folder_for(movement))
+            final_type = doc_type or p.doc_type
+            if final_type and final_type != doc["doc_type"]:
+                filing["doc_type"] = final_type
+            _update(conn, "documents", doc_id, filing)
+            for mid in {movement_id, doc["movement_id"]} - {None}:
+                _touch(conn, mid)
+        return {"movement_id": movement_id, "move_code": movement["move_code"], "created": p.mode == "new",
+                "applied": applied, "filed": bool(filing), "movement": movement_detail(conn, movement_id)}
+
+
+# --------------------------------------------------------------------------- backup / export / settings
+
+@app.get("/api/backup/status")
+def backup_status():
+    return engine.status()
+
+
+@app.post("/api/backup/now")
+def backup_now():
+    try:
+        return engine.run("manual")
+    except Exception as exc:
+        raise HTTPException(500, f"Backup failed: {exc}") from None
+
+
+@app.get("/api/backup/snapshots")
+def backup_snapshots():
+    return engine.list_snapshots()
+
+
+@app.post("/api/backup/restore")
+def backup_restore(payload: dict = Body(...)):
+    result = engine.restore(str(payload.get("name") or ""))
+    return {**result, "status": engine.status()}
+
+
+@app.post("/api/export")
+def export_now():
+    try:
+        path = export_xlsx.write_snapshot()
+    except PermissionError as exc:
+        raise HTTPException(423, str(exc)) from None
+    return {"path": str(path)}
+
+
+@app.post("/api/export/open")
+def export_open():
+    path = export_xlsx.export_path()
+    if not path.exists():
+        raise HTTPException(404, "No snapshot yet — export first")
+    os.startfile(str(path))  # type: ignore[attr-defined]
+    return {"ok": True}
+
+
+@app.get("/api/settings")
+def get_settings():
+    s = config.load_settings()
+    return {
+        **s,
+        "active_db_path": str(db.active_path()),
+        "restart_required": Path(s["db_path"]).resolve() != db.active_path().resolve(),
+        "detected_cloud_root": str(config.detect_cloud_root()),
+        "app_home": str(config.app_home()),
+    }
+
+
+@app.put("/api/settings")
+def put_settings(payload: dict = Body(...)):
+    config.save_settings(payload)
+    return get_settings()
+
+
+# --------------------------------------------------------------------------- frontend
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

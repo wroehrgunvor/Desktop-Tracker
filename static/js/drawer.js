@@ -1,0 +1,471 @@
+import { api, post, put, del, upload } from './api.js';
+import { state, on, refreshBoard } from './state.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber } from './util.js';
+import { confirmDialog } from './modals.js';
+import { readUploaded, readDocument, canRead } from './intake.js';
+import { typeChip, locClass } from './colorkey.js';
+
+const drawerEl = () => document.getElementById('drawer');
+let current = null;
+let loadSeq = 0;
+const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
+const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
+
+export function initDrawer() {
+  on('restored', () => { if (state.drawerId) openDrawer(state.drawerId); });
+}
+
+export async function openDrawer(id) {
+  state.drawerId = id;
+  const el = drawerEl();
+  el.classList.add('open');
+  el.setAttribute('aria-hidden', 'false');
+  const mySeq = ++loadSeq;
+  try {
+    const detail = await api(`/movements/${id}`);
+    if (mySeq !== loadSeq) return;
+    current = detail;
+    render();
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+    closeDrawer();
+  }
+}
+
+export function closeDrawer() {
+  state.drawerId = null;
+  current = null;
+  const el = drawerEl();
+  el.classList.remove('open');
+  el.setAttribute('aria-hidden', 'true');
+}
+
+export function isDrawerOpen() {
+  return !!state.drawerId;
+}
+
+async function save(path, body, method = 'PUT') {
+  try {
+    current = await api(path, { method, body });
+    render();
+    refreshBoardSoon();
+    return true;
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+    render();
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------- inputs
+
+function textInput(key, value, onSave, { type = 'text', placeholder = '', cls = '' } = {}) {
+  const input = h('input', { type, value: value ?? '', placeholder, class: cls, dataset: { key } });
+  input.addEventListener('change', () => onSave(input.value));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+  return input;
+}
+
+function numInput(key, value, onSave, { dp = 2, placeholder = '' } = {}) {
+  const input = h('input', {
+    type: 'text', class: 'num', placeholder, dataset: { key },
+    value: value == null ? '' : fmtNum(value, dp),
+  });
+  input.addEventListener('focus', () => { if (value != null) input.value = String(value); input.select(); });
+  input.addEventListener('blur', () => { if (input.value === String(value ?? '')) input.value = value == null ? '' : fmtNum(value, dp); });
+  input.addEventListener('change', () => {
+    const n = parseNumber(input.value);
+    if (Number.isNaN(n)) { toast(`Not a number: ${input.value}`, { kind: 'error' }); input.value = value ?? ''; return; }
+    onSave(n);
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') input.blur(); });
+  return input;
+}
+
+function selectInput(key, values, value, onSave, opts = {}) {
+  const sel = h('select', { dataset: { key } }, options(values, value, opts));
+  sel.addEventListener('change', () => onSave(sel.value));
+  return sel;
+}
+
+function areaInput(key, value, onSave, rows = 2) {
+  const ta = h('textarea', { rows, dataset: { key } }, value ?? '');
+  ta.addEventListener('change', () => onSave(ta.value));
+  return ta;
+}
+
+const field = (label, input, cls = '') => h('div', { class: `f ${cls}` }, h('label', {}, label), input);
+
+// ---------------------------------------------------------------- render
+
+function render() {
+  const el = drawerEl();
+  if (!current) { el.replaceChildren(); return; }
+  const active = document.activeElement;
+  const focusKey = active && el.contains(active) ? active.dataset?.key : null;
+  const scrollTop = el.querySelector('.drawer-body')?.scrollTop ?? 0;
+
+  el.replaceChildren(renderHead(), h('div', { class: 'drawer-body' },
+    renderWarnings(),
+    renderFields(),
+    renderDeals(),
+    renderTankLegs(),
+    renderChecklist(),
+    renderDocuments()));
+
+  const body = el.querySelector('.drawer-body');
+  body.scrollTop = scrollTop;
+  if (focusKey) {
+    const target = el.querySelector(`[data-key="${CSS.escape(focusKey)}"]`);
+    target?.focus();
+  }
+}
+
+async function setStage(stage) {
+  if (!current || stage === current.stage) return;
+  const ok = await save(`/movements/${current.id}`, { stage });
+  if (ok && current.stage_gaps.length) {
+    toast(`Marked ${stage} — still to do: ${current.stage_gaps.map((g) => g.split(': ')[1]).join(', ')}`, { kind: 'warn', timeout: 7000 });
+  }
+}
+
+/** Plain-language "what is left / what comes next" under the stage stepper. */
+function nextStepHints(m) {
+  const idx = m.checklist.findIndex((s) => s.stage === m.stage);
+  const next = m.checklist[idx + 1];
+  const open = m.stage_gaps.map((g) => g.split(': ')[1]);
+  const out = [];
+  if (open.length) out.push(h('div', { class: 'hint gaps' }, h('b', {}, 'Still to do: '), open.join(' · ')));
+  if (next) {
+    const need = next.items.filter((i) => !i.ok).map((i) => i.label);
+    out.push(h('div', { class: `hint ${need.length ? 'next' : 'ready'}` },
+      need.length
+        ? h('span', {}, h('b', {}, `Next — ${next.stage}: `), `needs ${need.join(' · ')}`)
+        : h('span', {}, h('b', {}, `Ready for ${next.stage}`), ' — everything it needs is in place'),
+      h('button', { class: `btn xs ${need.length ? '' : 'primary'}`, onclick: () => setStage(next.stage) }, `Mark ${next.stage} →`)));
+  } else if (!open.length) {
+    out.push(h('div', { class: 'hint ready' }, h('b', {}, '✓ Complete'), ' — actualised, with linkage and the inspector\'s final report on file'));
+  }
+  return out;
+}
+
+function renderHead() {
+  const m = current;
+  const lines = (m.description || '').split('\n').map((s) => s.trim()).filter(Boolean);
+  const stepper = h('div', { class: 'stepper' }, m.checklist.map((step, i) => {
+    const isCurrent = step.stage === m.stage;
+    const gaps = step.items.filter((it) => !it.ok);
+    const mark = step.reached ? (gaps.length ? '!' : '✓') : String(i + 1);
+    return h('button', {
+      class: `step ${step.reached ? 'reached' : ''} ${isCurrent ? 'current' : ''} ${step.reached && gaps.length ? 'has-gaps' : ''}`,
+      title: step.items.map((it) => `${it.ok ? '✓' : '○'} ${it.label}`).join('\n') + '\n\nClick to set the stage',
+      onclick: () => setStage(step.stage),
+    }, h('span', { class: 'mark' }, mark), step.stage);
+  }));
+  const year = m.move_date.slice(0, 4);
+  return h('div', { class: 'drawer-head' },
+    h('div', { class: 'row1' },
+      h('div', { class: 'headline' }, lines[0] || h('span', { class: 'muted' }, 'Untitled movement')),
+      h('button', { class: 'btn xs', title: 'Copy as a new Booked movement (trade numbers cleared)', onclick: duplicate }, 'Duplicate'),
+      h('button', { class: 'btn xs danger', onclick: remove }, 'Delete'),
+      h('button', { class: 'btn xs close', title: 'Close (Esc)', onclick: closeDrawer }, '✕ Close')),
+    h('div', { class: 'meta-line' },
+      h('span', { class: 'code' }, m.move_code),
+      h('span', {}, `${fmtDay(m.move_date)} ${year}`),
+      m.window_start ? h('span', {}, `window ${fmtWindow(m.window_start, m.window_end)}`) : null,
+      typeChip(m.movement_type),
+      h('span', { class: `tag ${locClass(m.location)}` }, m.location),
+      m.is_potential ? h('span', { class: 'pill potential' }, 'potential — not yet firm') : null),
+    lines.length > 1 ? h('div', { class: 'more-lines' }, lines.slice(1).join('\n')) : null,
+    stepper,
+    nextStepHints(m));
+}
+
+async function duplicate() {
+  const copy = await post(`/movements/${current.id}/duplicate`);
+  await refreshBoard();
+  openDrawer(copy.id);
+  toast(`Created ${copy.move_code} (trade numbers cleared)`);
+}
+
+async function remove() {
+  const ok = await confirmDialog(`Delete ${current.move_code}? Its deal and tank legs are removed; linked documents move to the Unassigned Dropzone.`, { okLabel: 'Delete', danger: true });
+  if (!ok) return;
+  const id = current.id;
+  await del(`/movements/${id}`);
+  closeDrawer();
+  await refreshBoard();
+  toast('Movement deleted');
+}
+
+function renderWarnings() {
+  const ws = current.warnings;
+  if (!ws.length) return null;
+  const icon = { danger: '▲', warning: '!', info: 'i' };
+  return h('div', { class: 'warn-list' }, ws.map((w) => h('div', { class: `warn-item ${w.severity}` },
+    h('span', { class: 'ico' }, icon[w.severity] || '!'),
+    h('div', { class: 'txt' }, h('div', { class: 't' }, w.code === 'unallocated' ? 'No tank assigned' : w.title), h('div', {}, w.detail)),
+    w.action?.type === 'provisional_leg'
+      ? h('button', {
+          class: 'btn primary',
+          title: 'Adds a planned tank leg from contract quantity × bbl per unit. You can change the tank or volume afterwards.',
+          onclick: () => save(`/movements/${current.id}/provisional-leg`, { tank_id: w.action.tank_id }, 'POST'),
+        }, `Assign ${fmtSigned(w.action.planned_bbl)} bbl to ${w.action.tank_id}`)
+      : null)));
+}
+
+function renderFields() {
+  const m = current;
+  const meta = state.meta;
+  const saveField = (f) => (v) => save(`/movements/${m.id}`, { [f]: v });
+  return h('div', { class: 'section' },
+    h('header', {}, 'Movement'),
+    h('div', { class: 'content form-grid' },
+      field('Date', textInput('m.move_date', m.move_date, saveField('move_date'), { type: 'date' })),
+      field('Laycan / window from', textInput('m.window_start', m.window_start, saveField('window_start'), { type: 'date' })),
+      field('Laycan / window to', textInput('m.window_end', m.window_end, saveField('window_end'), { type: 'date' })),
+      field('Potential deal', h('label', { class: 'check-label', title: 'Potential deals can be switched off in the Tank Projection' },
+        h('input', { type: 'checkbox', checked: m.is_potential, dataset: { key: 'm.is_potential' }, onchange: (e) => save(`/movements/${m.id}`, { is_potential: e.target.checked }) }),
+        'Not yet firm')),
+      field('Type', selectInput('m.movement_type', meta.movement_types, m.movement_type, saveField('movement_type'))),
+      field('Location', selectInput('m.location', meta.locations, m.location, saveField('location'))),
+      field('Transport (vessel / barge / cars)', textInput('m.transport', m.transport, saveField('transport'), { placeholder: 'TBN' }), 'span2'),
+      field('Inspector', selectInput('m.inspector', meta.inspectors, m.inspector, saveField('inspector'), { blank: true })),
+      field('T4 #', textInput('m.t4_number', m.t4_number, saveField('t4_number'), { cls: 'mono', placeholder: 'KME-GUN-FUELOIL-000-XXX' }), 'span2'),
+      field('Linkage', textInput('m.linkage', m.linkage, saveField('linkage'), { cls: 'mono', placeholder: '000000FUO' })),
+      field('Description', areaInput('m.description', m.description, saveField('description'), 2), 'span4'),
+      field('Notes', areaInput('m.notes', m.notes, saveField('notes'), 2), 'span4'),
+    ));
+}
+
+/** "Sell 20 kb LSFO to Shell · DAP" — one readable line per deal leg. */
+function dealSentence(d) {
+  const verb = d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side);
+  const what = [fmtQty(d.contract_qty, d.contract_unit), d.grade].filter(Boolean).join(' ');
+  const who = d.counterparty ? `${d.side === 'BUY' ? 'from' : d.side === 'SELL' ? 'to' : '·'} ${d.counterparty}` : '';
+  const inco = d.incoterm && d.incoterm !== 'N/A' ? `· ${d.incoterm}` : '';
+  return [verb, what, who, inco].filter(Boolean).join(' ');
+}
+
+function renderDeals() {
+  const m = current;
+  const meta = state.meta;
+  const saveDeal = (d, f) => (v) => save(`/deals/${d.id}`, { [f]: v });
+  const cards = m.deals.map((d) => {
+    const k = (f) => `d.${d.id}.${f}`;
+    const isTerm = !!d.term_stem || d.term_lifting_no != null || termOpen.has(d.id);
+    const unitWord = { KB: 'kb', MT: 'mt', CARS: 'car' }[d.contract_unit];
+    return h('div', { class: 'leg-card' },
+      h('div', { class: 'leg-title' },
+        h('span', { class: `side side-${d.side}` }, d.side === 'INTERNAL' ? 'INT' : d.side),
+        h('span', { class: 'leg-summary' }, dealSentence(d)),
+        d.bbl_equiv == null
+          ? h('span', { class: 'leg-bbl missing' }, 'enter a quantity')
+          : h('span', { class: 'leg-bbl', title: 'Contract quantity × bbl per unit' }, `≈ ${fmtNum(d.bbl_equiv)} bbl`),
+        h('button', {
+          class: 'btn xs danger', title: 'Remove this deal leg',
+          onclick: async () => { if (await confirmDialog(`Remove the ${d.side} ${d.trade_number || ''} leg?`, { okLabel: 'Remove', danger: true })) save(`/deals/${d.id}`, undefined, 'DELETE'); },
+        }, 'Remove')),
+      h('div', { class: 'leg-grid g1' },
+        field('Side', selectInput(k('side'), meta.sides, d.side, saveDeal(d, 'side'))),
+        field('Counterparty', textInput(k('counterparty'), d.counterparty, saveDeal(d, 'counterparty'))),
+        field('Trade #', textInput(k('trade_number'), d.trade_number, saveDeal(d, 'trade_number'), { cls: 'mono', placeholder: 'ZP… / ZS…' })),
+        field('Grade', selectInput(k('grade'), meta.grades, d.grade, saveDeal(d, 'grade'), { blank: true })),
+        field('Incoterm', selectInput(k('incoterm'), meta.incoterms, d.incoterm, saveDeal(d, 'incoterm'), { blank: true }))),
+      h('div', { class: 'leg-grid g2' },
+        field('Quantity', numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
+        field('Unit', selectInput(k('contract_unit'), meta.units, d.contract_unit, saveDeal(d, 'contract_unit'))),
+        h('div', { class: 'f', title: `Used to estimate barrels. Default for this unit and grade: ${d.default_bbl_per_unit}` },
+          h('label', {}, unitWord ? `bbl per ${unitWord}` : 'Conversion'),
+          numInput(k('est_bbl_per_unit'), d.est_bbl_per_unit, saveDeal(d, 'est_bbl_per_unit'), { dp: 2 })),
+        field('Pricing', h('label', { class: 'check-label', title: 'FOB sales in the Platts window need the terminal nomination 72 h before laycan' },
+          h('input', { type: 'checkbox', checked: !!d.is_platts_window, dataset: { key: k('platts') }, onchange: (e) => save(`/deals/${d.id}`, { is_platts_window: e.target.checked }) }),
+          'Platts window')),
+        field('Notes', textInput(k('notes'), d.notes, saveDeal(d, 'notes')))),
+      isTerm
+        ? h('div', { class: 'leg-grid g3' },
+            field('Term contract #', textInput(k('term_stem'), d.term_stem, saveDeal(d, 'term_stem'), { cls: 'mono', placeholder: 'e.g. ZS260619454' })),
+            field('Lifting #', numInput(k('term_lifting_no'), d.term_lifting_no, saveDeal(d, 'term_lifting_no'), { dp: 0 })),
+            h('div', { class: 'f hint-text' }, 'Filled in automatically from trade numbers like ZS260619454.006'))
+        : h('button', { class: 'linkbtn small', onclick: () => { termOpen.add(d.id); render(); } }, 'Part of a term contract?'));
+  });
+  const p = m.position;
+  const summary = p.commercial
+    ? h('div', { class: 'position-line' },
+        h('span', {}, 'Buys ', h('b', {}, fmtNum(p.buys) || '0')),
+        h('span', {}, 'Sells ', h('b', {}, fmtNum(p.sells) || '0')),
+        h('span', {}, 'Net ', h('b', {}, `${fmtSigned(p.net) || '0'} bbl`)),
+        p.pass_through ? h('span', { class: 'pill', title: 'Buy and sell offset each other, so no tank allocation is expected' }, 'pass-through') : null,
+        !p.known ? h('span', { class: 'pill warn' }, 'a quantity is missing') : null)
+    : null;
+  const add = (side) => save(`/movements/${m.id}/deals`, {
+    side,
+    contract_unit: 'KB',
+    incoterm: side === 'INTERNAL' ? 'N/A' : null,
+    grade: m.deals[0]?.grade || null,
+  }, 'POST');
+  return h('div', { class: 'section' },
+    h('header', {}, `Deal legs (${m.deals.length})`,
+      h('div', { class: 'right' },
+        h('button', { class: 'btn xs', onclick: () => add('BUY') }, '+ Buy'),
+        h('button', { class: 'btn xs', onclick: () => add('SELL') }, '+ Sell'),
+        h('button', { class: 'btn xs', title: 'Tank-to-tank transfer or other non-commercial leg', onclick: () => add('INTERNAL') }, '+ Internal'))),
+    h('div', { class: 'content' },
+      m.deals.length ? cards : h('div', { class: 'muted' }, 'No deal legs yet — add the buy and/or sell this movement fulfils.'),
+      summary));
+}
+
+function renderTankLegs() {
+  const m = current;
+  const meta = state.meta;
+  const tankIds = meta.tanks.map((t) => t.id);
+  const saveLeg = (l, f) => (v) => save(`/tank-legs/${l.id}`, { [f]: v });
+  const rows = m.tank_legs.map((l) => {
+    const k = (f) => `t.${l.id}.${f}`;
+    const ctx = m.tank_context[l.tank_id] || {};
+    return h('tr', {},
+      h('td', { style: { width: '84px' } }, selectInput(k('tank_id'), tankIds, l.tank_id, saveLeg(l, 'tank_id'))),
+      h('td', {}, numInput(k('planned_bbl'), l.planned_bbl, saveLeg(l, 'planned_bbl'))),
+      h('td', {}, numInput(k('bol_bbl'), l.bol_bbl, saveLeg(l, 'bol_bbl'))),
+      h('td', {}, numInput(k('actual_bbl'), l.actual_bbl, saveLeg(l, 'actual_bbl'), { placeholder: 'shore actual' })),
+      h('td', { style: { width: '62px' } }, numInput(k('measured_sg'), l.measured_sg, saveLeg(l, 'measured_sg'), { dp: 4 })),
+      h('td', { class: 'computed num', title: 'Actual − Planned' }, l.delta_vs_planned == null ? '' : fmtSigned(l.delta_vs_planned)),
+      h('td', { class: 'computed num', title: 'Outturn gain/loss vs BOL' },
+        l.outturn_pct == null ? '' : h('span', { style: { color: l.outturn_pct < 0 ? 'var(--danger)' : 'var(--ok)' } }, `${l.outturn_pct > 0 ? '+' : ''}${l.outturn_pct.toFixed(2)}%`)),
+      h('td', {
+        class: `computed num bal ${ctx.state || ''}`,
+        title: ctx.state === 'danger' ? 'Over net safe fill at the end of the movement date'
+          : ctx.state === 'warning' ? 'Below min circulation at the end of the movement date'
+          : 'Tank balance at the end of the movement date',
+      }, fmtNum(ctx.eod_bbl)),
+      h('td', { class: 'leg-actions' },
+        l.actual_bbl == null && l.planned_bbl != null
+          ? h('button', { class: 'btn xs', title: 'Copy the planned volume into Actual', onclick: () => save(`/tank-legs/${l.id}`, { actual_bbl: l.planned_bbl }) }, 'Actual = planned')
+          : null,
+        h('button', {
+          class: 'btn xs danger', title: 'Remove this tank leg',
+          onclick: async () => { if (await confirmDialog(`Remove the ${l.tank_id} leg?`, { okLabel: 'Remove', danger: true })) save(`/tank-legs/${l.id}`, undefined, 'DELETE'); },
+        }, '✕')));
+  });
+  const total = m.tank_legs.reduce((s, l) => s + l.effective_bbl, 0);
+  const defaultTank = m.provisional?.tank_id || tankIds[0];
+  return h('div', { class: 'section' },
+    h('header', {}, `Tank allocation (${m.tank_legs.length})`,
+      h('span', { class: 'small muted' }, '+ into the tank · − out of the tank'),
+      h('div', { class: 'right' },
+        m.provisional && !m.tank_legs.length ? h('button', {
+          class: 'btn xs primary', title: 'Adds a planned leg from contract quantity × bbl per unit',
+          onclick: () => save(`/movements/${m.id}/provisional-leg`, {}, 'POST'),
+        }, `Assign ${fmtSigned(m.provisional.planned_bbl)} to ${m.provisional.tank_id}`) : null,
+        h('button', { class: 'btn xs', onclick: () => save(`/movements/${m.id}/tank-legs`, { tank_id: defaultTank }, 'POST') }, '+ Tank leg'))),
+    h('div', { class: 'content' },
+      m.tank_legs.length
+        ? h('table', { class: 'sub legs' },
+            h('thead', {}, h('tr', {},
+              h('th', {}, 'Tank'),
+              h('th', { class: 'num', title: 'Shows yellow on the board until an Actual is entered' }, 'Planned'),
+              h('th', { class: 'num', title: 'Bill of lading volume' }, 'BOL'),
+              h('th', { class: 'num', title: 'Shore tank actual. Once entered it replaces Planned in every balance.' }, 'Actual'),
+              h('th', { class: 'num', title: 'Measured specific gravity' }, 'SG'),
+              h('th', { class: 'num', title: 'Actual − Planned' }, 'vs plan'),
+              h('th', { class: 'num', title: 'Outturn gain / loss: Actual vs BOL' }, 'Outturn'),
+              h('th', { class: 'num', title: 'Tank balance at the end of the movement date' }, 'Tank EOD'),
+              h('th', {}))),
+            h('tbody', {}, rows))
+        : h('div', { class: 'muted' }, m.location === 'BOSTCO' ? 'No tank assigned yet.' : 'No tank impact — this movement is not at BOSTCO.'),
+      m.tank_legs.length ? h('div', { class: 'position-line' },
+        h('span', {}, 'Net tank movement ', h('b', {}, `${fmtSigned(total, 2)} bbl`)),
+        h('span', { class: 'muted' }, 'uses Actual where entered, otherwise Planned')) : null));
+}
+
+function renderChecklist() {
+  const m = current;
+  const today = state.board?.today || state.meta.today;
+  const groups = m.checklist.map((step) => h('div', { class: 'check-group' },
+    h('h4', { style: { color: step.reached ? 'inherit' : 'var(--muted)' } }, step.stage),
+    step.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
+      h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.label))));
+  const reminders = m.reminders.map((r) => h('div', { class: 'check-group' },
+    h('h4', {}, `${r.incoterm} ${r.side === 'BUY' ? 'purchase' : 'sale'}${r.counterparty ? ` · ${r.counterparty}` : ''}`),
+    r.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
+      h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.text,
+      it.due ? h('span', { class: `due ${!it.ok && it.due < today ? 'overdue' : ''}` }, `due ${fmtDate(it.due)}`) : null))));
+  return h('div', { class: 'section' },
+    h('header', {}, 'Checklist', h('span', { class: 'small muted' }, 'ticks itself as you fill in the movement')),
+    h('div', { class: 'content checklist' },
+      h('div', {}, h('div', { class: 'col-title' }, 'By stage'), groups),
+      h('div', {}, h('div', { class: 'col-title' }, 'Who nominates what (Incoterm)'),
+        reminders.length ? reminders : h('div', { class: 'muted small' }, 'Set an Incoterm (FOB / DAP / CIF) on a deal leg to see nomination reminders.'))));
+}
+
+function renderDocuments() {
+  const m = current;
+  const meta = state.meta;
+  const fileInput = h('input', { type: 'file', multiple: true, class: 'hidden', onchange: (e) => doUpload([...e.target.files]) });
+  const zone = h('div', { class: 'dropzone', onclick: () => fileInput.click() },
+    h('div', {}, 'Drop the recap, T4 nomination, inspector updates and final report, COA, invoice… here (.msg / .eml / PDF) — or click to browse'),
+    h('div', { class: 'small' }, 'Recaps, T4 nominations and inspector reports are read for you; you confirm before anything changes.'));
+  wireDrop(zone, doUpload);
+  const list = h('div', { class: 'doc-list' }, m.documents.map((d) => h('div', { class: 'doc-row' },
+    selectInput(`doc.${d.id}.type`, meta.doc_types, d.doc_type, async (v) => {
+      try { await put(`/documents/${d.id}`, { doc_type: v }); await openDrawer(m.id); refreshBoardSoon(); } catch (err) { toast(err.message, { kind: 'error' }); }
+    }),
+    h('span', { class: 'fname', title: d.rel_path }, d.filename),
+    h('span', { class: 'small muted' }, fmtDate(d.added_at.slice(0, 10))),
+    canRead(d.filename)
+      ? h('button', { class: 'btn xs', title: 'Read this email again and choose what to apply to the movement', onclick: () => readDocument(d.id) }, 'Read')
+      : null,
+    h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
+    h('button', { class: 'btn xs', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
+    h('button', {
+      class: 'btn xs', title: 'Move to Unassigned Dropzone',
+      onclick: async () => { await put(`/documents/${d.id}`, { movement_id: null }); await openDrawer(m.id); refreshBoardSoon(); },
+    }, 'Unlink'))));
+  return h('div', { class: 'section' },
+    h('header', {}, `Documents (${m.documents.length})`,
+      h('span', { class: 'small muted' }, m.doc_types.length ? m.doc_types.join(' · ') : '')),
+    h('div', { class: 'content' }, zone, fileInput, m.documents.length ? list : null));
+}
+
+export async function openDoc(id) {
+  try { await post(`/documents/${id}/open`); } catch (err) { toast(err.message, { kind: 'error' }); }
+}
+
+export function wireDrop(zone, onFiles) {
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    zone.classList.remove('over');
+    const files = [...(e.dataTransfer?.files || [])];
+    if (files.length) onFiles(files);
+    else toast('Nothing to attach — drag files from Explorer (save Outlook emails as .msg first)', { kind: 'warn' });
+  });
+}
+
+export function summarizeUpload(results) {
+  const added = results.filter((r) => r.status === 'added').length;
+  const linked = results.filter((r) => r.status === 'linked').length;
+  const dups = results.filter((r) => r.status === 'duplicate');
+  const parts = [];
+  if (added) parts.push(`${added} added`);
+  if (linked) parts.push(`${linked} linked from dropzone`);
+  if (dups.length) parts.push(`${dups.length} duplicate${dups.length > 1 ? 's' : ''} skipped` +
+    (dups[0].linked_to ? ` (already on ${dups[0].linked_to})` : ' (already in dropzone)'));
+  return parts.join(', ') || 'No files processed';
+}
+
+async function doUpload(files) {
+  if (!current) return;
+  const id = current.id;
+  try {
+    const r = await upload(files, { movementId: id });
+    toast(summarizeUpload(r.results), { kind: r.results.some((x) => x.status === 'duplicate') ? 'warn' : '' });
+    await openDrawer(id);
+    refreshBoardSoon();
+    // Recaps, T4 nominations and inspector reports are read; anything they would change is offered for review.
+    await readUploaded(r.results);
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
+}

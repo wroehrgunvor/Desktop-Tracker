@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Fuel Oil Ops Tracker</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='3' width='12' height='11' rx='2' fill='%230b5cad'/%3E%3Crect x='4' y='8' width='8' height='4' fill='%23ffd24d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/colors.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Fuel Oil Ops</div>
+    <nav class="tabs" id="tabs">
+      <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
+      <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
+      <button data-view="terms" title="Term contracts, paperwork to chase and unassigned documents (press 3)">Term Deals &amp; Open Docs <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
+    </nav>
+    <div class="spacer"></div>
+    <div class="backup">
+      <span class="pill" id="backup-pill">Backup…</span>
+      <button id="btn-backup" class="btn" title="Copy the database to OneDrive now (Ctrl+S)">Back Up Now</button>
+      <button id="btn-restore" class="btn ghost" title="Go back to an earlier backup from OneDrive">Restore…</button>
+    </div>
+    <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
+    <button id="btn-settings" class="btn ghost icon" title="Settings">⚙</button>
+    <button id="btn-help" class="btn ghost icon" title="How to read the tracker, and keyboard shortcuts (?)">?</button>
+    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination or inspector report into the schedule. You can also drop the saved email anywhere on the board.">Read email…</button>
+    <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt">
+    <button id="btn-new" class="btn primary" title="New movement (N)">+ New Movement</button>
+  </header>
+
+  <main>
+    <section id="view-board" class="view active"></section>
+    <section id="view-tanks" class="view"></section>
+    <section id="view-terms" class="view"></section>
+  </main>
+
+  <aside id="drawer" class="drawer" aria-hidden="true"></aside>
+  <div id="modal-root"></div>
+  <div id="toasts"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

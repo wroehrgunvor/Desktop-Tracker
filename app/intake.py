@@ -1,0 +1,1143 @@
+"""Work out what an incoming email would change on the schedule.
+
+Three kinds of email are understood:
+
+* a deal recap (broker confirm or a trader's forwarded recap)  -> a new Booked movement, or the
+  differences against the movement that already carries the deal
+* a Transport4 (T4) nomination                                  -> T4 #, planned tank legs, inspector,
+  stage Nominated
+* an inspector's update / final report                          -> the day the oil actually moved
+
+Nothing in this module writes to the database. ``propose`` returns a Proposal whose changes each carry
+the operations that would apply them; api.py shows the proposal and applies only what the user ticks.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+
+from . import domain, vault
+from .constants import (
+    FINAL_REPORT, INCOTERMS, INSPECTOR_UPDATE, PRE_GAUGE_STAGES, T4_RE, TRADE_RE, default_bbl_per_unit,
+    trade_core,
+)
+from .mailread import Message
+
+KIND_LABELS = {"recap": "Deal recap", "t4": "T4 nomination", "inspector": "Inspector update / report"}
+OUR_NAMES = re.compile(r"GUNVOR|CENTALION", re.I)
+OUR_DOMAINS = ("gunvorgroup.com", "centalion.com")
+UNIT_WORDS = {"KB": "kb", "BBL": "bbl", "MT": "mt", "CARS": "cars"}
+
+MONTHS = {m: i for i, m in enumerate(
+    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], start=1)}
+
+
+# --------------------------------------------------------------------------- small helpers
+
+def _norm(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _num(text) -> float | None:
+    try:
+        return float(str(text).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _mk(year, month, day) -> date | None:
+    try:
+        return date(int(year), int(month), int(day))
+    except (TypeError, ValueError):
+        return None
+
+
+def _year(text) -> int:
+    y = int(text)
+    return y + 2000 if y < 100 else y
+
+
+def fmt_day(d) -> str:
+    d = domain.parse_date(d)
+    return f"{d.day} {d:%b}" if d else ""
+
+
+def fmt_window(a, b) -> str:
+    a, b = domain.parse_date(a), domain.parse_date(b)
+    if not a:
+        return ""
+    if not b or a == b:
+        return fmt_day(a)
+    if (a.year, a.month) == (b.year, b.month):
+        return f"{a.day}–{b.day} {a:%b}"
+    return f"{fmt_day(a)} – {fmt_day(b)}"
+
+
+def fmt_qty(qty, unit) -> str:
+    if qty is None:
+        return ""
+    number = f"{qty:,.0f}" if float(qty).is_integer() else f"{qty:,.2f}".rstrip("0").rstrip(".")
+    return f"{number} {UNIT_WORDS.get(unit, (unit or '').lower())}".strip()
+
+
+def fmt_bbl(value, signed=False) -> str:
+    if value is None:
+        return ""
+    sign = ("+" if value > 0 else "−" if value < 0 else "") if signed else ""
+    body = f"{abs(value):,.2f}".rstrip("0").rstrip(".") if abs(value) % 1 else f"{abs(value):,.0f}"
+    return f"{sign}{body} bbl"
+
+
+def _sentence(parts) -> str:
+    text = ", ".join(parts)
+    return text[:1].upper() + text[1:]
+
+
+def movement_label(m: dict) -> str:
+    first = ((m.get("description") or "").strip().split("\n") or [""])[0]
+    return " · ".join(x for x in (m["move_code"], fmt_day(m["move_date"]), first[:70]) if x)
+
+
+# --------------------------------------------------------------------------- proposal objects
+
+@dataclass
+class Change:
+    id: str
+    label: str
+    before: str | None
+    after: str
+    checked: bool = True
+    fixed: bool = False            # part of creating a new movement; cannot be unticked
+    ops: list = field(default_factory=list)
+
+    def public(self) -> dict:
+        return {"id": self.id, "label": self.label, "from": self.before, "to": self.after,
+                "checked": self.checked, "fixed": self.fixed}
+
+
+@dataclass
+class Proposal:
+    kind: str
+    doc_type: str | None = None
+    facts: list = field(default_factory=list)
+    mode: str = "choose"           # existing | new | choose
+    movement_id: int | None = None
+    reason: str = ""
+    candidates: list = field(default_factory=list)
+    allow_new: bool = False
+    new_movement: dict | None = None
+    changes: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+    def fact(self, label, value) -> None:
+        if value not in (None, ""):
+            self.facts.append({"label": label, "value": str(value)})
+
+
+def _candidate(m: dict, reason: str) -> dict:
+    return {"movement_id": m["id"], "move_code": m["move_code"], "move_date": m["move_date"],
+            "label": movement_label(m), "reason": reason}
+
+
+# --------------------------------------------------------------------------- dates in free text
+
+_SEP = r"\s*(?:-|–|—|to|thru|through)\s*"
+_WORD = r"([A-Za-z]{3,9})\.?"
+_WINDOW_PATTERNS = [
+    # 12 Nov - 17 Nov, 2026
+    (re.compile(rf"(\d{{1,2}})\s*{_WORD}(?:,?\s*(\d{{4}}))?{_SEP}(\d{{1,2}})\s*{_WORD},?\s*(\d{{4}})?"),
+     lambda g: ((g[0], g[1], g[2] or g[5]), (g[3], g[4], g[5]))),
+    # 12-17 Nov 2026
+    (re.compile(rf"(\d{{1,2}}){_SEP}(\d{{1,2}})\s+{_WORD},?\s*(\d{{4}})?"),
+     lambda g: ((g[0], g[2], g[3]), (g[1], g[2], g[3]))),
+    # Nov 12-17, 2026
+    (re.compile(rf"{_WORD}\s+(\d{{1,2}}){_SEP}(\d{{1,2}})(?!\d),?\s*(\d{{4}})?"),
+     lambda g: ((g[1], g[0], g[3]), (g[2], g[0], g[3]))),
+    # 11/12 - 11/17  or  11/12/2026 - 11/17/2026 (US month/day)
+    (re.compile(rf"(\d{{1,2}})/(\d{{1,2}})(?:/(\d{{2,4}}))?{_SEP}(\d{{1,2}})/(\d{{1,2}})(?:/(\d{{2,4}}))?"),
+     lambda g: ((g[1], g[0], g[2] or g[5]), (g[4], g[3], g[5]))),
+    # single day: 12 Nov 2026 / Nov 12, 2026 / 11/12/2026
+    (re.compile(rf"(\d{{1,2}})\s*{_WORD},?\s*(\d{{4}})?"), lambda g: ((g[0], g[1], g[2]), None)),
+    (re.compile(rf"{_WORD}\s+(\d{{1,2}})(?!\d),?\s*(\d{{4}})?"), lambda g: ((g[1], g[0], g[2]), None)),
+    (re.compile(r"(\d{1,2})/(\d{1,2})/(\d{2,4})"), lambda g: ((g[1], g[0], g[2]), None)),
+]
+
+
+def _month_no(token) -> int | None:
+    token = str(token)
+    if token.isdigit():
+        return int(token) if 1 <= int(token) <= 12 else None
+    return MONTHS.get(token[:3].upper())
+
+
+def parse_window(text: str, default_year: int) -> tuple[date, date] | None:
+    """A laycan such as '12 Nov - 17 Nov, 2026', '12-17 Nov' or 'Nov 12-17, 2026' -> (start, end)."""
+    for pattern, build in _WINDOW_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            first, second = build(match.groups())
+            dates = []
+            for part in (first, second):
+                if part is None:
+                    continue
+                day, month, year = part
+                month = _month_no(month)
+                dates.append(_mk(_year(year) if year else default_year, month, day) if month else None)
+            if not dates or any(d is None for d in dates):
+                continue
+            start, end = dates[0], dates[-1]
+            if end < start:
+                end = _mk(end.year + 1, end.month, end.day) or end
+            if (end - start).days <= 120:
+                return start, end
+    return None
+
+
+# --------------------------------------------------------------------------- deal recap
+
+RECAP_LABELS = {
+    "DATE": "date", "DEAL DATE": "date", "TRADE DATE": "date",
+    "BC#": "ref", "BC REF": "ref", "BROKER REF": "ref",
+    "SELLER": "seller", "BUYER": "buyer",
+    "PRODUCT": "product", "GRADE": "product",
+    "QUANTITY": "quantity", "VOLUME": "quantity", "QTY": "quantity",
+    "TOLERANCE": "tolerance",
+    "TERMS": "terms", "INCOTERM": "terms", "INCOTERMS": "terms", "DELIVERY TERMS": "terms",
+    "LOCATION": "location", "TERMINAL": "terminal",
+    "LAYCAN": "laycan", "DELIVERY": "laycan", "DELIVERY WINDOW": "laycan", "DELIVERY DATES": "laycan",
+    "PUBLIC DOCK": "public_dock",
+    "PRICING": "pricing", "PRICE": "pricing", "PRICING BASIS": "pricing", "PRICING DIFFERENTIAL": "pricing",
+    "PRICING DATES": "pricing_dates",
+    "QUANTITY DETERMINATION": "qty_basis", "QUALITY DETERMINATION": "quality", "QUALITY": "quality",
+    "CREDIT": "credit", "PAYMENT TERMS": "payment", "PAYMENT": "payment",
+    "GT&CS": "gtc", "NOTES": "notes", "SPECIFICATIONS": "notes",
+    "SELLER COMMISSION": "commission", "BUYER COMMISSION": "commission",
+}
+_LABEL_ALT = "|".join(re.escape(label) for label in sorted(RECAP_LABELS, key=len, reverse=True))
+_COLON_RE = re.compile(rf"^({_LABEL_ALT})\s*:\s*(\S.*)$", re.I)          # "Quantity: 9 railcars"
+_INLINE_RE = re.compile(rf"^({_LABEL_ALT})\s+(\S.*)$")                    # "QUANTITY 20,000 BBL" (PDF text)
+_SELLER_BUYER_RE = re.compile(r"^SELLER\s+(?!COMMISSION)(.+?)\s+BUYER\s+(.+)$")
+_QTY_RE = re.compile(
+    r"^[~≈\s]*(\d[\d,]*(?:\.\d+)?)\s*"
+    r"(k\s?bbls?|m\s?bbls?|kb|mb|bbls?|barrels?|mts?|metric\s+tons?|rail\s*cars?|cars?)?(?![A-Za-z])", re.I)
+_APPROX_BBL_RE = re.compile(r"[~≈]\s*(\d[\d,]*(?:\.\d+)?)\s*(?:bbls?|barrels?)", re.I)
+_DEAL_DATE_RE = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})\b")
+_DEAL_NO_RE = re.compile(r"(?m)^\s*B\s*\*\s*#?:?\s*(3\d{7})\b")
+_FROM_LINE_RE = re.compile(r"(?m)^\s*From:\s*(.*?)<\s*([^<>\s]+@[^<>\s]+?)\s*>")
+_SUFFIX_RE = re.compile(
+    r"\b(L\.?L\.?C|INC|INCORPORATED|CORP|CORPORATION|COMPANY|CO|LTD|LIMITED|L\.?P|S\.?A|B\.?V|GMBH|PLC)\b\.?", re.I)
+
+LOCATION_PATTERNS = [
+    (r"\bBOSTCO\b", "BOSTCO"), (r"\bHFOTCO\b|\bHOFTI\b", "HOFTI"), (r"\bM(?:OUN)?T\.?\s*AIRY\b", "MT AIRY"),
+    (r"\bFREEPORT\b", "FREEPORT"), (r"\bROCKY\s*POINT\b", "ROCKY POINT"),
+]
+GRADE_PATTERNS = [
+    (r"\bVLSFO\b", "VLSFO"), (r"\bHSFO\b|HIGH\s+SULPH?UR", "HSFO"),
+    (r"\bLSFO\b|\bLSSR\b|LOW\s+SULPH?UR", "LSFO"), (r"CUTTER", "CUTTERSTOCK"),
+]
+
+
+def recap_fields(text: str) -> dict[str, list[list[str]]]:
+    """Label -> every value found for it, in order. Handles the three layouts the desk receives:
+    one cell per line (label, then its value lines), 'Label: value', and 'LABEL value' (PDF text)."""
+    out: dict[str, list[list[str]]] = {}
+    current = None
+    for raw in (text or "").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        bare = line.rstrip(":").strip().upper()
+        if bare in RECAP_LABELS:
+            current = []
+            out.setdefault(RECAP_LABELS[bare], []).append(current)
+            continue
+        both = _SELLER_BUYER_RE.match(line)
+        if both:
+            out.setdefault("seller", []).append([both.group(1).strip()])
+            out.setdefault("buyer", []).append([both.group(2).strip()])
+            current = None
+            continue
+        match = _COLON_RE.match(line) or _INLINE_RE.match(line)
+        if match:
+            out.setdefault(RECAP_LABELS[match.group(1).upper()], []).append([match.group(2).strip()])
+            current = None
+            continue
+        if current is not None and len(current) < 8:
+            current.append(line)
+    return out
+
+
+@dataclass
+class Recap:
+    trade: str | None = None
+    ref: str | None = None
+    deal_date: date | None = None
+    seller: str | None = None
+    buyer: str | None = None
+    side: str | None = None
+    counterparty: str | None = None
+    counterparty_legal: str | None = None
+    product: str | None = None
+    grade: str | None = None
+    qty: float | None = None
+    unit: str | None = None
+    bbl_per_unit: float | None = None
+    qty_text: str | None = None
+    incoterm: str | None = None
+    location: str | None = None
+    location_text: str | None = None
+    window_start: date | None = None
+    window_end: date | None = None
+
+    @property
+    def bbl(self) -> float | None:
+        if self.qty is None or not self.unit:
+            return None
+        return self.qty * (self.bbl_per_unit or default_bbl_per_unit(self.unit, self.grade))
+
+    @property
+    def found(self) -> int:
+        return sum(1 for v in (self.qty, self.product, self.window_start, self.counterparty or self.side,
+                               self.incoterm) if v)
+
+
+def _first(fields, key, test=lambda value: True):
+    for lines in fields.get(key, []):
+        if lines and test(lines):
+            return lines
+    return None
+
+
+def parse_quantity(text: str):
+    """'20,000 BBL' -> (20, 'KB', None);  '9 railcars(~4725bbl)' -> (9, 'CARS', 525)."""
+    match = _QTY_RE.match(text or "")
+    if not match:
+        return None
+    number = _num(match.group(1))
+    unit = re.sub(r"\s+", "", (match.group(2) or "").upper())
+    if number is None or number <= 0:
+        return None
+    if "CAR" in unit:
+        approx = _APPROX_BBL_RE.search(text)
+        per_car = round(_num(approx.group(1)) / number, 2) if approx and _num(approx.group(1)) else None
+        return number, "CARS", per_car
+    if unit.startswith(("KB", "MB")):
+        return number, "KB", None
+    if unit.startswith("M"):  # MT, MTS, METRICTONS
+        return number, "MT", None
+    if unit.startswith(("BBL", "BARREL")) or not unit:
+        if number >= 1000:
+            return round(number / 1000, 4), "KB", None
+        return (number, "BBL", None) if unit else None
+    return None
+
+
+def short_counterparty(legal: str, known) -> str:
+    """'Shell Trading US Company' -> 'Shell' when the desk already uses that name; else drop LLC / Inc."""
+    target = _norm(legal)
+    matches = [k for k in known if len(_norm(k)) >= 2 and target.startswith(_norm(k))]
+    if matches:
+        return max(matches, key=lambda k: len(_norm(k)))
+    cleaned = " ".join(_SUFFIX_RE.sub("", legal.replace(",", " ")).split())
+    return cleaned or legal.strip()
+
+
+def _counterparty_from_senders(msg: Message, known) -> str | None:
+    """A recap typed into an email has no SELLER / BUYER block; the other side is whoever sent it."""
+    addresses = [address for _, address in _FROM_LINE_RE.findall(msg.body)]
+    if msg.sender_email:
+        addresses.append(msg.sender_email)
+    for address in addresses:
+        domain_name = address.rsplit("@", 1)[-1].lower()
+        if domain_name.endswith(OUR_DOMAINS):
+            continue
+        label = _norm(domain_name.split(".")[0])
+        matches = [k for k in known if len(_norm(k)) >= 4 and _norm(k) in label]
+        if matches:
+            return max(matches, key=lambda k: len(_norm(k)))
+    return None
+
+
+def parse_recap(msg: Message, known_counterparties=(), today: date | None = None) -> Recap:
+    today = today or date.today()
+    year = msg.sent.year if msg.sent else today.year
+    fields = recap_fields(msg.body)
+    for attachment in msg.attachments:
+        for key, values in recap_fields(attachment.text()).items():
+            fields.setdefault(key, []).extend(values)
+    r = Recap()
+
+    number = _DEAL_NO_RE.search(msg.body)
+    if number:
+        r.trade = number.group(1)
+    else:  # a trade number typed above the forwarded recap
+        head = re.split(r"(?m)^\s*From:", msg.body, maxsplit=1)[0]
+        found = TRADE_RE.search(head.upper())
+        if found:
+            r.trade = found.group(0).rstrip(".")
+
+    ref = _first(fields, "ref", lambda v: re.fullmatch(r"[A-Z0-9-]{6,}", v[0].upper()) is not None)
+    r.ref = ref[0] if ref else None
+    deal_date = _first(fields, "date", lambda v: _DEAL_DATE_RE.match(v[0]) is not None)
+    if deal_date:
+        day, month, yr = _DEAL_DATE_RE.match(deal_date[0]).groups()
+        r.deal_date = _mk(_year(yr), _month_no(month) or 0, day)
+
+    seller, buyer = _first(fields, "seller"), _first(fields, "buyer")
+    r.seller, r.buyer = (seller[0] if seller else None), (buyer[0] if buyer else None)
+    we_sell = bool(r.seller and OUR_NAMES.search(r.seller))
+    we_buy = bool(r.buyer and OUR_NAMES.search(r.buyer))
+    if we_sell and r.buyer and not we_buy:
+        r.side, r.counterparty_legal = "SELL", r.buyer
+    elif we_buy and r.seller and not we_sell:
+        r.side, r.counterparty_legal = "BUY", r.seller
+    if not r.side:
+        subject = msg.subject.upper()
+        if re.search(r"\b(GUNVOR|CENTALION)\s+(BUYS?|BOUGHT|PURCHASE[SD]?)\b", subject):
+            r.side = "BUY"
+        elif re.search(r"\b(GUNVOR|CENTALION)\s+(SELLS?|SOLD)\b", subject):
+            r.side = "SELL"
+        elif re.search(r"\bSELLER\s+CONFIRM", subject):
+            r.side = "SELL"
+        elif re.search(r"\bBUYER\s+CONFIRM", subject):
+            r.side = "BUY"
+    if r.counterparty_legal:
+        r.counterparty = short_counterparty(r.counterparty_legal, known_counterparties)
+    else:
+        r.counterparty = _counterparty_from_senders(msg, known_counterparties)
+
+    product = _first(fields, "product")
+    if product:
+        r.product = " ".join(product[:2]) if len(product[0]) < 3 else product[0]
+        for pattern, grade in GRADE_PATTERNS:
+            if re.search(pattern, r.product.upper()):
+                r.grade = grade
+                break
+
+    # The first QUANTITY is the volume; a second one on broker recaps is the measurement basis.
+    for lines in fields.get("quantity", []):
+        parsed = parse_quantity(" ".join(lines[:2]))
+        if parsed:
+            r.qty, r.unit, r.bbl_per_unit = parsed
+            r.qty_text = " ".join(lines[:2])
+            break
+
+    terms = _first(fields, "terms", lambda v: v[0].split()[0].upper() in INCOTERMS[:3])
+    r.incoterm = terms[0].split()[0].upper() if terms else None
+
+    for key in ("terminal", "location"):
+        for lines in fields.get(key, []):
+            text = " ".join(lines[:2])
+            r.location_text = r.location_text or text
+            for pattern, location in LOCATION_PATTERNS:
+                if not r.location and re.search(pattern, text.upper()):
+                    r.location, r.location_text = location, text
+    for lines in fields.get("laycan", []):
+        window = parse_window(" ".join(lines[:2]), year)
+        if window:
+            r.window_start, r.window_end = window
+            break
+    return r
+
+
+def _same_trade(a, b) -> bool:
+    a, b = (a or "").strip().upper(), (b or "").strip().upper()
+    if not a or not b:
+        return False
+    return a == b or (trade_core(a) is not None and trade_core(a) == trade_core(b))
+
+
+def _same_party(a, b) -> bool:
+    a, b = _norm(a), _norm(b)
+    return bool(a and b) and (a == b or a.startswith(b) or b.startswith(a))
+
+
+def _recap_matches(ds, r: Recap, reference: date):
+    """(strong, likely): movements already carrying this deal, by trade number or by its shape."""
+    strong, likely = [], []
+    for m in ds.movements.values():
+        deals = ds.deals.get(m["id"], [])
+        if r.trade and any(_same_trade(d.get("trade_number"), r.trade) for d in deals):
+            strong.append(_candidate(m, f"Trade # {r.trade} is already on {m['move_code']}"))
+            continue
+        if not (r.side and r.counterparty):
+            continue
+        best = None
+        day = domain.parse_date(m["move_date"])
+        for d in deals:
+            if d["side"] != r.side or not _same_party(d.get("counterparty"), r.counterparty):
+                continue
+            if r.trade and d.get("trade_number"):
+                continue  # that leg is a different, already numbered deal
+            score, why = 2, [f"{r.side.lower()} · {d['counterparty']}"]
+            leg_bbl = domain.deal_bbl(d)
+            if leg_bbl and r.bbl:
+                if abs(leg_bbl - r.bbl) <= 0.10 * r.bbl:
+                    score += 2
+                    why.append("same volume")
+                else:
+                    score -= 1
+            if r.window_start:
+                if not (r.window_start - timedelta(days=7) <= day <= (r.window_end or r.window_start) + timedelta(days=7)):
+                    continue
+                score += 2
+                why.append("date fits the laycan")
+            elif abs((day - reference).days) > 45:
+                continue
+            if r.grade and d.get("grade") == r.grade:
+                score += 1
+                why.append("same grade")
+            if best is None or score > best[0]:
+                best = (score, why)
+        if best:
+            likely.append({**_candidate(m, "Looks like this deal: " + ", ".join(best[1])), "score": best[0]})
+    likely.sort(key=lambda c: -c["score"])
+    return strong, likely
+
+
+def _leg_note(r: Recap) -> str:
+    bits = ["Recap" + (f" BC# {r.ref}" if r.ref else "")]
+    if r.product and r.product.upper() != (r.grade or ""):
+        bits.append(f"product {r.product}")
+    return "; ".join(bits)
+
+
+def _leg_fields(r: Recap) -> dict:
+    values = {"side": r.side, "trade_number": r.trade, "counterparty": r.counterparty, "grade": r.grade,
+              "incoterm": r.incoterm, "contract_qty": r.qty, "contract_unit": r.unit or "KB",
+              "est_bbl_per_unit": r.bbl_per_unit, "notes": _leg_note(r)}
+    return {k: v for k, v in values.items() if v is not None}
+
+
+def _leg_sentence(r: Recap) -> str:
+    who = f"{'from' if r.side == 'BUY' else 'to'} {r.counterparty}" if r.counterparty else ""
+    bits = [(r.side or "").capitalize(), fmt_qty(r.qty, r.unit), r.grade or "", who]
+    text = " ".join(b for b in bits if b)
+    for extra in (r.incoterm, f"trade {r.trade}" if r.trade else None):
+        if extra:
+            text += f" · {extra}"
+    return text
+
+
+def _recap_description(r: Recap) -> str:
+    us = "Centalion"
+    parties = f"{r.counterparty or 'TBC'} to {us}" if r.side == "BUY" else f"{us} to {r.counterparty or 'TBC'}"
+    qty = ""
+    if r.qty is not None:
+        number = f"{r.qty:g}"
+        qty = {"KB": f"{number}kb", "MT": f"{number}mt", "CARS": f"- {number} Cars"}.get(r.unit, fmt_qty(r.qty, r.unit))
+    product = r.product if r.product and len(r.product) <= 12 else (r.grade or "").replace("CUTTERSTOCK", "Cutterstock")
+    window = ""
+    if r.window_start:
+        end = r.window_end or r.window_start
+        window = (f"{r.window_start:%b} {r.window_start.day}-{end.day}" if r.window_start.month == end.month
+                  else f"{r.window_start:%b} {r.window_start.day} - {end:%b} {end.day}")
+    return " ".join(x for x in (parties, qty, product, window) if x)
+
+
+def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
+    deals = ds.deals.get(m["id"], [])
+    commercial = [d for d in deals if d["side"] in ("BUY", "SELL")]
+    conflict = lambda d: bool(r.trade and d.get("trade_number") and not _same_trade(d["trade_number"], r.trade))  # noqa: E731
+    leg = next((d for d in deals if _same_trade(d.get("trade_number"), r.trade)), None)
+    if leg is None:
+        pool = [d for d in commercial if (not r.side or d["side"] == r.side)
+                and _same_party(d.get("counterparty"), r.counterparty) and not conflict(d)]
+        pool.sort(key=lambda d: 0 if (r.grade and d.get("grade") == r.grade) else 1)
+        leg = pool[0] if pool else None
+    if (leg is None and len(commercial) == 1 and (not r.side or commercial[0]["side"] == r.side)
+            and not (r.counterparty and commercial[0].get("counterparty")) and not conflict(commercial[0])):
+        leg = commercial[0]
+
+    if leg is None:
+        if not r.side:
+            p.notes.append("Could not tell from the email whether this is a buy or a sell, so no deal leg is proposed.")
+        else:
+            p.changes.append(Change("deal.add", "Add deal leg", None, _leg_sentence(r),
+                                    ops=[("deal_insert", _leg_fields(r))]))
+    else:
+        tag = f" ({leg['side'].lower()} · {leg.get('counterparty') or 'no counterparty'})" if len(deals) > 1 else ""
+
+        def deal_change(key, label, before, after, values, checked=True):
+            p.changes.append(Change(f"deal.{key}", label + tag, before, after, checked=checked,
+                                    ops=[("deal_update", leg["id"], values)]))
+
+        if r.trade and not (leg.get("trade_number") or "").strip():
+            deal_change("trade", "Trade #", "blank", r.trade, {"trade_number": r.trade})
+        elif conflict(leg):
+            p.notes.append(f"The deal leg already carries trade # {leg['trade_number']}; the email says {r.trade}. "
+                           "Left as it is.")
+        if r.counterparty and not (leg.get("counterparty") or "").strip():
+            deal_change("counterparty", "Counterparty", "blank", r.counterparty, {"counterparty": r.counterparty})
+        if r.grade and leg.get("grade") != r.grade:
+            deal_change("grade", "Grade", leg.get("grade") or "blank",
+                        r.grade + (f" (recap says {r.product})" if r.product and r.product.upper() != r.grade else ""),
+                        {"grade": r.grade}, checked=not leg.get("grade"))
+        if r.incoterm and leg.get("incoterm") != r.incoterm:
+            deal_change("incoterm", "Incoterm", leg.get("incoterm") or "blank", r.incoterm, {"incoterm": r.incoterm})
+        if r.qty is not None and r.unit:
+            factor = r.bbl_per_unit or (leg.get("est_bbl_per_unit") if leg.get("contract_unit") == r.unit else None) \
+                or default_bbl_per_unit(r.unit, r.grade or leg.get("grade"))
+            new_bbl, old_bbl = r.qty * factor, domain.deal_bbl(leg)
+            if old_bbl is None or abs(new_bbl - old_bbl) > 0.005 * max(abs(new_bbl), 1):
+                values = {"contract_qty": r.qty, "contract_unit": r.unit}
+                if r.bbl_per_unit:
+                    values["est_bbl_per_unit"] = r.bbl_per_unit
+                before = (f"{fmt_qty(leg['contract_qty'], leg['contract_unit'])} (≈ {fmt_bbl(old_bbl)})"
+                          if old_bbl is not None else "blank")
+                deal_change("quantity", "Quantity", before, f"{fmt_qty(r.qty, r.unit)} (≈ {fmt_bbl(new_bbl)})", values)
+
+    if r.window_start:
+        new = (r.window_start.isoformat(), (r.window_end or r.window_start).isoformat())
+        if (m.get("window_start"), m.get("window_end")) != new:
+            p.changes.append(Change("move.window", "Laycan / window",
+                                    fmt_window(m.get("window_start"), m.get("window_end")) or "not set",
+                                    fmt_window(*new),
+                                    ops=[("movement", {"window_start": new[0], "window_end": new[1]})]))
+    if r.location and m["location"] != r.location:
+        p.changes.append(Change("move.location", "Location", m["location"], r.location, checked=False,
+                                ops=[("movement", {"location": r.location})]))
+    if not p.changes:
+        p.notes.append(f"{m['move_code']} already matches this recap — nothing to change.")
+
+
+def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
+    known = sorted({d["counterparty"] for deals in ds.deals.values() for d in deals if d.get("counterparty")})
+    r = parse_recap(msg, known, today)
+    p = Proposal(kind="recap", doc_type="Recap", allow_new=True)
+    p.fact("Deal number", r.trade)
+    p.fact("Broker ref", r.ref)
+    p.fact("Deal date", fmt_day(r.deal_date) if r.deal_date else None)
+    if r.side:
+        p.fact("We", "sell" if r.side == "SELL" else "buy")
+    if r.counterparty_legal and r.counterparty and _norm(r.counterparty_legal) != _norm(r.counterparty):
+        p.fact("Counterparty", f"{r.counterparty_legal} → {r.counterparty}")
+    else:
+        p.fact("Counterparty", r.counterparty_legal or r.counterparty)
+    p.fact("Product", f"{r.product} → {r.grade}" if r.product and r.grade and r.product.upper() != r.grade
+           else r.product)
+    if r.qty is not None:
+        p.fact("Quantity", f"{r.qty_text} → {fmt_qty(r.qty, r.unit)}"
+               + (f" at {r.bbl_per_unit:g} bbl each" if r.bbl_per_unit else ""))
+    p.fact("Terms", r.incoterm)
+    p.fact("Terminal", r.location_text)
+    p.fact("Laycan", fmt_window(r.window_start, r.window_end))
+    if r.found < 2:
+        p.notes.append("Could not find deal terms (quantity, product, laycan, counterparty) in this email.")
+        if choice is None and linked_id not in ds.movements:
+            p.mode = "choose"
+            return p
+
+    reference = msg.sent.date() if msg.sent else today
+    strong, likely = _recap_matches(ds, r, reference)
+    p.candidates = strong + [{k: v for k, v in c.items() if k != "score"} for c in likely[:5]]
+    if choice == "new":
+        p.mode = "new"
+    elif isinstance(choice, int) and choice in ds.movements:
+        p.mode, p.movement_id = "existing", choice
+    elif linked_id in ds.movements:
+        p.mode, p.movement_id, p.reason = "existing", linked_id, "Filed on this movement"
+        other = next((c for c in strong if c["movement_id"] != linked_id), None)
+        if other and not any(c["movement_id"] == linked_id for c in strong):
+            p.notes.append(f"{other['reason']} — check this is the right movement.")
+    elif len(strong) == 1:
+        p.mode, p.movement_id, p.reason = "existing", strong[0]["movement_id"], strong[0]["reason"]
+    elif strong:
+        p.mode, p.reason = "choose", f"Trade # {r.trade} is on more than one movement — pick one"
+    elif likely and likely[0]["score"] >= 5 and (len(likely) == 1 or likely[0]["score"] > likely[1]["score"]):
+        p.mode, p.movement_id, p.reason = "existing", likely[0]["movement_id"], likely[0]["reason"]
+    elif likely:
+        p.mode, p.reason = "choose", "This may already be on the schedule — pick the movement, or create a new one"
+    else:
+        p.mode, p.reason = "new", "No movement carries this deal yet"
+
+    start = r.window_start or reference
+    notes = "Created from recap email" + (f" (BC# {r.ref})" if r.ref else "") + (f": {msg.subject}" if msg.subject else "")
+    p.new_movement = {
+        "move_date": start.isoformat(),
+        "movement_type": "RAIL" if r.unit == "CARS" else None,
+        "location": r.location or "BOSTCO",
+        "location_assumed": r.location is None,
+        "description": _recap_description(r),
+        "window_start": r.window_start.isoformat() if r.window_start else None,
+        "window_end": (r.window_end or r.window_start).isoformat() if r.window_start else None,
+        "notes": notes[:300],
+    }
+    if p.mode == "new":
+        if r.side:
+            p.changes.append(Change("deal.add", "Deal leg", None, _leg_sentence(r), fixed=True,
+                                    ops=[("deal_insert", _leg_fields(r))]))
+        else:
+            p.notes.append("Could not tell whether this is a buy or a sell — add the deal leg by hand.")
+        if r.window_start:
+            p.changes.append(Change("move.window", "Laycan / window", None,
+                                    fmt_window(r.window_start, r.window_end), fixed=True))
+        if r.location is None:
+            p.notes.append("The recap does not name one of our locations; BOSTCO is assumed — change it if needed.")
+        if not r.window_start:
+            p.notes.append("No laycan in the recap; the movement is dated from the email — set the real date.")
+    elif p.mode == "existing":
+        _recap_changes_existing(ds, ds.movements[p.movement_id], r, p)
+    return p
+
+
+# --------------------------------------------------------------------------- T4 nomination
+
+INSPECTOR_ALIASES = [
+    (r"INSPECTORATE|\bITE\b|BUREAU\s*VERITAS", "INSPECTORATE"), (r"AMSPEC", "AMSPEC"), (r"\bNMK\b", "NMK"),
+    (r"CAMIN", "CAMIN"), (r"INTERTEK|CALEB\s*BRETT", "INTERTEK"), (r"\bSGS\b", "SGS"),
+]
+INSPECTOR_DOMAINS = [
+    ("bureauveritas", "INSPECTORATE", "Bureau Veritas"), ("inspectorate", "INSPECTORATE", "Inspectorate"),
+    ("camincargo", "CAMIN", "Camin Cargo"), ("nmkresources", "NMK", "NMK Resources"),
+    ("amspec", "AMSPEC", "AmSpec"), ("intertek", "INTERTEK", "Intertek"), ("sgs.", "SGS", "SGS"),
+]
+_NUMBER_CELL = re.compile(r"^\d[\d,]*(?:\.\d+)?$")
+_TANK_LIKE = re.compile(r"\b\d{2,3}-\d{1,2}\b")
+
+
+def inspector_named(text: str) -> str | None:
+    upper = (text or "").upper()
+    for pattern, name in INSPECTOR_ALIASES:
+        if re.search(pattern, upper):
+            return name
+    return None
+
+
+def inspector_company(sender_domain: str):
+    """(tracker inspector code, display name) for an inspection company's email domain."""
+    for needle, code, name in INSPECTOR_DOMAINS:
+        if needle in (sender_domain or "") + ".":
+            return code, name
+    return None
+
+
+@dataclass
+class T4Nom:
+    number: str | None = None
+    version: str | None = None
+    header: dict = field(default_factory=dict)
+    volume: float | None = None
+    inspector: str | None = None
+    inspector_text: str | None = None
+    remark: str | None = None
+    events: list = field(default_factory=list)   # {type, bbl, tank (ours or None), other}
+    legs: dict = field(default_factory=dict)     # our tank -> signed barrels
+    problems: list = field(default_factory=list)
+
+
+def _t4_number(text: str) -> str | None:
+    found = T4_RE.search((text or "").upper().replace("_", "-"))
+    return re.sub(r"\s+", " ", found.group(0)).strip() if found else None
+
+
+def parse_t4(msg: Message, tank_ids) -> T4Nom:
+    """Read a Transport4 nomination email. Its tables arrive as one cell per line."""
+    t = T4Nom()
+    text = msg.body + ("\n" + msg.attachment_text() if msg.attachments else "")
+    cells = [c.strip() for c in text.split("\n") if c.strip()]
+    start = next((i for i, c in enumerate(cells) if re.match(r"(?i)^Nomination:\s*KM", c)), None)
+    if start is not None:
+        t.number = _t4_number(cells[start])
+        cells = cells[start:]
+    t.number = t.number or _t4_number(msg.subject) or _t4_number(text)
+    version = re.search(r"(?i)\bVer\.?\s*(\d+(?:\.\d+)?)", msg.subject)
+    t.version = version.group(1) if version else None
+
+    for i, cell in enumerate(cells):
+        if cell == "Carrier" and "Shipper" in cells[i + 1:i + 3]:
+            labels = []
+            for label in cells[i:i + 16]:
+                labels.append(label)
+                if label.lower() == "units":
+                    break
+            values = cells[i + len(labels):i + 2 * len(labels)]
+            header = dict(zip(labels, values))
+            volumes = [_num(header.get(k)) for k in ("Volume In", "Volume Out") if _NUMBER_CELL.match(header.get(k, ""))]
+            if volumes:
+                t.header, t.volume = header, max(volumes)
+            break
+    for i, cell in enumerate(cells[:-1]):
+        if re.fullmatch(r"(?i)Inspector\s*\d*", cell) and not t.inspector_text:
+            t.inspector_text = cells[i + 1]
+            t.inspector = inspector_named(cells[i + 1])
+        elif cell.lower() == "batch remark" and not t.remark and not cells[i + 1].lower().startswith("legacy batch"):
+            t.remark = cells[i + 1]
+
+    stops = ("report created on", "created by", "last major chg")
+    starts = [i for i, c in enumerate(cells) if c in ("Source", "Destination", "Origin")
+              and any(_NUMBER_CELL.match(x) for x in cells[i + 1:i + 3])]
+    for n, i in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(cells)
+        block = []
+        for cell in cells[i + 1:end]:
+            if cell.lower().startswith(stops):
+                break
+            block.append(cell)
+        qty_at = next(k for k, c in enumerate(block) if _NUMBER_CELL.match(c))
+        qty = _num(block[qty_at])
+        units = block[qty_at + 1] if qty_at + 1 < len(block) else ""
+        ours = next((c for c in block[qty_at + 1:] if c in tank_ids), None)
+        other = next((c for c in block[qty_at + 1:] if c not in tank_ids
+                      and (re.search(r"(?i)\btank\b", c) and _TANK_LIKE.search(c))), None)
+        kind = "Source" if cells[i] in ("Source", "Origin") else "Destination"
+        t.events.append({"type": kind, "bbl": qty, "tank": ours, "other": other, "units": units})
+        if ours is None:
+            continue
+        if not units.lower().startswith(("barrel", "bbl")):
+            t.problems.append(f"{kind} volume for {ours} is in {units or 'unknown units'}, not barrels — not used.")
+            continue
+        t.legs[ours] = t.legs.get(ours, 0.0) + (-qty if kind == "Source" else qty)
+    if t.volume is None and t.events:
+        t.volume = max(e["bbl"] for e in t.events)
+    return t
+
+
+def _t4_candidates(ds, t: T4Nom, reference: date) -> list[dict]:
+    out = []
+    for m in ds.movements.values():
+        if m["location"] != "BOSTCO" or m["movement_type"] == "BOOKOUT" or m["stage"] not in PRE_GAUGE_STAGES:
+            continue
+        legs = ds.legs.get(m["id"], [])
+        score, why = 0, []
+        for tank, bbl in t.legs.items():
+            if any(leg["tank_id"] == tank and (domain.effective_bbl(leg) > 0) == (bbl > 0) for leg in legs):
+                score += 3
+                why.append(f"moves tank {tank} the same way")
+        moved = abs(sum(domain.effective_bbl(leg) for leg in legs)) or abs(domain.deal_position(ds, m["id"])["net"])
+        if t.volume and moved and abs(moved - t.volume) <= 0.10 * t.volume:
+            score += 2
+            why.append("same volume")
+        remark = _norm(t.remark)
+        if remark and any(len(_norm(d.get("counterparty"))) >= 3 and _norm(d["counterparty"]) in remark
+                          for d in ds.deals.get(m["id"], [])):
+            score += 2
+            why.append("counterparty is in the batch remark")
+        if not (m.get("t4_number") or "").strip():
+            score += 1
+            why.append("no T4 # yet")
+        if abs((domain.parse_date(m["move_date"]) - reference).days) > 14:
+            score -= 3
+        if score >= 3:
+            out.append({**_candidate(m, _sentence(why)), "score": score})
+    out.sort(key=lambda c: -c["score"])
+    return [{k: v for k, v in c.items() if k != "score"} for c in out[:5]]
+
+
+def _t4_changes(ds, m: dict, t: T4Nom, p: Proposal) -> None:
+    current = (m.get("t4_number") or "").strip()
+    if t.number and t.number not in current.upper():
+        p.changes.append(Change("t4.number", "T4 #", current or "blank",
+                                f"{current} / {t.number}" if current else t.number,
+                                ops=[("movement", {"t4_number": f"{current} / {t.number}" if current else t.number})]))
+    legs = ds.legs.get(m["id"], [])
+    for tank, bbl in t.legs.items():
+        existing = next((leg for leg in legs if leg["tank_id"] == tank), None)
+        if existing is None:
+            p.changes.append(Change(f"t4.leg.{tank}", f"Tank {tank}", "not allocated", f"planned {fmt_bbl(bbl, True)}",
+                                    ops=[("leg_insert", {"tank_id": tank, "planned_bbl": bbl,
+                                                         "notes": f"T4 nomination {t.number or ''}".strip()})]))
+        elif existing["actual_bbl"] is not None:
+            p.notes.append(f"Tank {tank} already has an actual ({fmt_bbl(existing['actual_bbl'], True)}); left alone.")
+        elif existing["planned_bbl"] is None or abs(existing["planned_bbl"] - bbl) > 0.5:
+            p.changes.append(Change(f"t4.leg.{tank}", f"Tank {tank} planned",
+                                    fmt_bbl(existing["planned_bbl"], True) or "blank", fmt_bbl(bbl, True),
+                                    ops=[("leg_update", existing["id"], {"planned_bbl": bbl})]))
+    if t.legs:
+        for leg in legs:
+            if leg["tank_id"] not in t.legs and leg["actual_bbl"] is None:
+                p.changes.append(Change(f"t4.drop.{leg['id']}", f"Tank {leg['tank_id']} (not in this nomination)",
+                                        f"planned {fmt_bbl(leg['planned_bbl'], True) or '—'}", "remove", checked=False,
+                                        ops=[("leg_delete", leg["id"])]))
+    if t.inspector and m.get("inspector") != t.inspector:
+        p.changes.append(Change("t4.inspector", "Inspector", m.get("inspector") or "blank", t.inspector,
+                                checked=not m.get("inspector"), ops=[("movement", {"inspector": t.inspector})]))
+    if m["stage"] in ("Booked", "Planned"):
+        p.changes.append(Change("t4.stage", "Stage", m["stage"], "Nominated", ops=[("movement", {"stage": "Nominated"})]))
+    if not p.changes:
+        p.notes.append(f"{m['move_code']} already matches this nomination — nothing to change.")
+
+
+def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
+    tank_ids = [t["id"] for t in ds.tanks]
+    t = parse_t4(msg, tank_ids)
+    p = Proposal(kind="t4", doc_type="Nomination/T4")
+    p.fact("Nomination", f"{t.number}" + (f" (version {t.version})" if t.version else "") if t.number else None)
+    p.fact("Volume", fmt_bbl(t.volume) if t.volume else None)
+    for event in t.events:
+        where = f"our tank {event['tank']}" if event["tank"] else (event["other"] or "not one of our tanks")
+        p.fact(event["type"], f"{fmt_bbl(event['bbl'])} · {where}")
+    p.fact("Inspector", f"{t.inspector_text} → {t.inspector}" if t.inspector and t.inspector_text != t.inspector
+           else t.inspector_text)
+    p.fact("Batch remark", t.remark)
+    p.notes.extend(t.problems)
+    if not t.number:
+        p.notes.append("No T4 nomination number was found in this email.")
+    elif not t.events:
+        p.notes.append("The nomination's event table could not be read, so no tank legs are proposed.")
+    elif not t.legs and not t.problems:
+        p.notes.append("None of the nominated events is on one of our tanks, so no tank legs are proposed.")
+
+    reference = msg.sent.date() if msg.sent else today
+    carrying = [m for m in ds.movements.values() if t.number and t.number in (m.get("t4_number") or "").upper()]
+    p.candidates = [_candidate(m, f"Already carries {t.number}") for m in carrying]
+    if t.number:
+        p.candidates += [c for c in _t4_candidates(ds, t, reference)
+                         if c["movement_id"] not in {m["id"] for m in carrying}]
+    if isinstance(choice, int) and choice in ds.movements:
+        p.mode, p.movement_id = "existing", choice
+    elif len(carrying) == 1:
+        p.mode, p.movement_id, p.reason = "existing", carrying[0]["id"], f"{carrying[0]['move_code']} carries this T4 #"
+    elif linked_id in ds.movements:
+        p.mode, p.movement_id, p.reason = "existing", linked_id, "Filed on this movement"
+    else:
+        p.mode = "choose"
+        p.reason = ("Pick the movement this nomination is for" if t.number
+                    else "Pick a movement to file this email on")
+    if p.mode == "existing" and t.number:
+        _t4_changes(ds, ds.movements[p.movement_id], t, p)
+    return p
+
+
+# --------------------------------------------------------------------------- inspector time log
+
+_LOG_DATE_WORD = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})\b\s*")     # 9-Nov-2026 / 04-NOV-2026
+_LOG_DATE_SLASH = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?!\d)\s*")  # 11/9/2026 / 11/4/26 (US)
+_LOG_TIME = re.compile(r"^(?:([01]?\d|2[0-3]):([0-5]\d)|([01]\d|2[0-3])([0-5]\d))(?![\d:/-])\s*")
+_MAIL_HEADER = re.compile(r"^(From|Sent|To|Cc|Subject|Date):", re.I)
+_OPERATION = r"LOAD|DISCHARG|TRANSFER|PUMP|DELIVER|RECEI[PV]|CARGO\s+OPERATION"
+_NOT_THE_CARGO = re.compile(
+    r"LINE\s+(DISPLACEMENT|VERIF|PUSH|FILL|PACK|WASH)|INSPECTION|CALCULATION|SAMPL|HOSE|MEETING|GAUG|\bL/?D\b"
+    r"|DOCUMENT|PAPERWORK|\bARMS?\b")
+_END = re.compile(r"\b(COMPLET\w*|FINISH\w*|ENDED)\b")
+_START = re.compile(r"\b(COMMENC\w*|START\w*|BEGAN|BEGUN|RESUM\w*)\b")
+
+
+@dataclass
+class Span:
+    start: datetime | None = None
+    start_text: str = ""
+    end: datetime | None = None
+    end_text: str = ""
+
+
+def time_log(text: str) -> list[tuple[date, time | None, str]]:
+    """Dated lines of an inspector's time log: (date, time, description).
+
+    Handles '9-Nov-2026 22:15 Commenced…', '11/5/26 1030 Finished loading', and the cell-per-line
+    layout where a date line is followed by time lines and description lines."""
+    events = []
+    day, pending = None, None
+    for raw in (text or "").split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+        if _MAIL_HEADER.match(line):
+            day, pending = None, None  # a quoted email starts; its dates are not log dates
+            continue
+        dated = False
+        match = _LOG_DATE_WORD.match(line)
+        if match:
+            month = _month_no(match.group(2))
+            parsed = _mk(match.group(3), month, match.group(1)) if month else None
+        else:
+            match = _LOG_DATE_SLASH.match(line)
+            parsed = _mk(_year(match.group(3)), match.group(1), match.group(2)) if match else None
+        if match and parsed:
+            day, pending, dated = parsed, None, True
+            line = line[match.end():]
+            if not line:
+                continue
+        if day is None:
+            continue
+        clock = _LOG_TIME.match(line)
+        if clock:
+            hour, minute = (clock.group(1), clock.group(2)) if clock.group(1) else (clock.group(3), clock.group(4))
+            at = time(int(hour), int(minute))
+            rest = line[clock.end():].strip()
+            if rest:
+                events.append((day, at, rest))
+                pending = None
+            else:
+                pending = at
+        elif pending is not None:
+            events.append((day, pending, line))
+            pending = None
+        elif dated:
+            events.append((day, None, line))
+    return events
+
+
+def operation_span(msg: Message, tank_ids) -> Span:
+    """When the cargo operation started and finished, from the time log in the email and its PDFs."""
+    span = Span()
+    ours = set(tank_ids)
+    for day, at, text in time_log(msg.body) + time_log(msg.attachment_text()):
+        upper = text.upper()
+        if not re.search(_OPERATION, upper) or _NOT_THE_CARGO.search(upper):
+            continue
+        tanks = set(_TANK_LIKE.findall(upper))
+        if tanks and not tanks & ours:
+            continue  # another shipper's parcel on the same vessel
+        when = datetime.combine(day, at or time(0, 0))
+        if _END.search(upper):
+            if span.end is None or when > span.end:
+                span.end, span.end_text = when, text
+        elif _START.search(upper):
+            if span.start is None or when < span.start:
+                span.start, span.start_text = when, text
+    if span.end and span.start and span.start > span.end:
+        span.start, span.start_text = None, ""
+    return span
+
+
+def _stamp(when: datetime) -> str:
+    return f"{fmt_day(when.date())} {when:%H:%M}"
+
+
+def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
+    tank_ids = [t["id"] for t in ds.tanks]
+    span = operation_span(msg, tank_ids)
+    guess = vault.guess_doc_type(msg.subject)
+    p = Proposal(kind="inspector", doc_type=guess if guess in (FINAL_REPORT, INSPECTOR_UPDATE) else INSPECTOR_UPDATE)
+    company = inspector_company(msg.sender_domain)
+    p.fact("Inspector", company[1] if company else None)
+    p.fact("Report", "Final report" if p.doc_type == FINAL_REPORT else "Update")
+    if span.start:
+        p.fact("Started", f"{_stamp(span.start)} — {span.start_text[:60]}")
+    if span.end:
+        p.fact("Completed", f"{_stamp(span.end)} — {span.end_text[:60]}")
+    else:
+        p.notes.append("No completion time was found in this email, so the movement date is left alone.")
+
+    keys = vault.find_keys(msg.subject + "\n" + msg.body)
+    index = vault.build_index(ds)
+    scores: dict[int, list[str]] = {}
+    for kind, values in keys.items():
+        for value in values:
+            for mid in index[kind].get(value, ()):
+                scores.setdefault(mid, []).append({"t4": "T4 # ", "linkage": "Linkage ", "trade": "Trade # "}[kind] + value)
+    keyed = [_candidate(ds.movements[mid], ", ".join(sorted(set(hits)))) for mid, hits in scores.items()]
+
+    # No reference number in the email (NMK quotes only its own file #): suggest movements around the
+    # operation dates that share the inspector, the location or the barge / vessel named in the email.
+    done = span.end.date() if span.end else (msg.sent.date() if msg.sent else today)
+    began = span.start.date() if span.start else done
+    head = (msg.subject + "\n" + re.split(r"(?m)^\s*From:", msg.body, maxsplit=1)[0]).upper()
+    place = next((loc for pattern, loc in LOCATION_PATTERNS if re.search(pattern, head)), None)
+    numbers = set(re.findall(r"\b\d{3,5}\b", head))
+    nearby = []
+    for m in ds.movements.values():
+        day = domain.parse_date(m["move_date"])
+        if m["id"] in scores or not (began - timedelta(days=10) <= day <= done + timedelta(days=3)):
+            continue
+        rank, why = 0, []
+        transport = (m.get("transport") or "").upper()
+        transport_numbers = set(re.findall(r"\b\d{3,5}\b", transport))
+        name = re.sub(r"[^A-Z ]", "", transport).strip()
+        if transport_numbers and transport_numbers <= numbers:
+            rank += 3
+            why.append("same barge / vessel numbers")
+        elif m["movement_type"] == "VESSEL" and len(name) >= 5 and name != "TBN" and name in head:
+            rank += 3
+            why.append("vessel is named in the email")
+        if company and m.get("inspector") == company[0]:
+            rank += 2
+            why.append(f"{company[1]} job")
+        if place and m["location"] == place:
+            rank += 1
+            why.append(f"at {place}")
+        if rank >= 2:
+            nearby.append((-rank, abs((day - done).days), _candidate(m, _sentence(why))))
+    nearby.sort(key=lambda item: item[:2])
+    p.candidates = keyed or [c for _, _, c in nearby[:5]]
+
+    if isinstance(choice, int) and choice in ds.movements:
+        p.mode, p.movement_id = "existing", choice
+    elif linked_id in ds.movements:
+        p.mode, p.movement_id, p.reason = "existing", linked_id, "Filed on this movement"
+    elif len(keyed) == 1:
+        p.mode, p.movement_id, p.reason = "existing", keyed[0]["movement_id"], "Matched on " + keyed[0]["reason"]
+    else:
+        p.mode, p.reason = "choose", "Pick the movement this report is for"
+
+    if p.mode == "existing" and span.end:
+        m = ds.movements[p.movement_id]
+        day, done = domain.parse_date(m["move_date"]), span.end.date()
+        began = span.start.date() if span.start else done
+        if abs((done - day).days) > 60:
+            p.notes.append(f"The report's dates ({fmt_day(done)}) are far from this movement ({fmt_day(day)}); "
+                           "the date is left alone — check this is the right movement.")
+        elif began <= day <= done:
+            p.notes.append(f"The movement is dated {fmt_day(day)}, inside the operation ({fmt_window(began, done)}) — "
+                           "date left as it is.")
+        else:
+            p.changes.append(Change("date.move", "Movement date", fmt_day(day),
+                                    f"{fmt_day(done)} (completed {span.end:%H:%M})",
+                                    ops=[("movement", {"move_date": done.isoformat()})]))
+            p.notes.append("Only the movement date changes — tank balances follow it. The laycan / window stays as it is.")
+    return p
+
+
+# --------------------------------------------------------------------------- entry points
+
+_RECAP_SUBJECT = re.compile(r"\b(SELLER|BUYER)\s+CONFIRM|\bBC\s*REF\b|\bDEAL\s+RECAP\b", re.I)
+_RECAP_SOFT_SUBJECT = re.compile(r"\b(buys?|sells?|bought|sold)\b|\brecap\b|\bconfirm(ation)?\b", re.I)
+_FINAL_SUBJECT = re.compile(r"FINAL[\s_*-]*(INSPECTION[\s_-]*)?REP(O?R)?T", re.I)
+_UPDATE_SUBJECT = re.compile(r"\bUPDATE\b|\bPRELIM|\bUNCONFIRMED\b", re.I)
+_T4_SUBJECT = re.compile(r"\bT4\s+Nom", re.I)
+
+
+def _recap_label_count(text: str) -> int:
+    fields = recap_fields(text)
+    return sum(1 for key in ("quantity", "product", "laycan", "seller", "buyer", "pricing", "payment") if key in fields)
+
+
+def detect(msg: Message, tank_ids=()) -> str:
+    subject = msg.subject or ""
+    if _RECAP_SUBJECT.search(subject):
+        return "recap"
+    if _FINAL_SUBJECT.search(subject):
+        return "inspector"
+    from_inspector = inspector_company(msg.sender_domain) is not None
+    update = bool(_UPDATE_SUBJECT.search(subject))
+    t4_like = bool(_T4_SUBJECT.search(subject) or msg.sender_domain.endswith("transport4.com")
+                   or (re.search(r"(?i)Nomination:\s*KM", msg.body) and "Nominated Events" in msg.body))
+    if from_inspector and (update or not t4_like):
+        return "inspector"
+    if (update or from_inspector) and operation_span(msg, tank_ids).end:
+        return "inspector"
+    if t4_like:
+        return "t4"
+    labels = _recap_label_count(msg.body)
+    if labels >= 3 and (_RECAP_SOFT_SUBJECT.search(subject) or re.search(r"(?i)\brecap\b", msg.body[:8000])):
+        return "recap"
+    if not msg.is_mail:
+        if labels >= 4:
+            return "recap"
+        if operation_span(msg, tank_ids).end:
+            return "inspector"
+    return "unknown"
+
+
+def propose(msg: Message, ds, *, kind: str | None = None, choice=None, linked_id: int | None = None,
+            today: date | None = None) -> Proposal:
+    """What this email would change. ``choice`` is the movement picked in the dialog (an id or 'new');
+    ``linked_id`` is the movement the document is already filed on, used when nothing was picked."""
+    today = today or date.today()
+    if kind not in KIND_LABELS:
+        kind = detect(msg, [t["id"] for t in ds.tanks])
+    if kind == "recap":
+        return _propose_recap(msg, ds, choice, linked_id, today)
+    if kind == "t4":
+        return _propose_t4(msg, ds, choice, linked_id, today)
+    if kind == "inspector":
+        return _propose_inspector(msg, ds, choice, linked_id, today)
+    p = Proposal(kind="unknown")
+    p.notes.append("This does not look like a deal recap, a T4 nomination or an inspector report, "
+                   "so nothing was read from it.")
+    if isinstance(choice, int) and choice in ds.movements:
+        p.mode, p.movement_id = "existing", choice
+    elif linked_id in ds.movements:
+        p.mode, p.movement_id = "existing", linked_id
+    return p

@@ -1,0 +1,181 @@
+import { get, post, upload } from './api.js';
+import { state, loadMeta, refreshBoard, on } from './state.js';
+import { toast, isTyping, fmtDateTime } from './util.js';
+import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate } from './board.js';
+import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } from './drawer.js';
+import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
+import { initProjection, showProjection } from './projection.js';
+import { initTerms, showTerms } from './terms.js';
+import { newMovementModal, restoreModal, settingsModal, helpModal, closeTopModal } from './modals.js';
+
+const VIEWS = ['board', 'tanks', 'terms'];
+
+function setView(view) {
+  state.view = view;
+  for (const v of VIEWS) {
+    document.getElementById(`view-${v}`).classList.toggle('active', v === view);
+  }
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.view === view);
+  if (view !== 'board') closeDrawer();
+  if (view === 'tanks') showProjection();
+  if (view === 'terms') showTerms();
+}
+
+// ---------------------------------------------------------------- backup pill
+
+async function refreshBackup() {
+  const pill = document.getElementById('backup-pill');
+  try {
+    const s = await get('/backup/status');
+    let cls = 'ok';
+    let text;
+    if (s.last_error) { cls = 'danger'; text = '✕ Backup failed — hover for details'; }
+    else if (s.dirty) { cls = 'warn'; text = s.auto_due_in_s > 0 ? `Changes not yet in OneDrive · backing up in ${s.auto_due_in_s}s` : 'Backing up…'; }
+    else if (s.last_success_at) { text = `✓ Backed up to OneDrive ${fmtDateTime(s.last_success_at)}`; }
+    else { cls = ''; text = 'Not backed up yet'; }
+    if (!s.cloud_in_onedrive && !s.last_error) { cls = 'warn'; text += ' · not in OneDrive'; }
+    pill.className = `pill ${cls}`;
+    pill.textContent = text;
+    pill.title = [
+      `Cloud root: ${s.cloud_root}`,
+      s.last_success_at ? `Last success: ${fmtDateTime(s.last_success_at)} (${s.last_reason})` : null,
+      s.last_error ? `Error: ${s.last_error}` : null,
+      s.last_export_error ? `Excel snapshot: ${s.last_export_error}` : null,
+    ].filter(Boolean).join('\n');
+  } catch {
+    pill.className = 'pill danger';
+    pill.textContent = 'Server offline';
+  }
+}
+
+async function backupNow() {
+  const btn = document.getElementById('btn-backup');
+  btn.disabled = true;
+  try {
+    const s = await post('/backup/now');
+    toast(`Backed up to OneDrive${s.last_export_error ? ' (Excel snapshot skipped: ' + s.last_export_error + ')' : ''}`,
+      { kind: s.last_export_error ? 'warn' : '' });
+  } catch (err) {
+    toast(err.message, { kind: 'error', timeout: 9000 });
+  } finally {
+    btn.disabled = false;
+    refreshBackup();
+  }
+}
+
+async function exportNow() {
+  try {
+    const r = await post('/export');
+    toast(`Snapshot written: ${r.path}`, { action: { label: 'Open', run: () => post('/export/open').catch((e) => toast(e.message, { kind: 'error' })) }, timeout: 8000 });
+  } catch (err) {
+    toast(err.message, { kind: 'error', timeout: 9000 });
+  }
+}
+
+// ---------------------------------------------------------------- reading emails
+
+/** Files dropped on the board or picked with "Read email…": file them, then read what they say. */
+async function readFiles(files) {
+  if (document.querySelector('.modal-backdrop')) return;
+  try {
+    const r = await upload(files);
+    await refreshBoard();
+    const reviewed = await readUploaded(r.results, { quiet: false });
+    const rest = r.results.length - reviewed;
+    if (rest > 0) {
+      const waiting = r.results.some((x) => x.status === 'added');
+      toast(reviewed
+        ? `${rest} other file${rest > 1 ? 's' : ''}: ${summarizeUpload(r.results)}`
+        : `${summarizeUpload(r.results)} — nothing to read into the schedule${waiting ? '; it is under Unassigned documents (tab 3)' : ''}`,
+      { kind: reviewed ? '' : 'warn', timeout: 7000 });
+    }
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
+}
+
+// ---------------------------------------------------------------- keyboard
+
+function onKey(e) {
+  if (e.key === 'Escape') {
+    if (closeTopModal()) { e.preventDefault(); return; }
+    if (isDrawerOpen()) { closeDrawer(); e.preventDefault(); return; }
+    if (isTyping(e)) e.target.blur();
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); document.activeElement?.blur(); backupNow(); return; }
+  if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (document.querySelector('.modal-backdrop')) return;
+  if (e.key === '1') return setView('board');
+  if (e.key === '2') return setView('tanks');
+  if (e.key === '3') return setView('terms');
+  if (e.key === '?') { e.preventDefault(); helpModal(); return; }
+  if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newMovementModal((m) => { setView('board'); openDrawer(m.id); }); return; }
+  if (state.view === 'board') {
+    if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
+    if (e.key === 't') { scrollToToday(); return; }
+    if (boardKey(e)) e.preventDefault();
+  }
+}
+
+// ---------------------------------------------------------------- boot
+
+async function boot() {
+  try {
+    await loadMeta();
+  } catch (err) {
+    document.body.innerHTML = `<div class="empty">Cannot reach the tracker server: ${err.message}</div>`;
+    return;
+  }
+  initBoard();
+  initDrawer();
+  initProjection();
+  initTerms();
+
+  document.getElementById('tabs').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-view]');
+    if (b) setView(b.dataset.view);
+  });
+  document.getElementById('btn-new').onclick = () => newMovementModal((m) => { setView('board'); openDrawer(m.id); });
+  document.getElementById('btn-backup').onclick = backupNow;
+  document.getElementById('btn-restore').onclick = () => restoreModal().catch((e) => toast(e.message, { kind: 'error' }));
+  document.getElementById('btn-export').onclick = exportNow;
+  document.getElementById('btn-settings').onclick = () => settingsModal().catch((e) => toast(e.message, { kind: 'error' }));
+  document.getElementById('btn-help').onclick = helpModal;
+  const picker = document.getElementById('read-files');
+  document.getElementById('btn-read').onclick = () => picker.click();
+  picker.onchange = () => { const files = [...picker.files]; picker.value = ''; if (files.length) readFiles(files); };
+  wireAreaDrop(document.querySelector('main'), readFiles);
+  document.addEventListener('keydown', onKey);
+  document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
+  document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
+  // Dropping a file outside a dropzone must not navigate the app window away.
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  on('board', (b) => {
+    const c = document.getElementById('unassigned-count');
+    c.textContent = b.unassigned_docs ? String(b.unassigned_docs) : '';
+    refreshBackup();
+  });
+
+  await refreshBoard();
+  scrollToToday();
+  // If the window is still settling to its final size just after launch, keep today in view.
+  const bootedAt = performance.now();
+  window.addEventListener('resize', () => {
+    if (performance.now() - bootedAt < 4000 && state.view === 'board' && !isDrawerOpen()) scrollToToday();
+  });
+  const deep = location.hash.slice(1);
+  if (VIEWS.includes(deep)) setView(deep);
+  else if (/^m\d+$/.test(deep)) { const id = Number(deep.slice(1)); showOnBoard(id); openDrawer(id); }
+  else if (/^read\d+$/.test(deep)) readDocument(Number(deep.slice(4)));
+  else if (deep === 'help') helpModal();
+  refreshBackup();
+  setInterval(refreshBackup, 5000);
+  setInterval(() => post('/heartbeat').catch(() => {}), 15000);
+  post('/heartbeat').catch(() => {});
+  setInterval(() => { if (document.visibilityState === 'visible' && !document.querySelector('.modal-backdrop') && !isDrawerOpen()) refreshBoard().catch(() => {}); }, 60000);
+}
+
+boot();

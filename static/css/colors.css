@@ -1,0 +1,206 @@
+/* Colour coding — one palette for the board, the movement panel, the tank strip and the projection.
+   Loaded after app.css. Colours marked "sheet" are the ones the Excel schedule uses for the same thing.
+   Rule of thumb: a filled CELL tells you the state of a number (planned / actual / over a limit);
+   a small labelled CHIP tells you what kind of thing it is (grade, movement type, location, stage, side). */
+
+:root {
+  /* state of a volume or a blank — sheet: yellow = planned / still to fill in, light green = actual */
+  --c-open: #fff27a;
+  --c-open-line: #e2cc45;
+  --c-open-ink: #5a4700;
+  --c-actual: #dcedd5;
+  --c-actual-line: #b3d4a6;
+  --c-actual-ink: #1f5c2a;
+
+  /* grade — sheet: LSFO orange, HSFO blue (the -line shades are the same hues, darker, for chart lines and text) */
+  --c-lsfo: #ffc000;
+  --c-lsfo-ink: #402c00;
+  --c-lsfo-line: #d48a00;
+  --c-hsfo: #00b0f0;
+  --c-hsfo-ink: #00293a;
+  --c-hsfo-line: #0a8fc4;
+  --c-othergrade: #b9a58c;
+
+  /* tank limits — sheet: balance over net safe fill turns red; amber for min circulation is the tracker's own */
+  --c-over: #c0262d;
+  --c-over-fill: #f9cfd0;
+  --c-over-ink: #9d151b;
+  --c-under: #a85d00;
+  --c-under-fill: #ffdcae;
+  --c-under-ink: #7a4500;
+
+  /* month-end gauge — sheet: orange band across the month-end row */
+  --c-monthend: #e97132;
+  --c-monthend-fill: #fdeee5;
+  --c-monthend-ink: #8a3a0c;
+
+  /* movement type — sheet */
+  --c-type-vessel: #c3c9d0;      --c-type-vessel-ink: #1e2935;
+  --c-type-barge: #d0dfe6;       --c-type-barge-ink: #173c50;
+  --c-type-rail: #92d050;        --c-type-rail-ink: #1c3804;
+  --c-type-transfer: #dcedd5;    --c-type-transfer-ink: #24502a;
+  --c-type-bookout: #ffc7ce;     --c-type-bookout-ink: #7a1620;
+
+  /* location — sheet */
+  --c-loc-bostco: #ecd5e9;       --c-loc-bostco-ink: #5a1f55;
+  --c-loc-hofti: #eab0c5;        --c-loc-hofti-ink: #5c1230;
+  --c-loc-mtairy: #dcedd5;       --c-loc-mtairy-ink: #24502a;
+  --c-loc-rocky: #fbe3d6;        --c-loc-rocky-ink: #6b2f0c;
+  --c-loc-freeport: #e7eaec;     --c-loc-freeport-ink: #2c3640;
+  --c-loc-bookout: #ffc7ce;      --c-loc-bookout-ink: #7a1620;
+
+  /* stage — the tracker's own (the sheet has no stage column) */
+  --c-stage-booked: #4a5563;
+  --c-stage-planned: #1556a3;
+  --c-stage-nominated: #5b34b0;
+  --c-stage-gauged: #0c6d6d;
+  --c-stage-actualized: #217a3c;
+
+  /* deal side — the tracker's own */
+  --c-buy: #126b2f;
+  --c-sell: #a3261f;
+
+  /* older names used throughout app.css now follow this palette */
+  --planned: var(--c-open);
+  --lsfo: var(--c-lsfo-line);
+  --hsfo: var(--c-hsfo-line);
+}
+
+/* ---------- volumes: yellow = planned, green = actual ---------- */
+td.tank.actual { background: var(--c-actual) !important; }
+.editable.open {
+  width: fit-content; max-width: 100%; padding: 0 6px; margin-bottom: 2px;
+  background: var(--c-open); box-shadow: inset 0 0 0 1px var(--c-open-line); color: var(--c-open-ink);
+}
+.editable.open .ph, .editable.tbn.open .ph { visibility: visible; color: var(--c-open-ink); font-style: normal; font-weight: 600; }
+.editable.open:hover { background: var(--c-open); box-shadow: inset 0 0 0 1px #9c8a1c; }
+.editable.open.editing { width: auto; padding: 0; background: #fff; box-shadow: 0 0 0 2px var(--accent); }
+
+/* "Still missing" items in Paperwork to chase are open blanks too */
+#view-terms .chip { background: var(--c-open); border-color: var(--c-open-line); color: var(--c-open-ink); }
+
+/* movement panel: Planned stays yellow until an Actual is typed in, then Actual shows green */
+table.sub.legs tr:has(input[data-key$=".actual_bbl"]:placeholder-shown) input[data-key$=".planned_bbl"] {
+  background: var(--c-open); border-color: var(--c-open-line);
+}
+table.sub.legs input[data-key$=".actual_bbl"]:not(:placeholder-shown) {
+  background: var(--c-actual); border-color: var(--c-actual-line); font-weight: 600;
+}
+
+/* ---------- grade: LSFO orange, HSFO blue ---------- */
+.grade-LSFO { background: var(--c-lsfo); color: var(--c-lsfo-ink); }
+.grade-HSFO { background: var(--c-hsfo); color: var(--c-hsfo-ink); }
+.th-grade.grade-text-LSFO, .th-grade.grade-text-HSFO {
+  width: fit-content; margin: 2px 0 0 auto; padding: 1px 5px; border-radius: 3px;
+}
+.th-grade.grade-text-LSFO { background: var(--c-lsfo); color: var(--c-lsfo-ink); }
+.th-grade.grade-text-HSFO { background: var(--c-hsfo); color: var(--c-hsfo-ink); }
+table.grid th:has(.grade-text-LSFO) { border-bottom: 3px solid var(--c-lsfo); }
+table.grid th:has(.grade-text-HSFO) { border-bottom: 3px solid var(--c-hsfo); }
+table.grid.ledger th.total:nth-last-child(2) { border-bottom: 3px solid var(--c-lsfo); }
+table.grid.ledger th.total:last-child { border-bottom: 3px solid var(--c-hsfo); }
+
+.grade-word { font-weight: 600; white-space: nowrap; }
+.grade-word::before {
+  content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px;
+  background: var(--c-othergrade); vertical-align: -0.5px;
+}
+.grade-word-LSFO::before, .grade-word-VLSFO::before { background: var(--c-lsfo); }
+.grade-word-HSFO::before { background: var(--c-hsfo); }
+
+.tank-card:has(.grade-LSFO) { border-left: 4px solid var(--c-lsfo); }
+.tank-card:has(.grade-HSFO) { border-left: 4px solid var(--c-hsfo); }
+.meter .fill { background: #7b8ba0; } /* neutral, so blue is left to mean HSFO; red / amber still take over */
+.mini:has(.grade-LSFO) { border-top: 3px solid var(--c-lsfo); }
+.mini:has(.grade-HSFO) { border-top: 3px solid var(--c-hsfo); }
+
+/* ---------- tank limits: red over net safe fill, amber under min circulation ---------- */
+table.grid tbody tr.day-row td.eod.danger { background: var(--c-over-fill); color: var(--c-over-ink); }
+table.grid tbody tr.day-row td.eod.warning { background: var(--c-under-fill); color: var(--c-under-ink); }
+td.bal.warning, table.grid tbody tr:hover td.bal.warning { background: var(--c-under-fill); color: var(--c-under-ink); }
+td.bal.danger, table.grid tbody tr:hover td.bal.danger { background: var(--c-over-fill); color: var(--c-over-ink); }
+.legend .sw.over, .help-sw.over { background: var(--c-over-fill); border-color: #e6aeb1; }
+.legend .sw.under, .help-sw.under { background: var(--c-under-fill); border-color: #e0b77a; }
+.help-sw.actual { background: var(--c-actual); border-color: var(--c-actual-line); }
+.help-sw.planned { background: var(--c-open); border-color: var(--c-open-line); }
+.help-sw.lsfo { background: var(--c-lsfo); border-color: var(--c-lsfo-line); }
+.help-sw.hsfo { background: var(--c-hsfo); border-color: var(--c-hsfo-line); }
+
+/* ---------- month-end gauge: orange band ---------- */
+tr.gauge-row td { background: var(--c-monthend-fill); border-top: 2px solid var(--c-monthend); }
+.g-tag { background: var(--c-monthend); color: #fff; }
+
+/* ---------- movement type chips ---------- */
+.mtype {
+  display: inline-block; padding: 0 7px; border-radius: 3px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  background: var(--info-soft); color: var(--info); line-height: 1.5;
+}
+.mtype-VESSEL { background: var(--c-type-vessel); color: var(--c-type-vessel-ink); }
+.mtype-BARGE { background: var(--c-type-barge); color: var(--c-type-barge-ink); }
+.mtype-RAIL { background: var(--c-type-rail); color: var(--c-type-rail-ink); }
+.mtype-TANK-TRANSFER { background: var(--c-type-transfer); color: var(--c-type-transfer-ink); }
+.mtype-BOOKOUT { background: var(--c-type-bookout); color: var(--c-type-bookout-ink); }
+.transport-cell .sub-line { color: var(--muted); margin-top: 2px; }
+table.grid.board tbody tr.past .mtype { opacity: .85; }
+.drawer-head .meta-line .mtype, .drawer-head .meta-line .tag { font-size: 12px; margin-left: 0; }
+.drawer-head .meta-line > span.mtype:not(:last-child):not(.pill)::after,
+.drawer-head .meta-line > span.tag:not(:last-child):not(.pill)::after { content: none; }
+
+/* ---------- location tags ---------- */
+.tag.loc-BOSTCO { background: var(--c-loc-bostco); color: var(--c-loc-bostco-ink); }
+.tag.loc-HOFTI { background: var(--c-loc-hofti); color: var(--c-loc-hofti-ink); }
+.tag.loc-MT-AIRY { background: var(--c-loc-mtairy); color: var(--c-loc-mtairy-ink); }
+.tag.loc-ROCKY-POINT { background: var(--c-loc-rocky); color: var(--c-loc-rocky-ink); }
+.tag.loc-FREEPORT { background: var(--c-loc-freeport); color: var(--c-loc-freeport-ink); }
+.tag.loc-BOOKOUT { background: var(--c-loc-bookout); color: var(--c-loc-bookout-ink); }
+
+/* ---------- stage: the step you are on takes its stage colour ---------- */
+.stepper .step.current:nth-child(1) { background: var(--c-stage-booked); border-color: var(--c-stage-booked); }
+.stepper .step.current:nth-child(2) { background: var(--c-stage-planned); border-color: var(--c-stage-planned); }
+.stepper .step.current:nth-child(3) { background: var(--c-stage-nominated); border-color: var(--c-stage-nominated); }
+.stepper .step.current:nth-child(4) { background: var(--c-stage-gauged); border-color: var(--c-stage-gauged); }
+.stepper .step.current:nth-child(5) { background: var(--c-stage-actualized); border-color: var(--c-stage-actualized); }
+.stepper .step.current:nth-child(1) .mark { color: var(--c-stage-booked); }
+.stepper .step.current:nth-child(2) .mark { color: var(--c-stage-planned); }
+.stepper .step.current:nth-child(3) .mark { color: var(--c-stage-nominated); }
+.stepper .step.current:nth-child(4) .mark { color: var(--c-stage-gauged); }
+.stepper .step.current:nth-child(5) .mark { color: var(--c-stage-actualized); }
+.stepper .step.current.has-gaps .mark { color: #5d3a00; }
+
+/* ---------- deal side: buy green, sell red ---------- */
+.leg-card { border-left: 4px solid #c3c9d2; }
+.leg-card:has(.leg-title .side-BUY) { border-left-color: var(--c-buy); }
+.leg-card:has(.leg-title .side-SELL) { border-left-color: var(--c-sell); }
+
+/* ---------- colour key ---------- */
+.ckey { margin-left: auto; position: relative; font-size: 12.5px; color: var(--muted); }
+.ckey summary {
+  list-style: none; cursor: pointer; display: flex; align-items: center; gap: 5px; padding: 3px 9px;
+  border: 1px solid var(--line); border-radius: 5px; background: #fff; user-select: none; white-space: nowrap;
+}
+.ckey summary::-webkit-details-marker { display: none; }
+.ckey summary:hover { border-color: #8f9aaa; }
+.ckey[open] summary { border-color: var(--accent); color: var(--accent); }
+.ck-mini { margin-right: 6px; }
+.ck-more { font-weight: 600; color: var(--text); }
+.ckey[open] .ck-more { color: var(--accent); }
+.ck-sw { display: inline-block; width: 20px; height: 12px; border: 1px solid #c9cfd8; border-radius: 2px; flex: 0 0 auto; background: #fff; }
+.ck-sw.open { background: var(--c-open); border-color: var(--c-open-line); }
+.ck-sw.actual { background: var(--c-actual); border-color: var(--c-actual-line); }
+.ck-sw.lsfo { background: var(--c-lsfo); border-color: var(--c-lsfo-line); }
+.ck-sw.hsfo { background: var(--c-hsfo); border-color: var(--c-hsfo-line); }
+.ck-sw.over { background: var(--c-over-fill); border-color: #e6aeb1; }
+.ck-sw.under { background: var(--c-under-fill); border-color: #e0b77a; }
+.ck-sw.monthend { background: var(--c-monthend-fill); border-color: var(--c-monthend); border-top-width: 3px; }
+.ck-pop {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 15; width: min(720px, 92vw);
+  background: #fff; border: 1px solid #b9c2ce; border-radius: 6px; box-shadow: 0 10px 28px rgba(15, 25, 40, .22);
+  padding: 12px 14px; color: var(--text); font-size: 13px; cursor: default;
+}
+.ck-body { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 24px; }
+.ck-group { margin-bottom: 10px; }
+.ck-title { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; margin-bottom: 4px; }
+.ck-row { display: flex; align-items: center; gap: 8px; padding: 2px 0; }
+.ck-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.ck-chips .tag, .ck-chips .side { margin: 0; }
+.ck-note { font-size: 12px; color: var(--muted); margin-top: 4px; }
