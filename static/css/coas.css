@@ -1,0 +1,49 @@
+/* COAs tab: drop a certificate, each tank's current specs, and every certificate on file. */
+
+#view-coas .panel { flex: 0 0 auto; }
+#view-coas .nowrap { white-space: nowrap; }
+
+.coa-drop { padding: 16px 14px; background: var(--panel); }
+/* A file dragged anywhere over the tab lights the dropzone: the whole tab takes it. */
+#view-coas.over .coa-drop { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+
+/* ---- tank specs: one column per tank, one row per spec */
+#view-coas .scroll { overflow-x: auto; }
+table.coa-matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13.5px; table-layout: fixed; min-width: 980px; }
+table.coa-matrix th, table.coa-matrix td { padding: 5px 10px; border-bottom: 1px solid var(--line-soft); }
+table.coa-matrix th.coa-spec { text-align: left; font-weight: 600; width: 168px; color: #333b46; white-space: nowrap; }
+table.coa-matrix th.coa-tank, table.coa-matrix td { border-left: 1px solid var(--line-soft); }
+table.coa-matrix thead th { vertical-align: top; border-bottom: 1px solid var(--line); background: #f7f8fa; }
+table.coa-matrix th.coa-tank { text-align: right; font-weight: 400; padding-top: 8px; padding-bottom: 9px; }
+table.coa-matrix th.coa-tank > div { margin-bottom: 4px; }
+table.coa-matrix th.coa-tank > div:last-child { margin-bottom: 0; }
+.coa-tank-name { font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.coa-date { font-weight: 700; }
+.coa-age { font-size: 12.5px; color: var(--muted); }
+.coa-none { color: var(--muted); font-style: italic; padding: 6px 0; }
+table.coa-matrix th.coa-tank .pill { white-space: normal; text-align: right; line-height: 1.25; padding: 2px 9px; cursor: help; }
+.coa-actions { display: flex; gap: 5px; justify-content: flex-end; margin-top: 6px; }
+table.coa-matrix td { font-variant-numeric: tabular-nums; }
+table.coa-matrix td .unit { color: var(--muted); font-size: 11.5px; }
+table.coa-matrix td.none { background: #fafbfc; }
+table.coa-matrix tbody tr:hover th, table.coa-matrix tbody tr:hover td { background: #f3f7fc; }
+table.coa-matrix tbody tr:last-child th, table.coa-matrix tbody tr:last-child td { border-bottom: 0; }
+
+/* ---- files with no specs yet, and the full list */
+.coa-waiting { padding: 4px 12px 6px; }
+.coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 46%; }
+.coa-waiting .doc-row .btn.primary { margin-left: auto; }
+.coa-current { margin-left: 3px; }
+table.coa-list td { vertical-align: middle; }
+table.coa-list td.coa-file { max-width: 280px; }
+table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- the review dialog */
+.coa-dialog .coa-file-line { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.coa-dialog .coa-file-line .fname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coa-dialog .form-grid { margin-bottom: 14px; }
+.coa-dialog textarea { width: 100%; }
+table.coa-specs td:nth-child(2) { width: 130px; }
+table.coa-specs td:nth-child(3) { width: 120px; }
+table.coa-specs td:last-child { width: 34px; text-align: right; }
+.coa-add { display: flex; align-items: center; gap: 10px; margin-top: 8px; }

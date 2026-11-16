@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/colors.css">
   <link rel="stylesheet" href="/static/css/share.css">
+  <link rel="stylesheet" href="/static/css/coas.css">
 </head>
 <body>
   <header class="topbar">
@@ -16,6 +17,7 @@
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
       <button data-view="terms" title="Term contracts, paperwork to chase and unassigned documents (press 3)">Term Deals &amp; Open Docs <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
+      <button data-view="coas" title="Certificates of analysis: drop new ones, and see each tank's current specs and how recent they are (press 4)">COAs</button>
     </nav>
     <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
@@ -36,6 +38,7 @@
     <section id="view-board" class="view active"></section>
     <section id="view-tanks" class="view"></section>
     <section id="view-terms" class="view"></section>
+    <section id="view-coas" class="view"></section>
   </main>
 
   <aside id="drawer" class="drawer" aria-hidden="true"></aside>

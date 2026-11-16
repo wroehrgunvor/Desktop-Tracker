@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -16,7 +17,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, domain, export_xlsx, intake, mailread, sharing, vault
+from . import coa, config, db, domain, export_xlsx, intake, mailread, sharing, vault
 from .backup import BackupEngine
 from .constants import (
     DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES, SIDES, STAGES, UNITS,
@@ -593,13 +594,16 @@ def delete_movement(movement_id: int):
     with db.session() as conn:
         _movement_or_404(conn, movement_id)
         docs = [dict(r) for r in conn.execute("SELECT * FROM documents WHERE movement_id = ?", (movement_id,))]
+        # A certificate filed on the COAs tab stays a tank's certificate: it goes with the tank's others, not to Unassigned.
+        filed = {r["document_id"]: r["tank_id"] for r in conn.execute("SELECT document_id, tank_id FROM coas")}
         with conn:
             for d in docs:
-                new_rel = vault.relocate(d["rel_path"], vault.folder_for(None))
+                folder = _coa_folder(filed[d["id"]]) if d["id"] in filed else vault.folder_for(None)
+                new_rel = vault.relocate(d["rel_path"], folder)
                 conn.execute("UPDATE documents SET movement_id = NULL, rel_path = ? WHERE id = ?", (new_rel, d["id"]))
             conn.execute("DELETE FROM movements WHERE id = ?", (movement_id,))
         sharing.caller().touched.add(movement_id)
-    return {"deleted": movement_id, "documents_unassigned": len(docs)}
+    return {"deleted": movement_id, "documents_unassigned": sum(1 for d in docs if d["id"] not in filed)}
 
 
 @app.post("/api/movements/{movement_id}/duplicate")
@@ -901,7 +905,9 @@ def _doc_or_404(conn, doc_id: int) -> dict:
 @app.get("/api/documents")
 def list_documents(unassigned: bool = False):
     with db.session() as conn:
-        sql = "SELECT * FROM documents" + (" WHERE movement_id IS NULL" if unassigned else "") + " ORDER BY added_at DESC"
+        # "Unassigned" = waiting to be linked to a movement; a certificate filed on the COAs tab is not.
+        where = " WHERE movement_id IS NULL AND id NOT IN (SELECT document_id FROM coas)" if unassigned else ""
+        sql = "SELECT * FROM documents" + where + " ORDER BY added_at DESC"
         docs = [dict(r) for r in conn.execute(sql)]
     for d in docs:
         try:
@@ -971,7 +977,10 @@ def update_document(doc_id: int, payload: dict = Body(...)):
         doc = _doc_or_404(conn, doc_id)
         if "movement_id" in values and values["movement_id"] != doc["movement_id"]:
             movement = _movement_or_404(conn, values["movement_id"]) if values["movement_id"] else None
-            values["rel_path"] = vault.relocate(doc["rel_path"], vault.folder_for(movement))
+            filed = conn.execute("SELECT tank_id FROM coas WHERE document_id = ?", (doc_id,)).fetchone()
+            # Unlinked from its movement, a tank's certificate goes back with the tank's others.
+            folder = _coa_folder(filed["tank_id"]) if filed and not movement else vault.folder_for(movement)
+            values["rel_path"] = vault.relocate(doc["rel_path"], folder)
         with conn:
             _update(conn, "documents", doc_id, values)
             for mid in {doc["movement_id"], values.get("movement_id")} - {None}:
@@ -985,6 +994,7 @@ def delete_document(doc_id: int):
         doc = _doc_or_404(conn, doc_id)
         with conn:
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            conn.execute("DELETE FROM coas WHERE document_id = ?", (doc_id,))
             if doc["movement_id"]:
                 _touch(conn, doc["movement_id"])
     vault.remove_file(doc["rel_path"])
@@ -1034,6 +1044,155 @@ def auto_match():
         ds = domain.load(conn)
     index = vault.build_index(ds)
     return {"results": [vault.match_document(d, ds, index) for d in ds.unassigned_docs]}
+
+
+# --------------------------------------------------------------------------- certificates of analysis
+
+def _coa_folder(tank_id) -> str:
+    return f"Documents/COA/{vault.sanitize(tank_id) if tank_id else '_No tank'}"
+
+
+def _coa_text(doc: dict):
+    """(text, sent, sender, problem) for a filed certificate: PDF / email text, or spreadsheet cells."""
+    try:
+        message = _message_for(doc)
+    except mailread.Unreadable as exc:
+        return "", None, "", str(exc)
+    if message is not None:
+        return message.full_text(), (message.sent if message.is_mail else None), message.sender_email, None
+    try:
+        return vault.extract_text(vault.abs_path(doc["rel_path"])), None, "", None
+    except ValueError:
+        return "", None, "", "The document's path is outside the document vault."
+
+
+def _coa_view(row: dict, t: date) -> dict:
+    out = dict(row)
+    out["specs"] = json.loads(row["specs"] or "[]")
+    out["age_days"] = (t - domain.parse_date(row["sample_date"])).days
+    return out
+
+
+@app.get("/api/coas")
+def list_coas():
+    """Every filed certificate (newest first), the latest one per tank, and COA files still to be filed."""
+    t = today()
+    with db.session() as conn:
+        ds = domain.load(conn)
+        rows = [dict(r) for r in conn.execute(
+            "SELECT c.*, d.filename, d.doc_type, d.movement_id, d.added_at FROM coas c "
+            "JOIN documents d ON d.id = c.document_id ORDER BY c.sample_date DESC, c.id DESC")]
+        waiting = [dict(r) for r in conn.execute(
+            f"SELECT id, filename, doc_type, movement_id, added_at FROM documents WHERE doc_type IN {db._in(coa.COA_DOC_TYPES)} "
+            "AND id NOT IN (SELECT document_id FROM coas) ORDER BY added_at DESC, id DESC")]
+    code = lambda mid: ds.movements[mid]["move_code"] if mid in ds.movements else None  # noqa: E731
+    coas, latest, counts = [], {}, {}
+    for row in rows:
+        view = _coa_view(row, t)
+        view["move_code"] = code(row["movement_id"])
+        tank_id = row["tank_id"]
+        view["latest"] = bool(tank_id) and tank_id not in latest
+        if tank_id:
+            counts[tank_id] = counts.get(tank_id, 0) + 1
+            if view["latest"]:
+                # What has come into the tank since: the reason a certificate stops describing it.
+                view["since"] = coa.received_since(ds, tank_id, row["sample_date"], t)
+                latest[tank_id] = view
+        coas.append(view)
+    for d in waiting:
+        d["move_code"] = code(d["movement_id"])
+    return {
+        "today": t.isoformat(),
+        "catalog": coa.CATALOG,
+        "tanks": [{"id": tk["id"], "grade": tk["grade"], "latest": latest.get(tk["id"]), "count": counts.get(tk["id"], 0)}
+                  for tk in ds.tanks],
+        "coas": coas,
+        "waiting": waiting,
+    }
+
+
+@app.get("/api/coas/read/{document_id}")
+def read_coa(document_id: int):
+    """What the file says: tank, date and specs for the user to check. Nothing is written."""
+    t = today()
+    with db.session() as conn:
+        doc = _doc_or_404(conn, document_id)
+        existing = conn.execute("SELECT * FROM coas WHERE document_id = ?", (document_id,)).fetchone()
+        tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
+    text, sent, sender, problem = _coa_text(doc)
+    return {
+        "document": {k: doc[k] for k in ("id", "filename", "doc_type", "movement_id")},
+        "existing": _coa_view(dict(existing), t) if existing else None,
+        "problem": problem,
+        "catalog": coa.CATALOG,
+        **coa.propose(doc["filename"], text, tank_ids, t, sent, sender),
+    }
+
+
+@app.post("/api/coas")
+def save_coa(payload: dict = Body(...)):
+    """File a document as a tank's certificate (or change one already filed): tank, date, lab, specs."""
+    try:
+        document_id = int(payload.get("document_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "document_id is required") from None
+    tank_id = payload.get("tank_id") or None
+    try:
+        sample_date = date.fromisoformat(str(payload.get("sample_date") or ""))
+    except ValueError:
+        raise HTTPException(422, "Enter the date the sample was taken") from None
+    if sample_date > today() + timedelta(days=1):
+        raise HTTPException(422, "The sample date is in the future")
+    try:
+        specs = coa.clean_specs(payload.get("specs") or [])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    values = {
+        "tank_id": tank_id, "sample_date": sample_date.isoformat(),
+        "lab": " ".join(str(payload.get("lab") or "").split())[:60] or None,
+        "notes": (str(payload.get("notes") or "").strip()[:2000] or None),
+        "specs": json.dumps(specs, ensure_ascii=False),
+        **_stamp(),
+    }
+    with db.session() as conn:
+        _check_tank(conn, tank_id)
+        with _writing(conn):
+            doc = _doc_or_404(conn, document_id)
+            existing = conn.execute("SELECT id FROM coas WHERE document_id = ?", (document_id,)).fetchone()
+            if existing:
+                _update(conn, "coas", existing["id"], values)
+                coa_id = existing["id"]
+            else:
+                coa_id = _insert(conn, "coas", {"document_id": document_id, **values})
+            if doc["movement_id"] is None:
+                # Not on a movement: keep it with the tank's other certificates instead of _Unassigned.
+                # (A document that is on a movement stays where it is, with the type it has there: an
+                # inspector's final report can carry the quality results and still be the final report.)
+                changes = {"rel_path": vault.relocate(doc["rel_path"], _coa_folder(tank_id))}
+                if doc["doc_type"] not in coa.COA_DOC_TYPES:
+                    changes["doc_type"] = "COA"
+                _update(conn, "documents", document_id, changes)
+        row = conn.execute("SELECT c.*, d.filename, d.doc_type, d.movement_id, d.added_at FROM coas c "
+                           "JOIN documents d ON d.id = c.document_id WHERE c.id = ?", (coa_id,)).fetchone()
+        return _coa_view(dict(row), today())
+
+
+@app.delete("/api/coas/{coa_id}")
+def delete_coa(coa_id: int):
+    """Remove a certificate from the COAs tab. Its file goes too, unless it is also filed on a movement."""
+    with db.session() as conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM coas WHERE id = ?", (coa_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Certificate {coa_id} not found")
+            doc = conn.execute("SELECT * FROM documents WHERE id = ?", (row["document_id"],)).fetchone()
+            conn.execute("DELETE FROM coas WHERE id = ?", (coa_id,))
+            file_kept = bool(doc and doc["movement_id"])
+            if doc and not file_kept:
+                conn.execute("DELETE FROM documents WHERE id = ?", (doc["id"],))
+    if doc and not file_kept:
+        vault.remove_file(doc["rel_path"])
+    return {"deleted": coa_id, "file_kept": file_kept}
 
 
 # --------------------------------------------------------------------------- reading emails

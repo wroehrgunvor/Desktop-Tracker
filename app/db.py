@@ -120,6 +120,23 @@ CREATE TABLE IF NOT EXISTS tank_legs (
 CREATE INDEX IF NOT EXISTS ix_tank_legs_movement ON tank_legs (movement_id);
 {DOCUMENTS_TABLE};
 {DOCUMENTS_INDEX};
+
+-- A certificate of analysis: the specs one filed document gives for a tank (COAs tab).
+-- document_id is documents.id. It is deliberately not a foreign key: the documents table is rebuilt
+-- when document types change, and the API keeps the two in step (deleting a document deletes its row here).
+CREATE TABLE IF NOT EXISTS coas (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL UNIQUE,
+    tank_id TEXT REFERENCES tanks(id),
+    sample_date TEXT NOT NULL,
+    lab TEXT,
+    notes TEXT,
+    specs TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_coas_tank ON coas (tank_id, sample_date);
 """
 
 

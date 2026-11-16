@@ -6,10 +6,11 @@ import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } fr
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection } from './projection.js';
 import { initTerms, showTerms } from './terms.js';
+import { initCoas, showCoas } from './coas.js';
 import { newMovementModal, restoreModal, settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'terms'];
+const VIEWS = ['board', 'tanks', 'terms', 'coas'];
 
 function setView(view) {
   state.view = view;
@@ -20,6 +21,7 @@ function setView(view) {
   if (view !== 'board') closeDrawer();
   if (view === 'tanks') showProjection();
   if (view === 'terms') showTerms();
+  if (view === 'coas') showCoas();
 }
 
 // ---------------------------------------------------------------- backup pill
@@ -115,6 +117,7 @@ function onKey(e) {
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('terms');
+  if (e.key === '4') return setView('coas');
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newMovementModal((m) => { setView('board'); openDrawer(m.id); }); return; }
   if (state.view === 'board') {
@@ -138,6 +141,7 @@ async function boot() {
   initDrawer();
   initProjection();
   initTerms();
+  initCoas();
 
   document.getElementById('tabs').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');

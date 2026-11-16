@@ -65,8 +65,13 @@ def load(conn) -> Dataset:
     for t in rows("SELECT * FROM tank_legs ORDER BY id"):
         legs[t["movement_id"]].append(t)
     unassigned = []
+    # A certificate filed on the COAs tab belongs to a tank, so it is not waiting to be linked to a movement.
+    filed_coas = {r["document_id"] for r in rows("SELECT document_id FROM coas")}
     for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
-        (docs[d["movement_id"]] if d["movement_id"] is not None else unassigned).append(d)
+        if d["movement_id"] is not None:
+            docs[d["movement_id"]].append(d)
+        elif d["id"] not in filed_coas:
+            unassigned.append(d)
     movements = {
         m["id"]: m
         for m in rows("SELECT * FROM movements ORDER BY move_date, sort_order, id")
