@@ -73,6 +73,23 @@ tr.changed-flash > td { animation: changed-flash 3s ease-out; }
 .tank-settings input, .tank-settings select { width: 100%; min-width: 0; font: inherit; padding: 3px 6px; }
 .tank-settings input.num { text-align: right; }
 
+/* ---- Settings: lists (locations, inspection companies, movement types, …) */
+.list-settings { width: 100%; }
+.list-settings th { text-align: left; white-space: nowrap; vertical-align: top; padding: 6px 10px 6px 0; font-weight: 600; }
+.list-settings td { padding: 4px 0; vertical-align: top; }
+.list-settings td.add { white-space: nowrap; width: 1%; padding-left: 10px; }
+.list-settings td.add input { width: 170px; font: inherit; padding: 3px 6px; margin-right: 4px; }
+.list-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.list-chip {
+  display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 4px;
+  font-size: 12px; font-weight: 600; color: var(--muted); background: #fff; white-space: nowrap;
+}
+.list-chip.added { background: var(--c-added); border-color: #b9c3d1; color: var(--c-added-ink); padding-right: 2px; }
+.list-chip button {
+  border: 0; background: none; cursor: pointer; font-size: 11px; line-height: 1; padding: 2px 4px; border-radius: 3px; color: inherit;
+}
+.list-chip button:hover { background: #c2ccda; }
+
 /* ---- Settings: sharing (the tanks box uses the same frame) */
 .share-box { border: 1px solid var(--line); border-radius: 7px; padding: 12px 14px; margin-top: 14px; }
 .share-box h4 { margin: 0 0 4px; font-size: 14.5px; }

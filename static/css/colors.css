@@ -64,6 +64,9 @@
   --c-insp-sgs: #d9d2e9;          --c-insp-sgs-ink: #3b2a66;
   --c-insp-na: #92d050;           --c-insp-na-ink: #1c3804;
 
+  /* a movement type, location or inspector the desk added in Settings: one neutral slate, HELM's own */
+  --c-added: #dde3ec;            --c-added-ink: #25303f;
+
   /* linkage — sheet: the cell turns orange once the linkage number is in */
   --c-linked: #f9b25b;           --c-linked-ink: #4a2a00;
 
@@ -94,12 +97,14 @@ table.grid.sheet td.cell.todo { background: var(--c-open) !important; color: var
 table.grid.sheet td.cell.todo .ph { visibility: visible; color: var(--c-open-ink); font-style: normal; font-weight: 600; }
 
 /* ---------- filled cells, as in the sheet: each column carries one colour family ---------- */
-table.grid td.fill { font-size: 12px; font-weight: 600; }
+/* slate unless the value has a colour of its own below (an entry added in Settings has none) */
+table.grid td.fill { font-size: 12px; font-weight: 600; background: var(--c-added) !important; color: var(--c-added-ink); }
 table.grid td.ty-VESSEL, .ck-fill.ty-VESSEL { background: var(--c-type-vessel) !important; color: var(--c-type-vessel-ink); }
 table.grid td.ty-BARGE, .ck-fill.ty-BARGE { background: var(--c-type-barge) !important; color: var(--c-type-barge-ink); }
 table.grid td.ty-RAIL, .ck-fill.ty-RAIL { background: var(--c-type-rail) !important; color: var(--c-type-rail-ink); }
 table.grid td.ty-TANK-TRANSFER, .ck-fill.ty-TANK-TRANSFER { background: var(--c-type-transfer) !important; color: var(--c-type-transfer-ink); }
 table.grid td.ty-BOOKOUT, .ck-fill.ty-BOOKOUT { background: var(--c-type-bookout) !important; color: var(--c-type-bookout-ink); }
+table.grid td.ty-added { background: var(--c-added) !important; color: var(--c-added-ink); }
 
 table.grid td.loc-BOSTCO, .ck-fill.loc-BOSTCO { background: var(--c-loc-bostco) !important; color: var(--c-loc-bostco-ink); }
 table.grid td.loc-HOFTI, .ck-fill.loc-HOFTI { background: var(--c-loc-hofti) !important; color: var(--c-loc-hofti-ink); }
@@ -124,6 +129,7 @@ table.grid td.lk-done { background: var(--c-linked) !important; color: var(--c-l
   background: var(--c-inco-na); color: var(--c-inco-na-ink); white-space: nowrap;
 }
 .ck-fill { font-size: 11.5px; padding: 1px 7px; letter-spacing: 0; }
+.ck-fill.added { background: var(--c-added); color: var(--c-added-ink); }
 .inco-FOB { background: var(--c-inco-fob); color: var(--c-inco-fob-ink); }
 .inco-DAP { background: var(--c-inco-dap); color: var(--c-inco-dap-ink); }
 .inco-CIF { background: var(--c-inco-cif); color: var(--c-inco-cif-ink); }

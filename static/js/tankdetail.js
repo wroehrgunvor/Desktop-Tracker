@@ -3,7 +3,7 @@
 import { get } from './api.js';
 import { state } from './state.js';
 import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
-import { slug } from './colorkey.js';
+import { slug, typeClass } from './colorkey.js';
 import { openDoc } from './drawer.js';
 import { coaDialog, ago, freshness, SPEC_PRIORITY } from './coas.js';
 
@@ -406,7 +406,7 @@ function historyPanel(t, latest) {
         h('span', { class: 't' }, lines.join(' · ') || m.move_code),
         m.is_potential ? h('span', { class: 'tag' }, 'potential') : null,
         afterCoa ? h('span', { class: 'tag after-coa', title: `Came in after the latest certificate's sample (${fmtDate(latest.sample_date, true)})` }, 'after COA') : null),
-      h('td', { class: `transport ty-${slug(m.movement_type)}`, title: sentenceCase(m.movement_type) }, m.transport || h('span', { class: 'type-word' }, sentenceCase(m.movement_type))),
+      h('td', { class: `transport ${typeClass(m.movement_type)}`, title: sentenceCase(m.movement_type) }, m.transport || h('span', { class: 'type-word' }, sentenceCase(m.movement_type))),
       h('td', { class: `fill loc-${slug(m.location)}` }, m.location),
       h('td', {
         class: `num tank ${r.planned ? 'planned' : 'actual'}`,

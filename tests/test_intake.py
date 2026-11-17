@@ -244,10 +244,9 @@ class ParserTest(unittest.TestCase):
 
     def test_quantities_and_windows(self):
         self.assertEqual(intake.parse_quantity("45kb +/- 10%"), (45.0, "KB", None))
-        # metric tons are kept in thousands, however they are written
-        for text in ("7,000 MT", "7mt", "7 KT", "7000 metric tons"):
-            self.assertEqual(intake.parse_quantity(text), (7.0, "MT", None), text)
-        self.assertEqual(intake.parse_quantity("35,500 MT"), (35.5, "MT", None))
+        for text in ("7,000 MT", "7 KT", "7000 metric tons"):  # a kiloton is 1,000 metric tons
+            self.assertEqual(intake.parse_quantity(text), (7000.0, "MT", None), text)
+        self.assertEqual(intake.parse_quantity("7mt"), (7.0, "MT", None))  # read as written
         self.assertEqual(intake.parse_quantity("600 bbl"), (600.0, "BBL", None))
         self.assertIsNone(intake.parse_quantity("Buyer's Shore Tank Up Gauge"))
         self.assertIsNone(intake.parse_quantity("3 days after ROI"))
@@ -425,8 +424,9 @@ class UpgradeTest(IsolatedHome):
         for doc_type in (INSPECTOR_UPDATE, FINAL_REPORT, "COQ"):  # the new types are accepted
             with conn:
                 conn.execute("UPDATE documents SET doc_type = ? WHERE id = 7", (doc_type,))
+        # Document types can be added to in Settings, so the API checks them now; the table keeps its other rules.
         with self.assertRaises(sqlite3.IntegrityError):
-            conn.execute("UPDATE documents SET doc_type = 'Nonsense' WHERE id = 7")
+            conn.execute("UPDATE documents SET doc_type = NULL WHERE id = 7")
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
@@ -436,7 +436,7 @@ class UpgradeTest(IsolatedHome):
         path = self.tmp / "home" / "old.db"
         make_schema_1(path)
         conn = db.connect(path)
-        self.assertEqual(db.pending_upgrades(conn), ["retired_fields", "document_types", "mt_thousands"])
+        self.assertEqual(db.pending_upgrades(conn), ["retired_fields", "open_lists"])
         db.init_db(conn)
         self.check_upgraded(conn)
         copies = list((path.parent / "PreUpgrade").glob(f"old_before_schema{db.SCHEMA_VERSION}_*.db"))

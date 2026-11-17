@@ -316,7 +316,7 @@ def _first(fields, key, test=lambda value: True):
 
 
 def parse_quantity(text: str):
-    """'20,000 BBL' -> (20, 'KB', None);  '7,000 MT' or '7 kt' -> (7, 'MT', None);  '9 railcars(~4725bbl)' -> (9, 'CARS', 525)."""
+    """'20,000 BBL' -> (20, 'KB', None);  '7,000 MT' or '7 kt' -> (7000, 'MT', None);  '9 railcars(~4725bbl)' -> (9, 'CARS', 525)."""
     match = _QTY_RE.match(text or "")
     if not match:
         return None
@@ -330,10 +330,10 @@ def parse_quantity(text: str):
         return number, "CARS", per_car
     if unit.startswith(("KB", "MB")):
         return number, "KB", None
-    if unit.startswith("KT"):
+    if unit.startswith("KT"):  # a kiloton is 1,000 metric tons
+        return number * 1000, "MT", None
+    if unit.startswith("M"):  # MT, MTS, METRICTONS
         return number, "MT", None
-    if unit.startswith("M"):  # MT, MTS, METRICTONS: kept in thousands, so 7,000 mt and the desk's "7 mt" are both 7
-        return (round(number / 1000, 4) if number >= 100 else number), "MT", None
     if unit.startswith(("BBL", "BARREL")) or not unit:
         if number >= 1000:
             return round(number / 1000, 4), "KB", None
@@ -706,20 +706,27 @@ _NUMBER_CELL = re.compile(r"^\d[\d,]*(?:\.\d+)?$")
 _TANK_LIKE = re.compile(r"\b\d{2,3}-\d{1,2}\b")
 
 
-def inspector_named(text: str) -> str | None:
+def _added_inspector(text: str, added) -> str | None:
+    """An inspection company added in Settings, found by the name it was given ("OIL TEST" in oiltest.com)."""
+    where = _norm(text)
+    return next((name for name in added if len(_norm(name)) >= 3 and _norm(name) in where), None)
+
+
+def inspector_named(text: str, added=()) -> str | None:
     upper = (text or "").upper()
     for pattern, name in INSPECTOR_ALIASES:
         if re.search(pattern, upper):
             return name
-    return None
+    return _added_inspector(text, added)
 
 
-def inspector_company(sender_domain: str):
+def inspector_company(sender_domain: str, added=()):
     """(tracker inspector code, display name) for an inspection company's email domain."""
     for needle, code, name in INSPECTOR_DOMAINS:
         if needle in (sender_domain or "") + ".":
             return code, name
-    return None
+    name = _added_inspector(sender_domain, added)
+    return (name, name) if name else None
 
 
 @dataclass
@@ -741,8 +748,9 @@ def _t4_number(text: str) -> str | None:
     return re.sub(r"\s+", " ", found.group(0)).strip() if found else None
 
 
-def parse_t4(msg: Message, tank_ids) -> T4Nom:
-    """Read a Transport4 nomination email. Its tables arrive as one cell per line."""
+def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
+    """Read a Transport4 nomination email. Its tables arrive as one cell per line.
+    `inspectors` are the inspection companies added in Settings."""
     t = T4Nom()
     text = msg.body + ("\n" + msg.attachment_text() if msg.attachments else "")
     cells = [c.strip() for c in text.split("\n") if c.strip()]
@@ -770,7 +778,7 @@ def parse_t4(msg: Message, tank_ids) -> T4Nom:
     for i, cell in enumerate(cells[:-1]):
         if re.fullmatch(r"(?i)Inspector\s*\d*", cell) and not t.inspector_text:
             t.inspector_text = cells[i + 1]
-            t.inspector = inspector_named(cells[i + 1])
+            t.inspector = inspector_named(cells[i + 1], inspectors)
         elif cell.lower() == "batch remark" and not t.remark and not cells[i + 1].lower().startswith("legacy batch"):
             t.remark = cells[i + 1]
 
@@ -870,7 +878,7 @@ def _t4_changes(ds, m: dict, t: T4Nom, p: Proposal) -> None:
 
 def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
     tank_ids = [t["id"] for t in ds.tanks]
-    t = parse_t4(msg, tank_ids)
+    t = parse_t4(msg, tank_ids, ds.added.get("inspectors", ()))
     p = Proposal(kind="t4", doc_type="Nomination/T4")
     p.fact("Nomination", f"{t.number}" + (f" (version {t.version})" if t.version else "") if t.number else None)
     p.fact("Volume", fmt_bbl(t.volume) if t.volume else None)
@@ -1091,11 +1099,11 @@ def tank_volumes(text: str, tank_ids) -> dict[str, float]:
     return out
 
 
-def inspector_in_text(text: str):
+def inspector_in_text(text: str, added=()):
     """(tracker inspector code, display name) from the email addresses printed in a report."""
     counts: dict[tuple, int] = {}
     for found in _ADDRESS_DOMAIN.findall(text or ""):
-        company = inspector_company(found.lower())
+        company = inspector_company(found.lower(), added)
         if company:
             counts[company] = counts.get(company, 0) + 1
     return max(counts, key=counts.get) if counts else None
@@ -1146,7 +1154,8 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         guess = FINAL_REPORT if volumes else INSPECTOR_UPDATE
     p = Proposal(kind="inspector", doc_type=guess)
     final = p.doc_type == FINAL_REPORT
-    company = inspector_company(msg.sender_domain) or inspector_in_text(report)
+    added = ds.added.get("inspectors", ())
+    company = inspector_company(msg.sender_domain, added) or inspector_in_text(report, added)
     p.fact("Inspector", company[1] if company else None)
     p.fact("Report", "Final report" if final else "Update")
     if span.start:
@@ -1285,13 +1294,13 @@ def _recap_label_count(text: str) -> int:
     return sum(1 for key in ("quantity", "product", "laycan", "seller", "buyer", "pricing", "payment") if key in fields)
 
 
-def detect(msg: Message, tank_ids=()) -> str:
+def detect(msg: Message, tank_ids=(), inspectors=()) -> str:
     subject = msg.subject or ""
     if _RECAP_SUBJECT.search(subject):
         return "recap"
     if _FINAL_SUBJECT.search(subject):
         return "inspector"
-    from_inspector = inspector_company(msg.sender_domain) is not None
+    from_inspector = inspector_company(msg.sender_domain, inspectors) is not None
     update = bool(_UPDATE_SUBJECT.search(subject))
     t4_like = bool(_T4_SUBJECT.search(subject) or msg.sender_domain.endswith("transport4.com")
                    or (re.search(r"(?i)Nomination:\s*KM", msg.body) and "Nominated Events" in msg.body))
@@ -1319,7 +1328,7 @@ def propose(msg: Message, ds, *, kind: str | None = None, choice=None, linked_id
     ``linked_id`` is the movement the document is already filed on, used when nothing was picked."""
     today = today or date.today()
     if kind not in KIND_LABELS:
-        kind = detect(msg, [t["id"] for t in ds.tanks])
+        kind = detect(msg, [t["id"] for t in ds.tanks], ds.added.get("inspectors", ()))
     if kind == "recap":
         return _propose_recap(msg, ds, choice, linked_id, today)
     if kind == "t4":

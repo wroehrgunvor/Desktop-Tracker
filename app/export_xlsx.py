@@ -149,8 +149,7 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         for d in ds.deals.get(m["id"], []):
             ws.append([m["move_code"], domain.parse_date(m["move_date"]), d["side"], d.get("trade_number"),
                        d.get("counterparty"), d.get("grade"), d.get("incoterm"), d.get("contract_qty"),
-                       "000 MT" if d.get("contract_unit") == "MT" else d.get("contract_unit"),  # 7 = 7,000 metric tons
-                       d.get("est_bbl_per_unit"), domain.deal_bbl(d),
+                       d.get("contract_unit"), d.get("est_bbl_per_unit"), domain.deal_bbl(d),
                        "Yes" if d.get("is_platts_window") else "", d.get("term_stem"), d.get("term_lifting_no"),
                        d.get("notes")])
             ws.cell(ws.max_row, 2).number_format = "dd-mmm-yy"

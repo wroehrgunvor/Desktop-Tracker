@@ -9,8 +9,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+from . import lists
 from .constants import (
-    FINAL_REPORT, PHYSICAL_TYPES, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
+    FINAL_REPORT, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
 )
 
 MISMATCH_TOL = 0.10
@@ -49,6 +50,7 @@ class Dataset:
     docs: dict[int, list[dict]]
     unassigned_docs: list[dict]
     gauges: list[dict]
+    added: dict[str, list[str]] = field(default_factory=dict)  # what the desk added to the drop-down lists
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -89,6 +91,7 @@ def load(conn) -> Dataset:
         docs=docs,
         unassigned_docs=unassigned,
         gauges=rows("SELECT * FROM gauges ORDER BY gauge_date, tank_id"),
+        added=lists.added(conn),
     )
 
 
@@ -347,6 +350,11 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
     return out, proj
 
 
+def is_physical(m: dict) -> bool:
+    """Oil actually moves on everything but a bookout — including a movement type added in Settings."""
+    return m["movement_type"] != "BOOKOUT"
+
+
 def has_final_report(ds: Dataset, movement_id: int) -> bool:
     return any(d["doc_type"] == FINAL_REPORT for d in ds.docs.get(movement_id, []))
 
@@ -360,7 +368,7 @@ def paperwork_gaps(ds: Dataset, m: dict) -> list[str]:
     if any(leg["actual_bbl"] is None for leg in legs):
         missing.append("Actual bbl")
     # The one document every physical movement ends with is the inspector's final report.
-    if m["movement_type"] in PHYSICAL_TYPES and not has_final_report(ds, m["id"]):
+    if is_physical(m) and not has_final_report(ds, m["id"]):
         missing.append(FINAL_REPORT)
     return missing
 
@@ -372,7 +380,7 @@ def stage_checklist(ds: Dataset, m: dict) -> list[dict]:
     deals = ds.deals.get(mid, [])
     legs = ds.legs.get(mid, [])
     bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
-    physical = m["movement_type"] in PHYSICAL_TYPES
+    physical = is_physical(m)
     transport = (m.get("transport") or "").strip()
     pos = deal_position(ds, mid)
 

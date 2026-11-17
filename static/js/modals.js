@@ -1,6 +1,6 @@
 import { get, post, put } from './api.js';
 import { state, refreshBoard, emit, loadMeta } from './state.js';
-import { h, options, toast, fmtDateTime, fmtNum, parseNumber } from './util.js';
+import { h, setChildren, options, toast, fmtDateTime, fmtNum, parseNumber } from './util.js';
 
 let openStack = [];
 
@@ -78,7 +78,7 @@ export function helpModal() {
           h('b', {}, '+ New Movement'), ' or ', h('b', {}, '+ Add row'), ' on a day adds a line; the ', h('b', {}, '›'), ' at the start of a row opens the movement ',
           'for deal legs, incoterm, location, laycan, notes, documents and its checklist. ',
           'A movement\'s deal legs are listed buys first; drag a leg up or down in the Deal cell to put them in your own order. ',
-          'Quantities in MT are thousand metric tons, as KB is thousand barrels: 7 mt of LSFO counts as 46,550 bbl. ',
+          'Quantities in MT are metric tons (KB is thousand barrels): 7,000 mt of LSFO counts as 46,550 bbl. ',
           'A small ', h('b', {}, '≠'), ' flag with the barrels in between shows when what comes in (bought, or out of a tank) and what goes out ',
           '(sold, or into a tank) are more than 5% apart.'),
         h('h4', {}, 'Colours'),
@@ -90,6 +90,9 @@ export function helpModal() {
         swatch('over', 'Red — over gross safe fill'),
         swatch('under', 'Amber — under min circulation'),
         h('div', { class: 'help-text small muted' }, 'Movement type, location and stage colours: see "Colour key" above the schedule.'),
+        h('h4', {}, 'Your own lists'),
+        h('div', { class: 'help-text' }, 'To add a location, inspection company, movement type, grade, incoterm or document type of your own, open ',
+          h('b', {}, 'Settings → Lists'), ' on the PC that holds the database. It is in the drop-downs straight away, shown in slate grey.'),
         h('h4', {}, 'Stages'),
         h('div', { class: 'help-text' },
           h('b', {}, 'New Deal'), ' deal logged → ', h('b', {}, 'Confirmed'), ' tank assigned → ', h('b', {}, 'Nominated'), ' transport, inspector and T4 in → ',
@@ -297,9 +300,70 @@ function tanksSection() {
   return { el, changes };
 }
 
+const LISTS = [ // key in /api/meta, heading, what one entry is called
+  ['locations', 'Locations', 'location'],
+  ['inspectors', 'Inspection companies', 'inspection company'],
+  ['movement_types', 'Movement types', 'movement type'],
+  ['grades', 'Grades', 'grade'],
+  ['incoterms', 'Incoterms', 'incoterm'],
+  ['doc_types', 'Document types', 'document type'],
+];
+
+/** Settings → "Lists": the desk's own entries for the drop-downs. Each one is saved as it is added or removed. */
+function listsSection() {
+  const el = h('div', { class: 'share-box' });
+  const change = async (path, value, message, focus) => {
+    try {
+      const r = await post(path, { value });
+      await loadMeta();
+      draw(focus);
+      toast(message(r));
+      await refreshBoard();
+    } catch (err) {
+      toast(err.message, { kind: 'error' });
+    }
+  };
+  const row = ([name, heading, word]) => {
+    const input = h('input', {
+      type: 'text', maxlength: 30, placeholder: `New ${word}`, dataset: { list: name },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); add(); } },
+    });
+    const add = () => {
+      if (!input.value.trim()) { input.focus(); return; }
+      change(`/lists/${name}`, input.value, (r) => `${r.value} added to ${heading.toLowerCase()}`, name);
+    };
+    const mine = state.meta.added[name];
+    return h('tr', {},
+      h('th', {}, heading),
+      h('td', {}, h('div', { class: 'list-chips' }, state.meta[name].map((v) => (mine.includes(v)
+        ? h('span', { class: 'list-chip added' }, v, h('button', {
+            title: `Remove ${v} (only while nothing uses it)`,
+            onclick: () => change(`/lists/${name}/remove`, v, () => `${v} removed`),
+          }, '✕'))
+        : h('span', { class: 'list-chip' }, v))))),
+      h('td', { class: 'add' }, input, h('button', { class: 'btn xs', onclick: add }, 'Add')));
+  };
+  function draw(focus) {
+    setChildren(el,
+      h('h4', {}, 'Lists'),
+      h('div', { class: 'lead' },
+        'Add your own entries to the drop-downs. An entry is saved as soon as you add it — no need to press Save — and shows in slate grey. ',
+        'One you added can be removed (✕) while nothing uses it; the built-in ones stay. ',
+        'A new movement type is treated like a vessel or barge: it needs a transport name and the inspector\'s final report. ',
+        'A new grade counts as low sulphur. Tanks and T4 numbers stay with BOSTCO.'),
+      state.meta.added
+        ? h('table', { class: 'list-settings' }, h('tbody', {}, LISTS.map(row)))
+        : h('div', { class: 'note warn' }, 'Restart HELM once to be able to add to the lists.'));
+    if (focus) el.querySelector(`input[data-list="${focus}"]`)?.focus();
+  }
+  draw();
+  return { el };
+}
+
 export async function settingsModal() {
   const s = await get('/settings');
   const tanks = tanksSection();
+  const lists = listsSection();
   const f = {
     db_path: h('input', { type: 'text', value: s.db_path }),
     cloud_root: h('input', { type: 'text', value: s.cloud_root }),
@@ -331,6 +395,7 @@ export async function settingsModal() {
       h('div', { class: 'f', style: { justifyContent: 'flex-end' } }, restoreBtn),
     ),
     tanks.el,
+    lists.el,
     share?.el,
     h('div', { class: 'small muted', style: { marginTop: '10px' } }, 'Settings file: ', s.app_home, '\\settings.json'));
   closeSettings = openModal({

@@ -3,7 +3,7 @@
 import { post } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
 import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName } from './util.js';
-import { slug, openFields } from './colorkey.js';
+import { slug, openFields, typeClass } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel } from './cells.js';
 import { wireReorder } from './reorder.js';
 
@@ -139,7 +139,7 @@ function moveRow(m, today) {
   const open = openFields(m, today);
   const lines = (m.description || '').split('\n').map((s) => s.trim()).filter(Boolean);
   const nTanks = state.meta.tanks.length;
-  const type = slug(m.movement_type);
+  const type = typeClass(m.movement_type);
   let tankNo = 0;
   const cells = cols.map((col) => {
     switch (col.key) {
@@ -156,17 +156,17 @@ function moveRow(m, today) {
         }, stageName(m.stage), m.is_potential ? ' ?' : null));
       // Whole cells are filled, as in the sheet: one colour family per column.
       case 'movement_type': // "Transfer" fits the column
-        return cell(col, `fill ty-${type}`, m.movement_type === 'TANK TRANSFER' ? 'Transfer' : sentenceCase(m.movement_type), sentenceCase(m.movement_type));
+        return cell(col, `fill ${type}`, m.movement_type === 'TANK TRANSFER' ? 'Transfer' : sentenceCase(m.movement_type), sentenceCase(m.movement_type));
       case 'description':
         return cell(col, 'desc', h('span', { class: 't' }, lines.length ? lines.join(' · ') : ph('describe the movement')),
           [lines.join('\n'), m.window_start ? `Window ${fmtWindow(m.window_start, m.window_end)}` : null].filter(Boolean).join('\n'));
       case 'deal': return dealCell(col, m);
       // the sheet colours the transport cell by movement type; yellow still wins while it is to be filled in
-      case 'transport': return cell(col, open.transport ? 'todo' : `ty-${type}`, m.transport || ph('TBN'), m.transport);
-      case 'location': return cell(col, `fill loc-${slug(m.location)}`, m.location);
+      case 'transport': return cell(col, open.transport ? 'todo' : type, m.transport || ph('TBN'), m.transport);
+      case 'location': return cell(col, `fill loc-${slug(m.location)}`, m.location, m.location); // a long name of your own is cut short: hover shows it
       case 't4_number': return cell(col, `mono ${open.t4 ? 'todo' : ''}`, m.t4_number ? shortT4(m.t4_number) : ph('T4 #'), m.t4_number);
       case 'linkage': return cell(col, `mono ${open.linkage ? 'todo' : m.linkage ? 'lk-done' : ''}`, m.linkage || ph('linkage'), m.linkage);
-      case 'inspector': return cell(col, m.inspector ? `fill insp-${slug(m.inspector)}` : '', m.inspector || '');
+      case 'inspector': return cell(col, m.inspector ? `fill insp-${slug(m.inspector)}` : '', m.inspector || '', m.inspector);
       case 'flags': return flagsCell(col, m);
       default: return tankCell(col, m, tankNo++, nTanks);
     }

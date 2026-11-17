@@ -1,11 +1,17 @@
 // Colour coding helpers. The colours themselves live in static/css/colors.css (one palette for every view);
 // this module only hands out the class names and builds the "Colour key" pop-up.
 import { h, sentenceCase, stageName } from './util.js';
+import { state } from './state.js';
 
 /** "TANK TRANSFER" -> "TANK-TRANSFER", "N/A" -> "N-A": the tail of a colour class name. */
 export const slug = (s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-');
 const PRE_GAUGE = ['Booked', 'Planned', 'Nominated'];
-const NEEDS_TRANSPORT = ['VESSEL', 'BARGE', 'RAIL'];
+// Everything is carried by something except a tank transfer and a bookout — a movement type added in Settings included.
+const needsTransport = (type) => !!type && !['TANK TRANSFER', 'BOOKOUT'].includes(type);
+/** True for an entry the desk added to a drop-down list in Settings (it has no colour of its own). */
+export const isAdded = (list, value) => (state.meta?.added?.[list] || []).includes(value);
+/** Class that fills a Type or Transport cell in the movement type's colour (slate for a type added in Settings). */
+export const typeClass = (movementType) => (isAdded('movement_types', movementType) ? 'ty-added' : `ty-${slug(movementType)}`);
 
 /** Movement type as a chip in the Excel schedule's colour for that type. */
 export function typeChip(movementType, extraClass = '') {
@@ -30,7 +36,7 @@ export function openFields(m, today) {
   const pre = PRE_GAUGE.includes(m.stage);
   const transport = (m.transport || '').trim().toUpperCase();
   return {
-    transport: pre && NEEDS_TRANSPORT.includes(m.movement_type) && (!transport || transport === 'TBN'),
+    transport: pre && needsTransport(m.movement_type) && (!transport || transport === 'TBN'),
     t4: pre && m.location === 'BOSTCO' && m.movement_type !== 'BOOKOUT' && !(m.t4_number || '').trim(),
     linkage: !!today && m.move_date <= today && !(m.linkage || '').trim(),
   };
@@ -38,7 +44,9 @@ export function openFields(m, today) {
 
 const sw = (cls, text) => h('div', { class: 'ck-row' }, h('span', { class: `ck-sw ${cls}` }), h('span', {}, text));
 const group = (title, ...rows) => h('div', { class: 'ck-group' }, h('div', { class: 'ck-title' }, title), rows);
-const fills = (prefix, values) => h('div', { class: 'ck-chips' }, values.map((v) => h('span', { class: `ck-fill ${prefix}-${slug(v)}` }, v)));
+// One chip per entry of a drop-down list, in its colour; entries added in Settings follow the built-in ones.
+const fills = (prefix, list) => h('div', { class: 'ck-chips' }, state.meta[list].map((v) =>
+  h('span', { class: isAdded(list, v) ? 'ck-fill added' : `ck-fill ${prefix}-${slug(v)}` }, v)));
 
 /** The same key is used on the board and in the help dialog. */
 export function colorKeyBody() {
@@ -56,15 +64,16 @@ export function colorKeyBody() {
         sw('under', 'Amber — under min circulation'),
         sw('monthend', 'Orange band — month-end gauge (Tank Projection)'))),
     h('div', { class: 'ck-col' },
-      group('Movement type (Type and Transport cells)', fills('ty', ['VESSEL', 'BARGE', 'RAIL', 'TANK TRANSFER', 'BOOKOUT'])),
-      group('Location', fills('loc', ['BOSTCO', 'HOFTI', 'MT AIRY', 'ROCKY POINT', 'FREEPORT', 'BOOKOUT'])),
-      group('Incoterm', fills('inco', ['FOB', 'DAP', 'CIF', 'N/A'])),
-      group('Inspector', fills('insp', ['AMSPEC', 'NMK', 'CAMIN', 'INTERTEK', 'INSPECTORATE', 'SGS', 'N/A'])),
+      group('Movement type (Type and Transport cells)', fills('ty', 'movement_types')),
+      group('Location', fills('loc', 'locations')),
+      group('Incoterm', fills('inco', 'incoterms')),
+      group('Inspector', fills('insp', 'inspectors')),
       group('Stage',
         h('div', { class: 'ck-chips' }, PRE_GAUGE.concat(['Gauged', 'Actualized']).map((s) => h('span', { class: `pill stage stage-${s}` }, stageName(s))))),
       group('Deal side',
         h('div', { class: 'ck-chips' }, h('span', { class: 'side side-BUY' }, 'BUY'), h('span', { class: 'side side-SELL' }, 'SELL'), h('span', { class: 'side side-INTERNAL' }, 'INT'))),
-      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are HELM\'s own.')));
+      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are HELM\'s own. ',
+        Object.values(state.meta.added || {}).some((list) => list.length) ? 'Entries added in Settings are slate grey.' : null)));
 }
 
 /** "Colour key" button with a pop-up panel, for the bar above the schedule. */

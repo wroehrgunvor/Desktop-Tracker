@@ -17,12 +17,9 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coa, config, db, domain, export_xlsx, intake, mailread, sharing, vault
+from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, sharing, vault
 from .backup import BackupEngine
-from .constants import (
-    DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES, SIDES, STAGES, UNITS,
-    default_bbl_per_unit, parse_term,
-)
+from .constants import SIDES, STAGES, UNITS, default_bbl_per_unit, parse_term
 
 log = logging.getLogger("tracker.api")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -70,7 +67,8 @@ def on_network() -> bool:
 def _host_only(path: str) -> bool:
     """Things that act on the host PC itself: its settings, its backups, opening files on its screen."""
     return (path == "/api/settings"
-            or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/host/", "/api/tanks/"))
+            or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/host/", "/api/tanks/",
+                                "/api/lists/"))
             or path == "/api/export/open" or path.endswith(("/open", "/reveal")))
 
 
@@ -79,8 +77,8 @@ def _change_kind(method: str, path: str) -> str:
         return "create"
     if method == "DELETE" and path.startswith("/api/movements/"):
         return "delete"
-    if path.startswith("/api/tanks/"):
-        return "tanks"  # other windows reload the tank list as well as the schedule
+    if path.startswith(("/api/tanks/", "/api/lists/")):
+        return "tanks"  # other windows reload the tanks and the drop-down lists as well as the schedule
     return "update"
 
 
@@ -163,6 +161,7 @@ async def integrity_error_handler(request: Request, exc: sqlite3.IntegrityError)
 # --------------------------------------------------------------------------- validation
 
 def _enum(values, nullable=True):
+    """One of a fixed list of values, or (given a name) of a list the desk can add to in Settings."""
     return ("enum", values, nullable)
 
 
@@ -173,13 +172,13 @@ FIELDS = {
         "window_end": ("date", None, True),
         "stage": _enum(STAGES, False),
         "is_potential": ("bool", None, False),
-        "movement_type": _enum(MOVEMENT_TYPES, False),
-        "location": _enum(LOCATIONS, False),
+        "movement_type": _enum("movement_types", False),
+        "location": _enum("locations", False),
         "description": ("text", None, True),
         "transport": ("text", None, True),
         "t4_number": ("upper", None, True),
         "linkage": ("upper", None, True),
-        "inspector": _enum(INSPECTORS),
+        "inspector": _enum("inspectors"),
         "notes": ("text", None, True),
         "sort_order": ("int", None, False),
     },
@@ -187,8 +186,8 @@ FIELDS = {
         "side": _enum(SIDES, False),
         "trade_number": ("upper", None, True),
         "counterparty": ("text", None, True),
-        "grade": _enum(GRADES),
-        "incoterm": _enum(INCOTERMS),
+        "grade": _enum("grades"),
+        "incoterm": _enum("incoterms"),
         "contract_qty": ("float", None, True),
         "contract_unit": _enum(UNITS, False),
         "est_bbl_per_unit": ("float", None, True),
@@ -207,7 +206,7 @@ FIELDS = {
     },
     "documents": {
         "movement_id": ("int", None, True),
-        "doc_type": _enum(DOC_TYPES, False),
+        "doc_type": _enum("doc_types", False),
         "notes": ("text", None, True),
     },
 }
@@ -241,8 +240,8 @@ def clean(table: str, data: dict, required=()) -> dict:
             elif kind == "upper":
                 value = str(value).upper()
             elif kind == "enum":
-                value = str(value).upper() if values not in (STAGES, DOC_TYPES) else str(value)
-                if value not in values:
+                value = str(value) if values is STAGES or values in lists.KEEPS_CASE else str(value).upper()
+                if not (lists.allowed(values, value) if isinstance(values, str) else value in values):
                     raise ValueError
             else:
                 value = str(value)
@@ -440,15 +439,40 @@ def host_stop(request: Request):
 def meta():
     with db.session() as conn:
         tanks = [dict(r) for r in conn.execute("SELECT * FROM tanks ORDER BY sort_order")]
+        added = lists.added(conn)
+    # Each list is its built-in entries followed by what the desk added in Settings.
+    merged = {name: list(spec[1]) + added[name] for name, spec in lists.LISTS.items()}
     return {
         "today": today().isoformat(),
-        "stages": STAGES, "movement_types": MOVEMENT_TYPES, "locations": LOCATIONS,
-        "inspectors": INSPECTORS, "sides": SIDES, "grades": GRADES, "incoterms": INCOTERMS,
-        "units": UNITS, "doc_types": DOC_TYPES, "tanks": tanks,
+        "stages": STAGES, "sides": SIDES, "units": UNITS, **merged, "added": added, "tanks": tanks,
         "default_bbl_per_unit": {
-            u: {g: default_bbl_per_unit(u, g) for g in GRADES} for u in UNITS
+            u: {g: default_bbl_per_unit(u, g) for g in merged["grades"]} for u in UNITS
         },
     }
+
+
+@app.post("/api/lists/{name}")
+def add_list_entry(name: str, payload: dict = Body(...)):
+    """Add an entry to a drop-down list (a location, an inspection company, ...). Done from Settings on the host PC."""
+    try:
+        with db.session() as conn:
+            with _writing(conn):
+                value = lists.add(conn, name, payload.get("value"))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return {"list": name, "value": value}
+
+
+@app.post("/api/lists/{name}/remove")
+def remove_list_entry(name: str, payload: dict = Body(...)):
+    """Take an added entry off a list. Refused while a movement, deal leg or document still uses it."""
+    try:
+        with db.session() as conn:
+            with _writing(conn):
+                lists.remove(conn, name, payload.get("value"))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return {"list": name, "removed": payload.get("value")}
 
 
 TANK_GRADES = ("LSFO", "HSFO")
@@ -942,7 +966,7 @@ def list_documents(unassigned: bool = False):
 @app.post("/api/documents/upload")
 def upload_documents(files: list[UploadFile] = File(...), movement_id: int | None = Form(None),
                      doc_type: str | None = Form(None)):
-    if doc_type and doc_type not in DOC_TYPES:
+    if doc_type and not lists.allowed("doc_types", doc_type):
         raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
     results = []
     with db.session() as conn:
@@ -1343,7 +1367,7 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
     choice = _movement_choice(payload.get("movement_id"))
     selected = {str(c) for c in (payload.get("changes") or [])}
     doc_type = payload.get("doc_type") or None
-    if doc_type and doc_type not in DOC_TYPES:
+    if doc_type and not lists.allowed("doc_types", doc_type):
         raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
     if choice is None:
         raise HTTPException(422, "Pick the movement this email belongs to")

@@ -34,6 +34,7 @@ export function emit(evt, payload) {
 export async function loadMeta() {
   state.meta = await get('/meta');
   if (state.filters.from === null) state.filters.from = addDays(state.meta.today, -21);
+  emit('meta', state.meta); // the tanks or the drop-down lists may have changed (Settings)
   return state.meta;
 }
 

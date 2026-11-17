@@ -3,24 +3,25 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from . import config
-from .constants import (
-    DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES, SIDES, STAGES,
-    TANK_SEED, UNITS,
-)
+from .constants import SIDES, STAGES, TANK_SEED, UNITS
 
 log = logging.getLogger("tracker.db")
 
 # 2: IOR file # and demurrage retired from movements; inspector update / final report document types.
 # 3: movements.updated_by (who last changed it, once the tracker is shared with a second PC).
 # 4: deal_legs.sort_order (deal legs dragged into an order of the user's own).
-# 5: MT quantities are in thousands of metric tons ("7 mt"), as KB is for barrels; existing ones are divided by 1,000.
-SCHEMA_VERSION = 5
+# 5: MT quantities were briefly in thousands of metric tons (existing ones were divided by 1,000). Withdrawn in 6.
+# 6: MT quantities are single metric tons again; a schema 5 database has its MT quantities multiplied back by 1,000.
+# 7: locations, inspectors, movement types, grades, incoterms and document types can be added to in Settings
+#    (list_entries); the CHECK constraints that fixed those lists are gone. The API checks the values (app/lists.py).
+SCHEMA_VERSION = 7
 _active_path: Path | None = None
 
 
@@ -32,7 +33,7 @@ DOCUMENTS_TABLE = f"""
 CREATE TABLE IF NOT EXISTS documents (
     id INTEGER PRIMARY KEY,
     movement_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
-    doc_type TEXT NOT NULL DEFAULT 'Other' CHECK (doc_type IN {_in(DOC_TYPES)}),
+    doc_type TEXT NOT NULL DEFAULT 'Other',
     filename TEXT NOT NULL,
     rel_path TEXT NOT NULL,
     sha256 TEXT NOT NULL UNIQUE,
@@ -76,13 +77,13 @@ CREATE TABLE IF NOT EXISTS movements (
     window_end TEXT,
     stage TEXT NOT NULL DEFAULT 'Booked' CHECK (stage IN {_in(STAGES)}),
     is_potential INTEGER NOT NULL DEFAULT 0,
-    movement_type TEXT NOT NULL CHECK (movement_type IN {_in(MOVEMENT_TYPES)}),
-    location TEXT NOT NULL CHECK (location IN {_in(LOCATIONS)}),
+    movement_type TEXT NOT NULL,
+    location TEXT NOT NULL,
     description TEXT,
     transport TEXT,
     t4_number TEXT,
     linkage TEXT,
-    inspector TEXT CHECK (inspector IS NULL OR inspector IN {_in(INSPECTORS)}),
+    inspector TEXT,
     notes TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
@@ -97,8 +98,8 @@ CREATE TABLE IF NOT EXISTS deal_legs (
     side TEXT NOT NULL CHECK (side IN {_in(SIDES)}),
     trade_number TEXT,
     counterparty TEXT,
-    grade TEXT CHECK (grade IS NULL OR grade IN {_in(GRADES)}),
-    incoterm TEXT CHECK (incoterm IS NULL OR incoterm IN {_in(INCOTERMS)}),
+    grade TEXT,
+    incoterm TEXT,
     contract_qty REAL,
     contract_unit TEXT NOT NULL DEFAULT 'BBL' CHECK (contract_unit IN {_in(UNITS)}),
     est_bbl_per_unit REAL,
@@ -125,8 +126,8 @@ CREATE INDEX IF NOT EXISTS ix_tank_legs_movement ON tank_legs (movement_id);
 {DOCUMENTS_INDEX};
 
 -- A certificate of analysis: the specs one filed document gives for a tank (COAs tab).
--- document_id is documents.id. It is deliberately not a foreign key: the documents table is rebuilt
--- when document types change, and the API keeps the two in step (deleting a document deletes its row here).
+-- document_id is documents.id. It is deliberately not a foreign key: the documents table has been rebuilt
+-- by upgrades, and the API keeps the two in step (deleting a document deletes its row here).
 CREATE TABLE IF NOT EXISTS coas (
     id INTEGER PRIMARY KEY,
     document_id INTEGER NOT NULL UNIQUE,
@@ -140,6 +141,13 @@ CREATE TABLE IF NOT EXISTS coas (
     updated_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_coas_tank ON coas (tank_id, sample_date);
+
+-- What the desk added in Settings to the drop-down lists (app/lists.py). The built-in entries are in constants.py.
+CREATE TABLE IF NOT EXISTS list_entries (
+    list TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (list, value)
+);
 """
 
 
@@ -179,6 +187,22 @@ def session(path=None):
 
 # Columns dropped from movements in schema 2. Any value still in them is kept as a line in Notes.
 RETIRED_MOVEMENT_FIELDS = {"ior_file": "Inspector file #", "demurrage_usd": "Demurrage USD"}
+# Columns whose values a CHECK constraint used to fix. Their lists can be added to in Settings since schema 7.
+OPEN_LIST_COLUMNS = {
+    "movements": ("movement_type", "location", "inspector"),
+    "deal_legs": ("grade", "incoterm"),
+    "documents": ("doc_type",),
+}
+
+
+def _closed_lists(conn) -> list[str]:
+    """Tables that still carry a CHECK constraint on a column whose list is now open."""
+    tables = []
+    for table, columns in OPEN_LIST_COLUMNS.items():
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+        if row and any(re.search(rf"\b{column}\s+IN\s*\(", row[0]) for column in columns):
+            tables.append(table)
+    return tables
 
 
 def pending_upgrades(conn) -> list[str]:
@@ -189,19 +213,18 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("retired_fields")
     if "updated_by" not in columns:
         steps.append("updated_by")
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'").fetchone()
-    if row and not all("'" + t.replace("'", "''") + "'" in row[0] for t in DOC_TYPES):
-        steps.append("document_types")
     if "sort_order" not in {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}:
         steps.append("deal_order")
-    # Up to schema 4 an MT quantity was in single metric tons. Nothing in the shape shows it, so the version decides.
+    if _closed_lists(conn):
+        steps.append("open_lists")
+    # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         version = int(row[0]) if row else None
     except (sqlite3.OperationalError, TypeError, ValueError):
         version = None
-    if version is not None and version < 5:
-        steps.append("mt_thousands")
+    if version == 5:
+        steps.append("mt_single_tons")
     return steps
 
 
@@ -242,16 +265,29 @@ def _retire_movement_fields(conn) -> None:
         conn.execute(f"ALTER TABLE movements DROP COLUMN {column}")
 
 
-def _rebuild_documents(conn) -> None:
-    # SQLite cannot alter a CHECK constraint, so the table is rebuilt with the current document types.
-    conn.execute("ALTER TABLE documents RENAME TO documents_previous")
-    conn.execute(DOCUMENTS_TABLE)
-    conn.execute(
-        "INSERT INTO documents (id, movement_id, doc_type, filename, rel_path, sha256, added_at, notes) "
-        "SELECT id, movement_id, doc_type, filename, rel_path, sha256, added_at, notes FROM documents_previous"
-    )
-    conn.execute("DROP TABLE documents_previous")
-    conn.execute(DOCUMENTS_INDEX)
+def _rebuild(conn, table: str) -> None:
+    """Recreate a table as SCHEMA defines it today, keeping every row. SQLite cannot alter a CHECK constraint.
+
+    The caller must have foreign keys switched off (see upgrade): the old table is dropped and the new one
+    takes its name, so the tables that point at it go on doing so and nothing is cascaded away."""
+    scratch = sqlite3.connect(":memory:")
+    try:
+        scratch.executescript(SCHEMA)
+        create = scratch.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+        indexes = [r[0] for r in scratch.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", (table,))]
+        columns = [r[1] for r in scratch.execute(f"PRAGMA table_info({table})")]
+    finally:
+        scratch.close()
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    kept = ", ".join(c for c in columns if c in existing)
+    conn.execute(f"DROP TABLE IF EXISTS {table}_rebuilt")
+    conn.execute(create.replace(f"CREATE TABLE {table}", f"CREATE TABLE {table}_rebuilt", 1))
+    conn.execute(f"INSERT INTO {table}_rebuilt ({kept}) SELECT {kept} FROM {table}")
+    conn.execute(f"DROP TABLE {table}")  # its indexes go with it
+    conn.execute(f"ALTER TABLE {table}_rebuilt RENAME TO {table}")
+    for index in indexes:
+        conn.execute(index)
 
 
 def upgrade(conn, safety_copy: bool = True) -> list[str]:
@@ -262,21 +298,38 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     copy = _safety_copy(conn) if safety_copy else None
     if conn.in_transaction:
         conn.commit()
+    # Rebuilding a table that other tables point at needs foreign keys off, and SQLite only lets that be
+    # changed between transactions. They go back on whether the upgrade commits or not.
+    foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    if "open_lists" in steps:
+        conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        _run_upgrade(conn, steps)
+    finally:
+        if foreign_keys:
+            conn.execute("PRAGMA foreign_keys = ON")
+    log.info("Database upgraded to schema %s (%s); copy of the previous state: %s",
+             SCHEMA_VERSION, ", ".join(steps), copy or "not taken")
+    return steps
+
+
+def _run_upgrade(conn, steps: list[str]) -> None:
     conn.execute("BEGIN IMMEDIATE")
     try:
         if "retired_fields" in steps:
             _retire_movement_fields(conn)
         if "updated_by" in steps:
             conn.execute("ALTER TABLE movements ADD COLUMN updated_by TEXT")
-        if "document_types" in steps:
-            _rebuild_documents(conn)
         if "deal_order" in steps:
             conn.execute("ALTER TABLE deal_legs ADD COLUMN sort_order INTEGER")
-        if "mt_thousands" in steps:
-            # 7,000 MT becomes 7 MT (thousand metric tons); bbl per metric ton stays as it is, so the barrels do not change.
-            # Anything under 100 was already typed the desk's way.
-            conn.execute("UPDATE deal_legs SET contract_qty = ROUND(contract_qty / 1000.0, 6) "
-                         "WHERE contract_unit = 'MT' AND contract_qty >= 100")
+        if "open_lists" in steps:  # after the columns are in place: a rebuilt table has today's columns
+            for table in _closed_lists(conn):
+                _rebuild(conn, table)
+        if "mt_single_tons" in steps:
+            # 7 MT (thousand metric tons in schema 5) goes back to 7,000 MT; bbl per metric ton stays as it is.
+            # 100 or more was typed in single tons while schema 5 was in use, so it is already right.
+            conn.execute("UPDATE deal_legs SET contract_qty = ROUND(contract_qty * 1000.0, 3) "
+                         "WHERE contract_unit = 'MT' AND contract_qty < 100")
         # Recorded with the steps, so a step that converts values can never run twice.
         conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(SCHEMA_VERSION),))
@@ -284,9 +337,6 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     except BaseException:
         conn.rollback()
         raise
-    log.info("Database upgraded to schema %s (%s); copy of the previous state: %s",
-             SCHEMA_VERSION, ", ".join(steps), copy or "not taken")
-    return steps
 
 
 def init_db(conn: sqlite3.Connection, safety_copy: bool = True) -> None:

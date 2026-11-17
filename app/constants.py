@@ -38,17 +38,14 @@ TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
 SPOT_TRADE_RE = re.compile(r"^(?:Z[PS]\d{4})?(3\d{7})$")
 
 
-# MT quantities are entered in thousands of metric tons, the way they are said on the desk ("7 mt"), as KB is for barrels.
-UNIT_SCALE = {"MT": 1000.0}
-
-
 def default_bbl_per_unit(unit, grade):
     """Barrels in one KB, one rail car, or one metric ton, until a leg is given its own figure.
 
+    An MT quantity is in single metric tons: 7,000 MT (7 kt) of LSFO is about 47 kb.
     Barrels per metric ton is 6.2898 / density (kg/l at 15 C):
-    * HSFO 6.35 - the Platts and CME conversion for fuel oil, i.e. the 0.991 maximum density of RMG 380.
+    * HSFO 6.35 - the Platts, CME and BP figure for residual fuel oil, i.e. the 0.991 maximum density of RMG 380.
     * Low sulphur 6.65 - Platts prices 0.5% marine fuel at 6.35 as well, but that is its maximum density;
-      material actually delivered averages about 0.95 (6.62) and is often lighter.
+      material actually delivered averages about 0.95 (6.62), and the EIA's residual fuel oil figure is 6.66.
     A rail car of heavy fuel oil is limited by weight, not volume: about 194,000 lb in a 286,000 lb car, or 550-560 bbl.
     """
     if unit == "KB":
@@ -61,8 +58,8 @@ def default_bbl_per_unit(unit, grade):
 
 
 def contract_bbl(qty, unit, grade=None, factor=None):
-    """Barrels in a contract quantity: 7 MT of LSFO is 7 x 1,000 x 6.65 = 46,550 bbl."""
-    return float(qty) * UNIT_SCALE.get(unit, 1.0) * float(factor or default_bbl_per_unit(unit, grade))
+    """Barrels in a contract quantity: 7,000 MT of LSFO is 7,000 x 6.65 = 46,550 bbl."""
+    return float(qty) * float(factor or default_bbl_per_unit(unit, grade))
 
 
 def grade_family(grade):

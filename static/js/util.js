@@ -93,7 +93,7 @@ export function relDay(s, today) {
 
 const UNIT_LABELS = { BBL: 'bbl', KB: 'kb', MT: 'mt', CARS: 'cars' };
 
-/** "20 kb", "7 mt" (thousand metric tons), "5 cars" — contract quantity the way it is said on the desk. */
+/** "20 kb", "7,000 mt", "5 cars" — contract quantity the way it is said on the desk. */
 export function fmtQty(qty, unit) {
   if (qty == null || qty === '') return '';
   const q = Number(qty);

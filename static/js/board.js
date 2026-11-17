@@ -41,6 +41,8 @@ export function initBoard() {
   initSheet(els.sheet, { open: openDrawer, close: closeDrawer, add: addMovement });
   buildFilters();
   on('board', () => renderAll());
+  // A location added in Settings belongs in the location filter (left alone while someone is typing in the search box).
+  on('meta', () => { if (!els.filters.contains(document.activeElement)) buildFilters(); });
 }
 
 export function focusSearch() {
