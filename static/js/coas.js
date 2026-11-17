@@ -10,6 +10,14 @@ const root = () => document.getElementById('view-coas');
 let els = null;
 let data = null;
 
+const CORE_SPECS = new Set(['api', 'density', 'visc_50', 'sulfur', 'flash', 'pour', 'water', 'al_si', 'vanadium', 'h2s', 'ccai']);
+export const SPEC_PRIORITY = ['sulfur', 'api', 'visc_50', 'flash', 'pour', 'water', 'al_si', 'vanadium', 'h2s', 'ccai', 'density', 'sg'];
+const SPEC_SHORT = {
+  sulfur: 'S', api: 'API', visc_50: 'Visc 50°C', visc_100: 'Visc 100°C', density: 'Dens', sg: 'SG',
+  flash: 'Flash', pour: 'Pour', water: 'Water', sediment: 'Sed', vanadium: 'V', al_si: 'Al+Si',
+  sodium: 'Na', h2s: 'H2S', ash: 'Ash', mcr: 'MCR', asphaltenes: 'Asph', tan: 'TAN', ccai: 'CCAI',
+};
+
 export function initCoas() {
   const picker = h('input', {
     type: 'file', multiple: true, class: 'hidden',
@@ -17,8 +25,10 @@ export function initCoas() {
   });
   els = {
     zone: h('div', { class: 'dropzone coa-drop', onclick: () => picker.click() },
-      h('div', {}, h('b', {}, 'Drop a new COA here'), ' — PDF, saved email (.msg / .eml) or spreadsheet. Or click to browse.'),
-      h('div', { class: 'small' }, 'The tank, sample date and specs are read from the file and shown for you to check before anything is saved.')),
+      h('span', { class: 'coa-drop-text' },
+        h('b', {}, 'Drop a COA anywhere on this tab'),
+        h('span', { class: 'muted' }, ' — PDF, saved email (.msg / .eml) or spreadsheet · you verify tank, date & specs before saving')),
+      h('button', { class: 'btn xs primary', type: 'button' }, '+ Upload COA…')),
     tanks: h('div', { class: 'panel' }),
     waiting: h('div', { class: 'panel hidden' }),
     list: h('div', { class: 'panel' }),
@@ -42,25 +52,25 @@ export async function showCoas() {
 
 const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
 
-function ago(days) {
+export function ago(days) {
   if (days <= 0) return days === 0 ? 'sampled today' : 'dated ahead of today';
   return days === 1 ? '1 day ago' : `${days} days ago`;
 }
 
 /** Has product gone into the tank after the sample? That, more than age, is what makes a COA out of date. */
-function freshness(c) {
+export function freshness(c) {
   const s = c.since;
   if (!s.count) {
     return h('span', {
       class: 'pill ok',
       title: 'No product has gone into this tank after the sample date, so the certificate still describes what is in it.',
-    }, 'Nothing received since');
+    }, '✓ No receipts since');
   }
   const lines = s.movements.map((m) => `${fmtDate(m.move_date)}  +${fmtNum(m.bbl)} bbl  ${m.description || m.move_code}`);
   return h('span', {
     class: 'pill warn',
     title: [`Into the tank after the sample date (${s.count} movement${s.count > 1 ? 's' : ''}) — the tank is no longer just what was tested:`, ...lines].join('\n'),
-  }, `+${fmtNum(s.bbl)} bbl received since`);
+  }, `+${fmtNum(s.bbl)} bbl since`);
 }
 
 function renderTanks() {
@@ -71,32 +81,34 @@ function renderTanks() {
 
   const head = data.tanks.map((t) => {
     const c = t.latest;
-    return h('th', { class: `coa-tank ${c ? '' : 'none'}` },
-      h('div', { class: 'coa-tank-name' }, t.id, h('span', { class: `grade-tag grade-${t.grade}` }, t.grade)),
+    return h('th', { class: `coa-tank coa-grade-${t.grade} ${c ? '' : 'none'}` },
+      h('div', { class: 'coa-tank-top' },
+        h('span', { class: 'coa-tank-name' }, t.id, h('span', { class: `grade-tag grade-${t.grade}` }, t.grade)),
+        c ? h('span', { class: 'coa-actions' },
+          h('button', { class: 'btn xs primary', title: c.filename, onclick: () => openDoc(c.document_id) }, 'Open'),
+          h('button', { class: 'btn xs', onclick: () => coaDialog(c.document_id) }, 'Edit')) : null),
       c
         ? [
-          h('div', { class: 'coa-date', title: 'Date the sample was taken' }, fmtDate(c.sample_date, true)),
-          h('div', { class: 'coa-age' }, ago(c.age_days), c.lab ? ` · ${c.lab}` : ''),
-          h('div', {}, freshness(c)),
-          h('div', { class: 'coa-actions' },
-            h('button', { class: 'btn xs primary', title: c.filename, onclick: () => openDoc(c.document_id) }, 'Open'),
-            h('button', { class: 'btn xs', onclick: () => coaDialog(c.document_id) }, 'Edit')),
+          h('div', { class: 'coa-meta' },
+            h('span', { class: 'coa-date', title: 'Date the sample was taken' }, fmtDate(c.sample_date, true)),
+            h('span', { class: 'coa-age' }, ` · ${ago(c.age_days)}${c.lab ? ` · ${c.lab}` : ''}`)),
+          h('div', { class: 'coa-fresh-row' }, freshness(c)),
         ]
         : h('div', { class: 'coa-none' }, 'No COA yet'));
   });
   const body = keys.map((key) => h('tr', {},
-    h('th', { class: 'coa-spec' }, labels.get(key)),
+    h('th', { class: `coa-spec ${CORE_SPECS.has(key) ? 'core' : ''}` }, labels.get(key)),
     data.tanks.map((t) => {
       const s = t.latest?.specs.find((x) => x.key === key);
       if (!t.latest) return h('td', { class: 'num none' });
-      if (!s) return h('td', { class: 'num muted', title: 'Not on this tank\'s certificate' }, '—');
-      return h('td', { class: 'num' }, s.value, s.unit ? [' ', h('span', { class: 'unit' }, s.unit)] : null);
+      if (!s) return h('td', { class: 'num muted empty-spec', title: 'Not on this tank\'s certificate' }, '—');
+      return h('td', { class: 'num val-cell' }, h('span', { class: 'val' }, s.value), s.unit ? [' ', h('span', { class: 'unit' }, s.unit)] : null);
     })));
   els.tanks.replaceChildren(
-    h('h3', {}, 'Tank specs', h('span', { class: 'small muted' }, 'from each tank\'s most recent certificate, by sample date')),
+    h('h3', {}, 'Tank specs', h('span', { class: 'small muted' }, 'latest certificate per tank, by sample date')),
     h('div', { class: 'scroll' },
       h('table', { class: 'coa-matrix' },
-        h('thead', {}, h('tr', {}, h('th', { class: 'coa-spec' }), head)),
+        h('thead', {}, h('tr', {}, h('th', { class: 'coa-spec corner' }, 'Property'), head)),
         h('tbody', {}, body)),
       keys.length ? null : h('div', { class: 'empty' }, 'No certificates filed yet. Drop the first one above.')));
 }
@@ -131,25 +143,41 @@ async function discard(d) {
   }
 }
 
+function specChips(specs) {
+  const rank = (s) => {
+    const idx = SPEC_PRIORITY.indexOf(s.key);
+    return idx >= 0 ? idx : 100;
+  };
+  const sorted = [...specs].sort((a, b) => rank(a) - rank(b));
+  const shown = sorted.slice(0, 6).map((s) => {
+    const lbl = SPEC_SHORT[s.key] || s.label;
+    return h('span', { class: 'spec-chip', title: `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}` },
+      h('span', { class: 'k' }, lbl), ' ', h('b', {}, s.value), s.unit && s.unit !== '°API' ? ` ${s.unit}` : '');
+  });
+  if (sorted.length > 6) {
+    const rest = sorted.slice(6).map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
+    shown.push(h('span', { class: 'spec-chip more', title: rest }, `+${sorted.length - 6}`));
+  }
+  return shown;
+}
+
 function renderList() {
   const coas = data.coas;
-  const figures = (c) => c.specs.slice(0, 4).map((s) => `${s.label} ${s.value}${s.unit ? ' ' + s.unit : ''}`).join(' · ')
-    + (c.specs.length > 4 ? ` · +${c.specs.length - 4} more` : '');
   const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
   els.list.replaceChildren(
-    h('h3', {}, `All certificates (${coas.length})`, h('span', { class: 'small muted' }, 'newest sample first · click a row to check or change it')),
+    h('h3', {}, `All certificates (${coas.length})`, h('span', { class: 'small muted' }, 'newest sample first · click a row to edit')),
     coas.length
       ? h('table', { class: 'grid coa-list' },
-          h('thead', {}, h('tr', {}, ['Sampled', 'Tank', 'Lab', 'Specs', 'File', 'Filed', ''].map((x) => h('th', {}, x)))),
+          h('thead', {}, h('tr', {}, ['Sampled', 'Tank', 'Lab', 'Key specs', 'File', 'Filed', ''].map((x) => h('th', {}, x)))),
           h('tbody', {}, coas.map((c) => h('tr', { title: 'Check or change this certificate', onclick: () => coaDialog(c.document_id) },
-            h('td', { class: 'nowrap' }, fmtDate(c.sample_date, true), h('div', { class: 'small muted' }, ago(c.age_days))),
+            h('td', { class: 'nowrap' }, h('b', {}, fmtDate(c.sample_date, true)), h('span', { class: 'small muted' }, ` · ${ago(c.age_days)}`)),
             h('td', { class: 'nowrap' }, c.tank_id ? h('b', {}, c.tank_id) : h('span', { class: 'muted' }, 'no tank'), ' ',
               c.latest ? h('span', { class: 'pill ok coa-current', title: 'The most recent certificate for this tank — the one shown above' }, 'current') : null),
-            h('td', {}, c.lab || ''),
-            h('td', { class: 'small' }, c.specs.length ? figures(c) : h('span', { class: 'muted' }, 'no specs entered')),
+            h('td', { class: 'nowrap' }, c.lab || ''),
+            h('td', { class: 'coa-spec-pills' }, c.specs.length ? specChips(c.specs) : h('span', { class: 'muted small' }, 'no specs entered')),
             h('td', { class: 'coa-file' }, h('div', { class: 'fname', title: c.filename }, c.filename),
               c.movement_id ? h('button', { class: 'linkbtn small', title: 'Open the movement this file is on', onclick: stop(() => openMovement(c.movement_id)) }, `on ${c.move_code}`) : null),
-            h('td', { class: 'small nowrap' }, fmtDate(c.created_at.slice(0, 10)), c.updated_by ? h('div', { class: 'muted' }, c.updated_by) : null),
+            h('td', { class: 'small nowrap' }, fmtDate(c.created_at.slice(0, 10)), c.updated_by ? h('span', { class: 'muted' }, ` · ${c.updated_by}`) : null),
             h('td', { class: 'nowrap' },
               h('button', { class: 'btn xs primary', onclick: stop(() => openDoc(c.document_id)) }, 'Open'), ' ',
               h('button', { class: 'btn xs danger', title: 'Remove this certificate', onclick: stop(() => remove(c)) }, '×'))))))

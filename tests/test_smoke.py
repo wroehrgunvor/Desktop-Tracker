@@ -141,6 +141,48 @@ class TrackerSmokeTest(unittest.TestCase):
             self.assertAlmostEqual(m["tank_legs"][0]["planned_bbl"], -46550.0)
             self.assertNotIn("unallocated", {w["code"] for w in m["warnings"]})
 
+            # A movement with both a buy and a sell needs no tank: no flag, whatever the volumes,
+            # and the buy is listed above the sell even though the sell was entered first.
+            b2b = c.post("/api/movements", json={"move_date": "2026-11-27", "movement_type": "BARGE",
+                                                   "location": "BOSTCO", "description": "Back to back"}).json()
+            b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={
+                "side": "SELL", "counterparty": "Buyer Co", "contract_qty": 7000, "contract_unit": "MT"}).json()
+            self.assertIn("unallocated", {w["code"] for w in b2b["warnings"]})  # a sell alone still needs a tank
+            b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={
+                "side": "BUY", "counterparty": "Seller Co", "contract_qty": 40, "contract_unit": "KB"}).json()
+            self.assertNotIn("unallocated", {w["code"] for w in b2b["warnings"]})
+            self.assertEqual([d["side"] for d in b2b["deals"]], ["BUY", "SELL"])
+            planned = next(s for s in b2b["checklist"] if s["stage"] == "Planned")
+            self.assertTrue(all(item["ok"] for item in planned["items"]))
+            on_board = next(x for x in c.get("/api/board").json()["movements"] if x["id"] == b2b["id"])
+            self.assertEqual([d["side"] for d in on_board["deals"]], ["BUY", "SELL"])
+
+            # The legs can be dragged into an order of the user's own, which is then kept.
+            order_url = f"/api/movements/{b2b['id']}/deals/order"
+            legs = lambda mv: [(d["side"], d["counterparty"]) for d in mv["deals"]]  # noqa: E731
+            buy, sell = (d["id"] for d in b2b["deals"])
+            b2b = c.post(order_url, json={"order": [sell, buy]}).json()
+            self.assertEqual(legs(b2b), [("SELL", "Buyer Co"), ("BUY", "Seller Co")])
+            on_board = next(x for x in c.get("/api/board").json()["movements"] if x["id"] == b2b["id"])
+            self.assertEqual([d["side"] for d in on_board["deals"]], ["SELL", "BUY"])
+            # a leg added afterwards goes to the end; a duplicate of the movement keeps the order
+            b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={"side": "BUY", "counterparty": "Late Co"}).json()
+            self.assertEqual(legs(b2b), [("SELL", "Buyer Co"), ("BUY", "Seller Co"), ("BUY", "Late Co")])
+            twin = c.post(f"/api/movements/{b2b['id']}/duplicate").json()
+            self.assertEqual(legs(twin), legs(b2b))
+            self.assertEqual(c.delete(f"/api/movements/{twin['id']}").status_code, 200)
+            # dragging them back to buys-then-sells returns the movement to automatic: a new buy joins the buys
+            late = b2b["deals"][2]["id"]
+            b2b = c.post(order_url, json={"order": [buy, late, sell]}).json()
+            b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={"side": "BUY", "counterparty": "Later Co"}).json()
+            self.assertEqual(legs(b2b), [("BUY", "Seller Co"), ("BUY", "Late Co"), ("BUY", "Later Co"), ("SELL", "Buyer Co")])
+            # an order that does not name exactly this movement's legs is refused and changes nothing
+            for bad in ([buy, sell], [buy, buy, late, sell], [buy, late, sell, 999999], "x"):
+                self.assertIn(c.post(order_url, json={"order": bad}).status_code, (409, 422), bad)
+            self.assertEqual(c.post("/api/movements/999999/deals/order", json={"order": []}).status_code, 404)
+            self.assertEqual(len(c.get(f"/api/movements/{b2b['id']}").json()["deals"]), 4)
+            self.assertEqual(c.delete(f"/api/movements/{b2b['id']}").status_code, 200)
+
             # Over-allocation -> Allocation Mismatch; overfill -> Tank Limit Breach
             leg_tank = m["tank_legs"][0]["tank_id"]
             c.post(f"/api/movements/{m['id']}/tank-legs", json={"tank_id": leg_tank, "planned_bbl": -20000})

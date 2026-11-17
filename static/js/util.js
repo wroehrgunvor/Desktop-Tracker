@@ -101,6 +101,14 @@ export function fmtQty(qty, unit) {
   return `${n} ${UNIT_LABELS[unit] || (unit || '').toLowerCase()}`.trim();
 }
 
+/** "KME-GUN-FUELOIL-111-PTO" -> "…111-PTO": the part of a T4 number that differs between nominations. */
+export function shortT4(s, lead = '…') {
+  return (s || '').split(' / ').map((x) => {
+    const parts = x.split('-');
+    return parts.length > 3 ? `${lead}${parts.slice(-2).join('-')}` : x;
+  }).join(' / ');
+}
+
 export function sentenceCase(s) {
   return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : '';
 }
@@ -136,13 +144,24 @@ export function debounce(fn, ms) {
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
-export function toast(message, { kind = '', action, timeout = 4500 } = {}) {
+export function daysBetween(a, b) {
+  const da = parseISO(a), db = parseISO(b);
+  if (!da || !db) return 0;
+  return Math.round((db - da) / 86400000);
+}
+
+export function toast(message, { kind = '', action, timeout } = {}) {
   const root = document.getElementById('toasts');
-  const el = h('div', { class: `toast ${kind}` }, h('span', {}, message));
+  const ms = timeout !== undefined ? timeout : (kind === 'error' ? 7000 : kind === 'warn' || action ? 5000 : 2800);
+  for (const prev of [...root.querySelectorAll('.toast')]) {
+    if (prev.dataset.msg === String(message)) prev.remove();
+  }
+  while (root.children.length >= 3) root.firstElementChild.remove();
+  const el = h('div', { class: `toast ${kind}`, dataset: { msg: String(message) } }, h('span', {}, message));
   if (action) el.append(h('button', { onclick: () => { action.run(); el.remove(); } }, action.label));
-  el.append(h('button', { onclick: () => el.remove(), title: 'Dismiss' }, '×'));
+  el.append(h('button', { class: 'toast-x', onclick: () => el.remove(), title: 'Dismiss' }, '×'));
   root.append(el);
-  if (timeout) setTimeout(() => el.remove(), timeout);
+  if (ms) setTimeout(() => el.remove(), ms);
 }
 
 export function isTyping(e) {

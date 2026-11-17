@@ -55,12 +55,17 @@ class Dataset:
         self.tank_by_id = {t["id"]: t for t in self.tanks}
 
 
+# The order deal legs take by themselves: buys, then sells, then the rest, each in the order they were entered.
+DEAL_AUTO_ORDER = "CASE side WHEN 'BUY' THEN 0 WHEN 'SELL' THEN 1 ELSE 2 END, id"
+
+
 def load(conn) -> Dataset:
     def rows(sql):
         return [dict(r) for r in conn.execute(sql)]
 
     deals, legs, docs = defaultdict(list), defaultdict(list), defaultdict(list)
-    for d in rows("SELECT * FROM deal_legs ORDER BY id"):
+    # Legs dragged into place keep that order; the rest follow automatically, buys before sells.
+    for d in rows(f"SELECT * FROM deal_legs ORDER BY sort_order IS NULL, sort_order, {DEAL_AUTO_ORDER}"):
         deals[d["movement_id"]].append(d)
     for t in rows("SELECT * FROM tank_legs ORDER BY id"):
         legs[t["movement_id"]].append(t)
@@ -284,8 +289,9 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
                     "detail": "Tank legs move the opposite way to the net deal position",
                 })
 
-        # Unallocated BOSTCO deal
-        if (bostco_physical and not legs and pos["commercial"] and not pos["pass_through"]
+        # Unallocated BOSTCO deal. A movement with both a buy and a sell does not need a tank:
+        # the product goes straight from one counterparty to the other.
+        if (bostco_physical and not legs and pos["commercial"] and not (pos["has_buy"] and pos["has_sell"])
                 and m["stage"] in ("Booked", "Planned")):
             suggestion = suggest_provisional_leg(ds, m, proj) if pos["known"] else None
             detail = "BOSTCO deal has no tank allocation"
@@ -348,7 +354,7 @@ def stage_checklist(ds: Dataset, m: dict) -> list[dict]:
         ],
         "Planned": [
             ("Tank allocation assigned",
-             bool(legs) or not bostco or pos["pass_through"]),
+             bool(legs) or not bostco or (pos["has_buy"] and pos["has_sell"])),
         ],
         "Nominated": [
             ("Transport nominated (not TBN)", bool(transport) and transport.upper() != "TBN"),

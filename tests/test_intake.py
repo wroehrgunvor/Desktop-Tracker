@@ -121,6 +121,80 @@ ETA: 10/30/2026
 """
 
 
+# Inspector final reports as their PDF text comes out, in the three layouts the desk receives (figures made up).
+REPORT_GAUGE_TABLES = """Example Resources
+E-mail: ops@nmkresources.com
+Product:  Fuel Oil Job Date: 11/09/2026
+Location: Bostco Client Name: Centalion
+Movement: Transfer   Ref # TBN
+Vessel: 200-7 to 100-14 File Number: 004-26-09999
+TK Date Time Physical Actual T.O.V. CTSH G.O.V. Roof Temp API VCF G.S.V.
+200-7 Gauge HT Gauge BBLS Gauge Volume Insulated Volume Corr. F @60 B Volume
+O 11/10 16:30 62.29 57.19 150,300.00     -       70      0.99963 150,244.39       100.2 11.9 0.98358 147,777.30
+C 11/11 10:10 62.29 52.04 139,100.00     67      0.99963 139,048.53       100.2 11.9 0.98358 136,765.20
+Total 11,200.00       -       11,195.86         11,012.10
+TK Date Time Physical Actual T.O.V. Amb. CTSH G.O.V. Roof Temp API VCF G.S.V.
+100-14 Gauge HT Gauge BBLS Gauge Volume Insulated Volume Corr. F @60 B Volume
+O 11/10 18:30 52.65 12.31 20,000.00         66      0.99952 19,990.40           91.1 12.0 0.98680 19,726.53
+C 11/11 08:35 52.65 30.53 31,150.00       65      0.99965 31,139.10         102.1 11.9 0.98279 30,603.21
+Total 11,150.00       -       11,148.70         10,876.68"""
+
+REPORT_TIME_LOG = """TIME LOG
+Date Time Event
+November 10, 2026 15:35 Commenced opening inspection
+November 10, 2026 21:00 Transfer commenced
+November 11, 2026 00:30 Transfer completed
+November 11, 2026 10:40 Completed Final Inspection"""
+
+REPORT_TANK_LINES = """SHORE_TANK: 30-1 to 200-3
+Client Ref#: KME-GUN-FUELOIL-119-PTO
+Email: Ops@amspecgroup.com
+TCV Bbls
+Delivered: 5,000.50
+Received: 4,980.25
+Difference: -20.25
+11/14/26 08:00 Commenced Transfer
+11/14/26 08:10 Suspended transfer for line verification
+11/14/26 09:00 Completed Transfer
+30-1 20,300.00 0.00 20,000.75 15,200.00 0.00 15,000.25
+200-3 172,000.00 0.00 170,000.00 177,100.00 0.00 174,980.25
+Total: -400.00
+30-1 14,800.00 0.00 14,600.25 15,200.00 0.00 15,000.25"""
+
+REPORT_CELLS = "\n".join([
+    "QUANTITY CERTIFICATE", "Email: Ops@camincargo.com", "KME-GUN-FUELOIL-119-PTO",
+    "Notes for 200-7: Check Gauge:  37.91 Volume:  126,505.21",
+    "Tank:", " 200-7", "Ref. Gauge Ht:", " 62.17", "O", "C", "51.13 (M)", "38.03 (M)",
+    "171,000.00", "127,000.00", "0.00", "0.00", "170,980.00", "126,985.00", "0.97642", "0.97707",
+    "166,900.00", "124,000.00", " 166,900.00", " 124,000.00", "44,000.00", "0", "43,995.00", "42,900.00", "42,900.00",
+    "Line:", "     GSV", "---", "Adj:", "     GSV", "---", "      42,900.00", "Page 4 of 18",
+    "Tank:", " 150-4", "O", "C", "90,000.00", "80,000.00", "10,000.00", "Adj:", "9,800.00", "Page 5 of 18"])
+
+
+def make_pdf(pages) -> bytes:
+    """A small text PDF, one string per page, that pypdf reads back line for line."""
+    objects = {1: b"<< /Type /Catalog /Pages 2 0 R >>", 3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+    kids = []
+    for text in pages:
+        lines = [line.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)") for line in text.split("\n")]
+        stream = ("BT /F1 8 Tf 30 810 Td 10 TL\n" + "\n".join(f"({line}) Tj T*" for line in lines if text) + "\nET").encode("latin-1")
+        page, content = len(objects) + 2, len(objects) + 3
+        kids.append(f"{page} 0 R")
+        objects[page] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                         f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content} 0 R >>").encode()
+        objects[content] = b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream)
+    objects[2] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>".encode()
+    out, offsets = bytearray(b"%PDF-1.4\n"), {}
+    for number in sorted(objects):
+        offsets[number] = len(out)
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, objects[number])
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offsets[number] for number in sorted(objects))
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
 def message(subject="", body="", sender="", sent=datetime(2026, 11, 13, 9, 0), attachments=(), is_mail=True):
     return mailread.Message(subject=subject, sender_email=sender, sent=sent, body=mailread.tidy(body),
                             attachments=[mailread.Attachment(name=n, preset_text=t) for n, t in attachments],
@@ -197,6 +271,46 @@ class ParserTest(unittest.TestCase):
         span = intake.operation_span(message(body=LOG_SLASH), TANKS)
         self.assertEqual((span.start, span.end), (datetime(2026, 11, 5, 1, 0), datetime(2026, 11, 5, 10, 30)))
         self.assertIsNone(intake.operation_span(message(body="The transfer is expected to start PM on the 7th."), TANKS).end)
+
+    def test_report_pdf_volumes_times_and_inspector(self):
+        # gauge table per tank, open and close rows: closing minus opening GSV
+        self.assertEqual(intake.tank_volumes(REPORT_GAUGE_TABLES, TANKS), {"200-7": -11012.10, "100-14": 10876.68})
+        # one line per tank; the part-way gauge that shares the closing gauge is not counted twice
+        self.assertEqual(intake.tank_volumes(REPORT_TANK_LINES, TANKS), {"30-1": -5000.50, "200-3": 4980.25})
+        # a tank whose line did not come out whole is filled in from the transfer's Delivered / Received summary
+        broken = REPORT_TANK_LINES.replace("200-3 172,000.00 0.00 170,000.00 177,100.00", "200-3 172,000.00 0.00\n170,000.00 177,100.00")
+        self.assertEqual(intake.tank_volumes(broken, TANKS), {"30-1": -5000.50, "200-3": 4980.25})
+        # a block of cells per tank ending in the adjusted GSV; another shipper's tank is ignored
+        self.assertEqual(intake.tank_volumes(REPORT_CELLS, TANKS), {"200-7": -42900.00})
+        # a change the report does not itself state is not used
+        self.assertEqual(intake.tank_volumes(REPORT_GAUGE_TABLES.replace("11,012.10", "11,000.00"), TANKS), {"100-14": 10876.68})
+        self.assertEqual(intake.tank_volumes("200-7 is nominated for 45,000.00 bbl", TANKS), {})
+
+        report = message("004-26-09999 200-7 to 100-14", REPORT_GAUGE_TABLES + "\n" + REPORT_TIME_LOG, is_mail=False)
+        span = intake.operation_span(report, TANKS)  # "November 10, 2026 21:00 Transfer commenced"
+        self.assertEqual((span.start, span.end), (datetime(2026, 11, 10, 21, 0), datetime(2026, 11, 11, 0, 30)))
+        self.assertEqual(intake.detect(report, TANKS), "inspector")  # no sender, no "final report" in the name
+        self.assertEqual(intake.inspector_in_text(REPORT_GAUGE_TABLES), ("NMK", "NMK Resources"))
+        self.assertEqual(intake.inspector_in_text(REPORT_CELLS)[0], "CAMIN")
+        self.assertIsNone(intake.inspector_in_text("write to desk@centalion.com"))
+        self.assertEqual(intake.detect(message("Northwind confirm", PDF_RECAP, is_mail=False), TANKS), "recap")
+
+    def test_pdf_files_are_read(self):
+        folder = Path(tempfile.mkdtemp(prefix="fot_pdf_"))
+        try:
+            (folder / "report.pdf").write_bytes(make_pdf([REPORT_GAUGE_TABLES, REPORT_TIME_LOG]))
+            m = mailread.read(folder / "report.pdf")
+            self.assertEqual((m.is_mail, m.pages, m.subject), (False, 2, "report"))
+            self.assertEqual(intake.tank_volumes(m.body, TANKS), {"200-7": -11012.10, "100-14": 10876.68})
+            self.assertEqual(intake.operation_span(m, TANKS).end, datetime(2026, 11, 11, 0, 30))
+            (folder / "scan.pdf").write_bytes(make_pdf([""]))  # pages without any text: a scan
+            with self.assertRaisesRegex(mailread.Unreadable, "scan"):
+                mailread.read(folder / "scan.pdf")
+            (folder / "broken.pdf").write_bytes(b"not a pdf at all")
+            with self.assertRaises(mailread.Unreadable):
+                mailread.read(folder / "broken.pdf")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def test_kind_detection_and_document_types(self):
         kind = lambda **kw: intake.detect(message(**kw), TANKS)  # noqa: E731
@@ -506,6 +620,91 @@ class EmailFlowTest(IsolatedHome):
             self.assertFalse(c.get(f"/api/documents/{doc6}/read").json()["readable"])
             self.assertEqual(c.put(f"/api/movements/{pto['id']}", json={"ior_file": "x"}).status_code, 422)
             self.assertEqual(c.post("/api/export").status_code, 200)
+
+
+class PdfFlowTest(IsolatedHome):
+    """Drop a PDF on its own — an inspector's final report, a broker's confirmation, a scan — through the HTTP API."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        conn = db.connect()
+        db.init_db(conn)
+        conn.close()
+
+    def upload(self, c, name, data):
+        r = c.post("/api/documents/upload", files=[("files", (name, data, "application/pdf"))])
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["results"][0]["document_id"]
+
+    def transfer(self, c, day):
+        m = c.post("/api/movements", json={"move_date": day, "movement_type": "TANK TRANSFER",
+                                           "description": "200-7 to 100-14 11kb"}).json()
+        c.post(f"/api/movements/{m['id']}/tank-legs", json={"tank_id": "200-7", "planned_bbl": -11000})
+        c.post(f"/api/movements/{m['id']}/tank-legs", json={"tank_id": "100-14", "planned_bbl": 11000})
+        return c.put(f"/api/movements/{m['id']}", json={"stage": "Nominated"}).json()
+
+    def test_final_report_recap_and_scan(self):
+        from fastapi.testclient import TestClient
+        from app.api import app
+
+        with TestClient(app) as c:
+            # --- 1. final report with no reference number: found by the tanks it moved, volumes become the actuals
+            move = self.transfer(c, "2026-11-10")
+            doc = self.upload(c, "004-26-09999_ 200-7 TO 100-14_BOSTCO_FINAL REPORT.pdf",
+                              make_pdf([REPORT_GAUGE_TABLES, REPORT_TIME_LOG]))
+            p = c.get(f"/api/documents/{doc}/read").json()
+            self.assertEqual((p["readable"], p["kind"], p["doc_type"]), (True, "inspector", FINAL_REPORT))
+            self.assertEqual((p["mail"]["is_mail"], p["mail"]["pages"]), (False, 2))
+            self.assertEqual((p["target"]["mode"], p["target"]["movement_id"]), ("existing", move["id"]))
+            facts = {f["label"]: f["value"] for f in p["facts"]}
+            self.assertEqual(facts["Inspector"], "NMK Resources")
+            self.assertTrue(facts["Completed"].startswith("11 Nov 00:30"))
+            self.assertEqual([(x["id"], x["from"], x["to"], x["checked"]) for x in p["changes"]], [
+                ("vol.200-7", "planned −11,000 bbl", "−11,012.1 bbl", True),
+                ("vol.100-14", "planned +11,000 bbl", "+10,876.68 bbl", True),
+                ("report.stage", "Nominated", "Gauged", True),
+                ("report.inspector", "blank", "NMK", True)])  # dated inside the operation: no date change
+            self.assertIsNone(c.get(f"/api/movements/{move['id']}").json()["tank_legs"][0]["actual_bbl"])  # nothing written yet
+            m = c.post(f"/api/documents/{doc}/apply", json={
+                "movement_id": move["id"], "kind": "inspector", "changes": [x["id"] for x in p["changes"]]}).json()["movement"]
+            self.assertEqual({leg["tank_id"]: leg["actual_bbl"] for leg in m["tank_legs"]}, {"200-7": -11012.10, "100-14": 10876.68})
+            self.assertEqual((m["stage"], m["inspector"], m["move_date"]), ("Gauged", "NMK", "2026-11-10"))
+            self.assertIn(FINAL_REPORT, m["doc_types"])
+            again = c.get(f"/api/documents/{doc}/read").json()
+            self.assertEqual((again["changes"], again["nothing_to_do"]), ([], True))
+
+            # The same report against another transfer of the same tanks: the barrels are not offered twice.
+            other = self.transfer(c, "2026-11-12")
+            p = c.get(f"/api/documents/{doc}/read?movement_id={other['id']}").json()
+            self.assertTrue(p["changes"])
+            self.assertFalse(any(x["checked"] for x in p["changes"]))
+            self.assertIn(move["move_code"], p["notes"][0])
+            # Dropped again with no movement chosen, it goes back to the one that carries its volumes.
+            c.put(f"/api/documents/{doc}", json={"movement_id": None})
+            p = c.get(f"/api/documents/{doc}/read").json()
+            self.assertEqual((p["target"]["mode"], p["target"]["movement_id"]), ("existing", move["id"]))
+            c.put(f"/api/documents/{doc}", json={"movement_id": move["id"]})
+
+            # --- 2. a broker's confirmation as a PDF: a pre-filled Booked movement, as from the email
+            doc2 = self.upload(c, "Northwind confirm 121126TEST2.pdf", make_pdf([PDF_RECAP]))
+            p = c.get(f"/api/documents/{doc2}/read").json()
+            self.assertEqual((p["kind"], p["target"]["mode"], p["doc_type"], p["mail"]["is_mail"]), ("recap", "new", "Recap", False))
+            self.assertEqual((p["new_movement"]["move_date"], p["new_movement"]["description"]),
+                             ("2026-11-14", "Centalion to Northwind Trading US 45kb LSFO Nov 14-16"))
+            r = c.post(f"/api/documents/{doc2}/apply", json={
+                "movement_id": "new", "kind": "recap", "changes": [],
+                "new_movement": {"move_date": "2026-11-14", "movement_type": "BARGE", "location": "BOSTCO"}}).json()
+            deal = r["movement"]["deals"][0]
+            self.assertEqual((deal["side"], deal["counterparty"], deal["grade"], deal["incoterm"], deal["bbl_equiv"]),
+                             ("SELL", "Northwind Trading US", "LSFO", "FOB", 45000.0))
+            self.assertIsNone(deal["trade_number"])  # figures in a PDF are not taken for a trade number
+
+            # --- 3. a scan has no text: it is filed, and reading it says why nothing came out
+            doc3 = self.upload(c, "scanned final report.pdf", make_pdf(["", ""]))
+            p = c.get(f"/api/documents/{doc3}/read").json()
+            self.assertFalse(p["readable"])
+            self.assertIn("scan", p["reason"])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 // this module only hands out the class names and builds the "Colour key" pop-up.
 import { h, sentenceCase } from './util.js';
 
-const slug = (s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-');
+/** "TANK TRANSFER" -> "TANK-TRANSFER", "N/A" -> "N-A": the tail of a colour class name. */
+export const slug = (s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-');
 const PRE_GAUGE = ['Booked', 'Planned', 'Nominated'];
 const NEEDS_TRANSPORT = ['VESSEL', 'BARGE', 'RAIL'];
 
@@ -37,6 +38,7 @@ export function openFields(m, today) {
 
 const sw = (cls, text) => h('div', { class: 'ck-row' }, h('span', { class: `ck-sw ${cls}` }), h('span', {}, text));
 const group = (title, ...rows) => h('div', { class: 'ck-group' }, h('div', { class: 'ck-title' }, title), rows);
+const fills = (prefix, values) => h('div', { class: 'ck-chips' }, values.map((v) => h('span', { class: `ck-fill ${prefix}-${slug(v)}` }, v)));
 
 /** The same key is used on the board and in the help dialog. */
 export function colorKeyBody() {
@@ -44,7 +46,8 @@ export function colorKeyBody() {
     h('div', { class: 'ck-col' },
       group('Volumes and blanks',
         sw('open', 'Yellow — planned volume, or still to fill in (TBN, T4 #, linkage)'),
-        sw('actual', 'Green — actual volume from the shore tank')),
+        sw('actual', 'Green — actual volume from the shore tank'),
+        sw('linked', 'Orange linkage — linkage number is in')),
       group('Grade',
         sw('lsfo', 'Orange — LSFO tank or product (VLSFO sits with LSFO)'),
         sw('hsfo', 'Blue — HSFO tank or product')),
@@ -53,16 +56,15 @@ export function colorKeyBody() {
         sw('under', 'Amber — under min circulation'),
         sw('monthend', 'Orange band — month-end gauge (Tank Projection)'))),
     h('div', { class: 'ck-col' },
-      group('Movement type',
-        h('div', { class: 'ck-chips' }, ['VESSEL', 'BARGE', 'RAIL', 'TANK TRANSFER', 'BOOKOUT'].map((t) => typeChip(t)))),
-      group('Location',
-        h('div', { class: 'ck-chips' }, ['BOSTCO', 'HOFTI', 'MT AIRY', 'ROCKY POINT', 'FREEPORT', 'BOOKOUT'].map((l) => h('span', { class: `tag ${locClass(l)}` }, l))),
-        h('div', { class: 'ck-note' }, 'BOSTCO is the default and is not tagged on the board.')),
+      group('Movement type (Type and Transport cells)', fills('ty', ['VESSEL', 'BARGE', 'RAIL', 'TANK TRANSFER', 'BOOKOUT'])),
+      group('Location', fills('loc', ['BOSTCO', 'HOFTI', 'MT AIRY', 'ROCKY POINT', 'FREEPORT', 'BOOKOUT'])),
+      group('Incoterm', fills('inco', ['FOB', 'DAP', 'CIF', 'N/A'])),
+      group('Inspector', fills('insp', ['AMSPEC', 'NMK', 'CAMIN', 'INTERTEK', 'INSPECTORATE', 'SGS', 'N/A'])),
       group('Stage',
         h('div', { class: 'ck-chips' }, PRE_GAUGE.concat(['Gauged', 'Actualized']).map((s) => h('span', { class: `pill stage stage-${s}` }, s)))),
       group('Deal side',
         h('div', { class: 'ck-chips' }, h('span', { class: 'side side-BUY' }, 'BUY'), h('span', { class: 'side side-SELL' }, 'SELL'), h('span', { class: 'side side-INTERNAL' }, 'INT'))),
-      h('div', { class: 'ck-note' }, 'Yellow, green, the grade colours and the type and location colours are the ones the Excel schedule uses.')));
+      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are the tracker\'s own.')));
 }
 
 /** "Colour key" button with a pop-up panel, for the bar above the schedule. */

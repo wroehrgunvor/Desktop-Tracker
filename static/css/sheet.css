@@ -1,0 +1,151 @@
+/* The schedule as a sheet: one line per movement, a cell cursor, an editor that opens inside the cell,
+   and a line under the grid showing the full content of the cell the cursor is on. */
+
+.sheet-panel {
+  flex: 1; min-height: 220px; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+}
+.sheet-scroll { flex: 1; min-height: 0; overflow: auto; }
+
+/* Fixed column widths (set on <col>) so nothing jumps while typing; Movement takes what is left. */
+table.grid.sheet { table-layout: fixed; min-width: 1500px; font-size: 13px; }
+table.grid.sheet col.c-open { width: 26px; }
+table.grid.sheet col.c-date { width: 60px; }
+table.grid.sheet col.c-stage { width: 86px; }
+table.grid.sheet col.c-type { width: 70px; }
+table.grid.sheet col.c-deal { width: 206px; }
+table.grid.sheet col.c-transport { width: 120px; }
+table.grid.sheet col.c-loc { width: 80px; }
+table.grid.sheet col.c-t4 { width: 88px; }
+table.grid.sheet col.c-linkage { width: 84px; }
+table.grid.sheet col.c-insp { width: 62px; }
+table.grid.sheet col.c-tank { width: 68px; }
+table.grid.sheet col.c-flags { width: 112px; }
+
+table.grid.sheet th { padding: 4px 6px; }
+table.grid.sheet th.tank { text-align: right; }
+
+/* ---------- rows: one line, or one line per deal leg ---------- */
+table.grid.sheet tbody tr { cursor: cell; }
+table.grid.sheet td.cell {
+  position: relative; height: 26px; padding: 0 6px;
+  border-right: 1px solid var(--line-soft);
+}
+table.grid.sheet td.cell.tank { padding: 0 6px 0 4px; }
+table.grid.sheet td.cell .c { height: 25px; line-height: 25px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.grid.sheet tbody tr:hover td { background: #f5f8fd; }
+table.grid.sheet tbody tr.row-sel td { background: #eef4ff; }
+table.grid.sheet tbody tr.past td.cell { color: #2b3440; }
+table.grid.sheet tbody tr.tentative td.desc .t { font-style: italic; }
+
+table.grid.sheet td.date { font-variant-numeric: tabular-nums; color: #3a4553; }
+table.grid.sheet td.desc .c { display: flex; align-items: center; gap: 6px; }
+table.grid.sheet td.desc .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* One line per deal leg, buys above sells. Side and incoterm keep a fixed width and the quantity sits at the
+   right edge, so they line up down the column; a row with several legs is as tall as its legs. */
+table.grid.sheet td.deal .c { height: auto; min-height: 25px; line-height: normal; }
+table.grid.sheet td.deal.multi .c { padding: 3px 0; }
+table.grid.sheet td.deal .leg { display: flex; align-items: center; height: 25px; min-width: 0; }
+table.grid.sheet td.deal.multi .leg { height: 19px; }
+table.grid.sheet td.deal .side { flex: none; margin-right: 3px; width: 34px; text-align: center; padding: 0; }
+table.grid.sheet td.deal .inco { flex: none; margin-right: 5px; width: 30px; text-align: center; padding: 0; }
+table.grid.sheet td.deal .inco.none { background: none; }
+table.grid.sheet td.deal .cp { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+table.grid.sheet td.deal .qty { flex: none; margin-left: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.grid.sheet td.deal .gdot { flex: none; width: 9px; margin-left: 5px; line-height: 1; }
+table.grid.sheet td.deal .gdot::before { margin-right: 0; vertical-align: 0; }
+table.grid.sheet td.mono { font-size: 12px; }
+table.grid.sheet .stage { display: flex; min-width: 0; height: 19px; margin-top: 3px; line-height: 1; }
+table.grid.sheet .stage.is-potential { border: 1px dashed #8a6d00; }
+table.grid.sheet td.flags .status { margin: 0 3px 0 0; line-height: 17px; }
+table.grid.sheet td.flags .docs { font-size: 12px; color: var(--muted); }
+
+/* an empty cell is just empty; the prompt shows on the row you are on */
+table.grid.sheet .ph { color: #9aa4b2; font-style: italic; font-weight: 400; font-family: "Segoe UI", system-ui, sans-serif; visibility: hidden; }
+table.grid.sheet tbody tr:hover .ph, table.grid.sheet tbody tr.row-sel .ph { visibility: visible; }
+
+/* ---------- the row head: opens the movement ---------- */
+table.grid.sheet td.rowhead { padding: 0; background: #f6f8fb; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line-soft); }
+table.grid.sheet td.rowhead button {
+  display: block; width: 100%; height: 25px; border: 0; background: none; cursor: pointer;
+  color: #64748b; font-size: 17px; font-weight: 600; line-height: 1; padding: 0 0 2px;
+}
+table.grid.sheet tbody tr:hover td.rowhead button { color: var(--accent); }
+table.grid.sheet td.rowhead button:hover { background: var(--accent-soft); }
+table.grid.sheet tbody tr.row-sel td.rowhead { background: var(--accent); }
+table.grid.sheet tbody tr.row-sel td.rowhead button { color: #fff; }
+
+/* ---------- drag to reorder deal legs (in the Deal cell, and by the grip in the movement panel) ---------- */
+table.grid.sheet td.deal.multi .leg { cursor: grab; }
+.leg-grip { flex: none; cursor: grab; color: #94a3b8; font-size: 13px; letter-spacing: -2px; padding: 0 3px 0 0; user-select: none; }
+.leg-grip:hover { color: var(--accent); }
+.leg.dragging, .leg-card.dragging { opacity: .4; }
+.leg.drop-before, .leg-card.drop-before { box-shadow: 0 -2px 0 var(--accent); }
+.leg.drop-after, .leg-card.drop-after { box-shadow: 0 2px 0 var(--accent); }
+body.reordering, body.reordering * { cursor: grabbing !important; user-select: none !important; }
+
+/* ---------- the cell cursor and the editor ---------- */
+table.grid.sheet td.cell-sel { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 1; }
+table.grid.sheet td.cell-editing { outline: 0; z-index: 3; }
+.cell-editor {
+  position: absolute; left: 0; top: 0; z-index: 3;
+  width: max(100%, 190px); height: 100%; min-height: 26px;
+  border: 0; border-radius: 0; padding: 0 6px; font: inherit; color: var(--text); background: #fff;
+  outline: 2px solid var(--accent); outline-offset: -2px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, .18);
+}
+.cell-editor:focus { outline: 2px solid var(--accent); outline-offset: -2px; border: 0; }
+td.tank > .cell-editor { width: 100%; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; padding: 0 6px 0 2px; }
+select.cell-editor { width: max(100%, 132px); padding: 0 2px; }
+input[type=date].cell-editor { width: 136px; }
+textarea.cell-editor { width: max(100%, 380px); height: auto; padding: 4px 6px; line-height: 1.35; resize: none; }
+
+/* ---------- day rows ---------- */
+table.grid.sheet tbody tr.day-row { cursor: default; }
+table.grid.sheet tbody tr.day-row td { height: 24px; padding-top: 0; padding-bottom: 0; }
+.day-add {
+  border: 1px dashed #b4bfcd; background: transparent; color: var(--muted); border-radius: 4px;
+  font-size: 11.5px; line-height: 17px; padding: 0 7px; cursor: pointer; white-space: nowrap;
+}
+.day-add:hover { border-style: solid; border-color: var(--accent); color: var(--accent); background: #fff; }
+/* always offered on today; on other days it appears when you point at the day */
+tr.day-row:not(.today) .day-add { opacity: 0; }
+tr.day-row:hover .day-add, .day-add:focus-visible { opacity: 1; }
+table.grid.sheet .eod-label { font-weight: 500; color: #7a8594; font-size: 11px; }
+
+/* ---------- the line under the grid ---------- */
+.cellbar {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px; min-height: 31px; padding: 3px 10px;
+  border-top: 1px solid var(--line); background: #f8fafc; font-size: 12.5px;
+}
+.cellbar .what { flex: none; font-weight: 700; color: #334155; white-space: nowrap; }
+.cellbar .val { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cellbar .btn { flex: none; }
+.cellbar .btn.mark-actual { background: var(--c-actual); border-color: var(--c-actual-line); color: var(--c-actual-ink); font-weight: 600; }
+
+.help-row .keys { width: 118px; }
+
+/* Laptop-width windows: narrower columns rather than scrolling sideways. */
+@media (max-width: 1600px) {
+  table.grid.sheet { min-width: 1360px; font-size: 12.5px; }
+  table.grid.sheet td.cell, table.grid.sheet th { padding-left: 5px; padding-right: 5px; }
+  table.grid.sheet col.c-open { width: 24px; }
+  table.grid.sheet col.c-date { width: 56px; }
+  table.grid.sheet col.c-stage { width: 80px; }
+  table.grid.sheet col.c-type { width: 68px; }
+  table.grid.sheet col.c-deal { width: 180px; }
+  table.grid.sheet td.deal .side { width: 30px; margin-right: 2px; letter-spacing: 0; }
+  table.grid.sheet td.deal .inco { width: 27px; margin-right: 4px; letter-spacing: 0; }
+  table.grid.sheet td.deal .qty { margin-left: 4px; }
+  table.grid.sheet td.deal .gdot { margin-left: 4px; }
+  table.grid.sheet col.c-transport { width: 104px; }
+  table.grid.sheet col.c-loc { width: 66px; }
+  table.grid.sheet col.c-t4 { width: 78px; }
+  table.grid.sheet col.c-linkage { width: 78px; }
+  table.grid.sheet col.c-insp { width: 56px; }
+  table.grid.sheet col.c-tank { width: 62px; }
+  table.grid.sheet col.c-flags { width: 96px; }
+  table.grid td.fill { font-size: 11.5px; }
+  table.grid.sheet td.cell.tank { padding: 0 3px 0 1px; } /* room for "+185,000" */
+  table.grid.sheet td.mono { font-size: 11.5px; }
+}

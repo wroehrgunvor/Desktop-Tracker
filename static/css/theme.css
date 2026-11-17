@@ -1,0 +1,98 @@
+/* The look of the app, loaded last: a light top bar, one blue accent, softer lines and corners.
+   Meaningful colours (planned / actual / grade / limits / type / location) stay in colors.css. */
+
+:root {
+  --bg: #f2f4f7;
+  --panel: #ffffff;
+  --line: #dde2ea;
+  --line-soft: #eaedf2;
+  --text: #111827;
+  --muted: #5b6676;
+  --accent: #2563eb;
+  --accent-soft: #e8f0fe;
+}
+
+body { font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+
+/* ---------- top bar ---------- */
+.topbar {
+  background: #fff; color: var(--text); padding: 6px 12px; gap: 6px;
+  border-bottom: 1px solid var(--line); box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
+}
+.brand { display: flex; align-items: center; gap: 8px; font-size: 14.5px; letter-spacing: 0; margin-right: 10px; }
+.brand-dot { width: 20px; height: 20px; flex: none; background: url(/static/img/lion-64.png) center / contain no-repeat; }
+.tabs { gap: 2px; }
+.tabs button { color: #475569; padding: 5px 11px; border-radius: 6px; font-size: 13.5px; }
+.tabs button:hover { color: var(--text); background: #f1f4f8; }
+.tabs button.active { background: var(--accent-soft); color: #1d4ed8; box-shadow: none; }
+.tabs .count:not(:empty) { background: #f59e0b; color: #fff; }
+
+.topbar .btn { border-color: #d3d9e2; background: #fff; color: var(--text); }
+.topbar .btn:hover { background: #f5f7fa; border-color: #b8c1ce; }
+.topbar .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.topbar .btn.primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+.topbar .btn.ghost { border-color: transparent; background: transparent; color: #475569; }
+.topbar .btn.ghost:hover { background: #f1f4f8; }
+
+.topbar .pill { background: var(--info-soft); color: var(--info); }
+.topbar .pill.ok { background: var(--ok-soft); color: var(--ok); }
+.topbar .pill.warn { background: var(--warn-soft); color: var(--warn); }
+.topbar .pill.danger { background: var(--danger-soft); color: var(--danger); }
+.share-pill.clickable:hover { filter: brightness(.96); }
+
+/* backup status and "back up now" are one control */
+.sync-btn {
+  display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto;
+  border: 1px solid transparent; border-radius: 999px; background: transparent;
+  padding: 3px 10px; font-size: 12.5px; font-weight: 600; color: var(--muted); cursor: pointer; white-space: nowrap;
+}
+.sync-btn:hover { background: #f1f4f8; border-color: var(--line); }
+.sync-btn:disabled { opacity: .6; cursor: default; }
+.sync-btn.ok { color: var(--ok); }
+.sync-btn.warn { color: var(--warn); background: var(--warn-soft); }
+.sync-btn.danger { color: #fff; background: var(--danger); }
+
+/* ---------- controls ---------- */
+.btn { border-color: #d3d9e2; border-radius: 6px; }
+.btn:hover { border-color: #b8c1ce; background: #f5f7fa; }
+.btn.primary:hover { background: #1d4ed8; }
+input, select, textarea { border-color: #d3d9e2; border-radius: 6px; }
+input:hover, select:hover, textarea:hover { border-color: #aab4c2; }
+.toggle-pill { border-color: #d3d9e2; }
+.group.seg .toggle-pill:first-of-type { border-radius: 6px 0 0 6px; }
+.group.seg .toggle-pill:last-of-type { border-radius: 0 6px 6px 0; }
+.issue-chip { border-radius: 6px; }
+.ckey summary { border-radius: 6px; }
+
+/* ---------- surfaces ---------- */
+.panel, .tank-card, .filters, .toolbar, .issue-bar, .section, .leg-card, .mini { border-radius: 8px; }
+.panel, .tank-card, .sheet-panel { box-shadow: 0 1px 2px rgba(16, 24, 40, .04); }
+.board-bar .filters { border-radius: 8px 8px 0 0; }
+.board-bar .issue-bar { border-radius: 0 0 8px 8px; background: #f8fafc; }
+.tank-card { border-top-width: 1px; border-top-color: var(--line); }
+.tank-card.danger { border-color: #efb4b7; }
+.tank-card.warning { border-color: #ecd09b; }
+.meter { height: 5px; background: #e8ecf1; }
+
+/* ---------- tables ---------- */
+table.grid th { background: #f8fafc; color: #475569; border-bottom-color: #d3d9e2; }
+table.grid tbody tr:hover td { background: #f5f8fd; }
+table.grid tbody tr.day-row td { background: #f0f3f7; border-top: 1px solid #d3d9e2; border-bottom: 1px solid #dde2ea; }
+table.grid tbody tr.day-row.today td { background: #e2ecff; border-top: 2px solid var(--accent); border-bottom: 1px solid #b6cdfb; }
+table.grid tbody tr.day-row:hover td { background: #f0f3f7; }
+table.grid tbody tr.day-row.today:hover td { background: #e2ecff; }
+table.grid th.tank-first, table.grid td.tank-first { border-left: 2px solid #b4bfcd; }
+table.grid th.tank-last, table.grid td.tank-last { border-right: 2px solid #b4bfcd; }
+table.grid.ledger tr.today-day td { background: #e2ecff; }
+.rel-tag { border-radius: 4px; }
+
+/* ---------- movement panel, dialogs, toasts ---------- */
+.drawer { background: #f5f7fa; border-left-color: var(--line); box-shadow: -18px 0 44px rgba(15, 23, 42, .14); }
+.modal-backdrop { background: rgba(15, 23, 42, .36); }
+.modal { border-radius: 12px; box-shadow: 0 24px 60px rgba(15, 23, 42, .26); }
+#toasts { bottom: 50px; } /* clear of the line under the schedule and its buttons */
+.toast { background: #1f2937; border-radius: 8px; }
+.toast.error { background: #b42318; }
+.toast.warn { background: #93560a; }
+.chart-tip { background: #1f2937; border-radius: 6px; }
+.gate { background: #0f172a; }

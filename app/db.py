@@ -18,7 +18,8 @@ log = logging.getLogger("tracker.db")
 
 # 2: IOR file # and demurrage retired from movements; inspector update / final report document types.
 # 3: movements.updated_by (who last changed it, once the tracker is shared with a second PC).
-SCHEMA_VERSION = 3
+# 4: deal_legs.sort_order (deal legs dragged into an order of the user's own).
+SCHEMA_VERSION = 4
 _active_path: Path | None = None
 
 
@@ -103,7 +104,8 @@ CREATE TABLE IF NOT EXISTS deal_legs (
     is_platts_window INTEGER NOT NULL DEFAULT 0,
     term_stem TEXT,
     term_lifting_no INTEGER,
-    notes TEXT
+    notes TEXT,
+    sort_order INTEGER  -- position among the movement's legs once dragged into place; NULL = automatic (buys, then sells)
 );
 CREATE INDEX IF NOT EXISTS ix_deal_legs_movement ON deal_legs (movement_id);
 
@@ -189,6 +191,8 @@ def pending_upgrades(conn) -> list[str]:
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'documents'").fetchone()
     if row and not all("'" + t.replace("'", "''") + "'" in row[0] for t in DOC_TYPES):
         steps.append("document_types")
+    if "sort_order" not in {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}:
+        steps.append("deal_order")
     return steps
 
 
@@ -257,6 +261,8 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
             conn.execute("ALTER TABLE movements ADD COLUMN updated_by TEXT")
         if "document_types" in steps:
             _rebuild_documents(conn)
+        if "deal_order" in steps:
+            conn.execute("ALTER TABLE deal_legs ADD COLUMN sort_order INTEGER")
         conn.commit()
     except BaseException:
         conn.rollback()

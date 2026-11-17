@@ -4,15 +4,21 @@
   <meta charset="utf-8">
   <title>Fuel Oil Ops Tracker</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='3' width='12' height='11' rx='2' fill='%230b5cad'/%3E%3Crect x='4' y='8' width='8' height='4' fill='%23ffd24d'/%3E%3C/svg%3E">
+  <!-- The lion head: window and taskbar icon (the shortcut made by make_shortcut.py uses lion.ico). -->
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/lion-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/img/lion-192.png">
+  <link rel="shortcut icon" href="/static/img/lion.ico">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/colors.css">
   <link rel="stylesheet" href="/static/css/share.css">
   <link rel="stylesheet" href="/static/css/coas.css">
+  <link rel="stylesheet" href="/static/css/sheet.css">
+  <link rel="stylesheet" href="/static/css/tank.css">
+  <link rel="stylesheet" href="/static/css/theme.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">Fuel Oil Ops</div>
+    <div class="brand"><span class="brand-dot"></span>Fuel Oil Ops</div>
     <nav class="tabs" id="tabs">
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
@@ -21,17 +27,13 @@
     </nav>
     <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
-    <div class="backup">
-      <span class="pill" id="backup-pill">Backup…</span>
-      <button id="btn-backup" class="btn" title="Copy the database to OneDrive now (Ctrl+S)">Back Up Now</button>
-      <button id="btn-restore" class="btn ghost" title="Go back to an earlier backup from OneDrive">Restore…</button>
-    </div>
-    <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
-    <button id="btn-settings" class="btn ghost icon" title="Settings">⚙</button>
-    <button id="btn-help" class="btn ghost icon" title="How to read the tracker, and keyboard shortcuts (?)">?</button>
-    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination or inspector report into the schedule. You can also drop the saved email anywhere on the board.">Read email…</button>
+    <button id="btn-backup" class="sync-btn" title="Back up to OneDrive now (Ctrl+S)"><span id="backup-pill">Backup…</span></button>
+    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination or inspector report into the schedule — a saved email (.msg) or the PDF itself. You can also drop the file anywhere on the board.">Read email / PDF…</button>
     <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt">
-    <button id="btn-new" class="btn primary" title="New movement (N)">+ New Movement</button>
+    <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
+    <button id="btn-new" class="btn primary" title="Add a row to the schedule (N)">+ New Movement</button>
+    <button id="btn-settings" class="btn ghost icon" title="Settings, tanks and restore">⚙</button>
+    <button id="btn-help" class="btn ghost icon" title="How to read the tracker, and keyboard shortcuts (?)">?</button>
   </header>
 
   <main>

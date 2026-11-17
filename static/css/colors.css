@@ -34,9 +34,9 @@
   --c-monthend-fill: #fdeee5;
   --c-monthend-ink: #8a3a0c;
 
-  /* movement type — sheet */
-  --c-type-vessel: #c3c9d0;      --c-type-vessel-ink: #1e2935;
-  --c-type-barge: #d0dfe6;       --c-type-barge-ink: #173c50;
+  /* movement type — sheet (the colour of the Transport cell there) */
+  --c-type-vessel: #9dc3e6;      --c-type-vessel-ink: #0f2f4f;
+  --c-type-barge: #cfe7f5;       --c-type-barge-ink: #173c50;
   --c-type-rail: #92d050;        --c-type-rail-ink: #1c3804;
   --c-type-transfer: #dcedd5;    --c-type-transfer-ink: #24502a;
   --c-type-bookout: #ffc7ce;     --c-type-bookout-ink: #7a1620;
@@ -46,8 +46,26 @@
   --c-loc-hofti: #eab0c5;        --c-loc-hofti-ink: #5c1230;
   --c-loc-mtairy: #dcedd5;       --c-loc-mtairy-ink: #24502a;
   --c-loc-rocky: #fbe3d6;        --c-loc-rocky-ink: #6b2f0c;
-  --c-loc-freeport: #e7eaec;     --c-loc-freeport-ink: #2c3640;
+  --c-loc-freeport: #dce9f8;     --c-loc-freeport-ink: #1f3a5c;
   --c-loc-bookout: #ffc7ce;      --c-loc-bookout-ink: #7a1620;
+
+  /* incoterm — sheet: FOB pink, DAP periwinkle, N/A grey (CIF is not in the sheet) */
+  --c-inco-fob: #ff9ad5;         --c-inco-fob-ink: #5c0b3c;
+  --c-inco-dap: #a9a9f5;         --c-inco-dap-ink: #1c1c6b;
+  --c-inco-cif: #a8dadc;         --c-inco-cif-ink: #0b4a4d;
+  --c-inco-na: #d9d9d9;          --c-inco-na-ink: #3a3a3a;
+
+  /* inspector — sheet (SGS is not in the sheet) */
+  --c-insp-amspec: #fce4d6;       --c-insp-amspec-ink: #6b2f0c;
+  --c-insp-nmk: #ffd966;          --c-insp-nmk-ink: #4d3800;
+  --c-insp-camin: #6fa8dc;        --c-insp-camin-ink: #0b2a4a;
+  --c-insp-intertek: #ffff99;     --c-insp-intertek-ink: #4d4d00;
+  --c-insp-inspectorate: #e2efda; --c-insp-inspectorate-ink: #24502a;
+  --c-insp-sgs: #d9d2e9;          --c-insp-sgs-ink: #3b2a66;
+  --c-insp-na: #92d050;           --c-insp-na-ink: #1c3804;
+
+  /* linkage — sheet: the cell turns orange once the linkage number is in */
+  --c-linked: #f9b25b;           --c-linked-ink: #4a2a00;
 
   /* stage — the tracker's own (the sheet has no stage column) */
   --c-stage-booked: #4a5563;
@@ -66,15 +84,50 @@
   --hsfo: var(--c-hsfo-line);
 }
 
-/* ---------- volumes: yellow = planned, green = actual ---------- */
-td.tank.actual { background: var(--c-actual) !important; }
-.editable.open {
-  width: fit-content; max-width: 100%; padding: 0 6px; margin-bottom: 2px;
-  background: var(--c-open); box-shadow: inset 0 0 0 1px var(--c-open-line); color: var(--c-open-ink);
+/* ---------- volumes: yellow = planned, green = actual (dark crisp numerals, no red-on-green clash) ---------- */
+td.tank.planned { background: var(--c-open) !important; font-style: normal; font-weight: 600; color: #2b2100; }
+td.tank.planned .pos, td.tank.planned .neg { color: #2b2100; }
+td.tank.actual { background: var(--c-actual) !important; font-weight: 700; color: #0f3818; }
+td.tank.actual .pos, td.tank.actual .neg { color: #0f3818; }
+/* a blank that still has to be filled in (TBN, T4 #, linkage) is a yellow cell, as in the sheet */
+table.grid.sheet td.cell.todo { background: var(--c-open) !important; color: var(--c-open-ink); }
+table.grid.sheet td.cell.todo .ph { visibility: visible; color: var(--c-open-ink); font-style: normal; font-weight: 600; }
+
+/* ---------- filled cells, as in the sheet: each column carries one colour family ---------- */
+table.grid td.fill { font-size: 12px; font-weight: 600; }
+table.grid td.ty-VESSEL, .ck-fill.ty-VESSEL { background: var(--c-type-vessel) !important; color: var(--c-type-vessel-ink); }
+table.grid td.ty-BARGE, .ck-fill.ty-BARGE { background: var(--c-type-barge) !important; color: var(--c-type-barge-ink); }
+table.grid td.ty-RAIL, .ck-fill.ty-RAIL { background: var(--c-type-rail) !important; color: var(--c-type-rail-ink); }
+table.grid td.ty-TANK-TRANSFER, .ck-fill.ty-TANK-TRANSFER { background: var(--c-type-transfer) !important; color: var(--c-type-transfer-ink); }
+table.grid td.ty-BOOKOUT, .ck-fill.ty-BOOKOUT { background: var(--c-type-bookout) !important; color: var(--c-type-bookout-ink); }
+
+table.grid td.loc-BOSTCO, .ck-fill.loc-BOSTCO { background: var(--c-loc-bostco) !important; color: var(--c-loc-bostco-ink); }
+table.grid td.loc-HOFTI, .ck-fill.loc-HOFTI { background: var(--c-loc-hofti) !important; color: var(--c-loc-hofti-ink); }
+table.grid td.loc-MT-AIRY, .ck-fill.loc-MT-AIRY { background: var(--c-loc-mtairy) !important; color: var(--c-loc-mtairy-ink); }
+table.grid td.loc-ROCKY-POINT, .ck-fill.loc-ROCKY-POINT { background: var(--c-loc-rocky) !important; color: var(--c-loc-rocky-ink); }
+table.grid td.loc-FREEPORT, .ck-fill.loc-FREEPORT { background: var(--c-loc-freeport) !important; color: var(--c-loc-freeport-ink); }
+table.grid td.loc-BOOKOUT, .ck-fill.loc-BOOKOUT { background: var(--c-loc-bookout) !important; color: var(--c-loc-bookout-ink); }
+
+table.grid td.insp-AMSPEC, .ck-fill.insp-AMSPEC { background: var(--c-insp-amspec) !important; color: var(--c-insp-amspec-ink); }
+table.grid td.insp-NMK, .ck-fill.insp-NMK { background: var(--c-insp-nmk) !important; color: var(--c-insp-nmk-ink); }
+table.grid td.insp-CAMIN, .ck-fill.insp-CAMIN { background: var(--c-insp-camin) !important; color: var(--c-insp-camin-ink); }
+table.grid td.insp-INTERTEK, .ck-fill.insp-INTERTEK { background: var(--c-insp-intertek) !important; color: var(--c-insp-intertek-ink); }
+table.grid td.insp-INSPECTORATE, .ck-fill.insp-INSPECTORATE { background: var(--c-insp-inspectorate) !important; color: var(--c-insp-inspectorate-ink); }
+table.grid td.insp-SGS, .ck-fill.insp-SGS { background: var(--c-insp-sgs) !important; color: var(--c-insp-sgs-ink); }
+table.grid td.insp-N-A, .ck-fill.insp-N-A { background: var(--c-insp-na) !important; color: var(--c-insp-na-ink); }
+
+table.grid td.lk-done { background: var(--c-linked) !important; color: var(--c-linked-ink); font-weight: 600; }
+.ck-sw.linked { background: var(--c-linked); border-color: #d98f2f; }
+
+.inco, .ck-fill {
+  display: inline-block; font-size: 10.5px; font-weight: 700; letter-spacing: .3px; padding: 0 5px; border-radius: 3px;
+  background: var(--c-inco-na); color: var(--c-inco-na-ink); white-space: nowrap;
 }
-.editable.open .ph, .editable.tbn.open .ph { visibility: visible; color: var(--c-open-ink); font-style: normal; font-weight: 600; }
-.editable.open:hover { background: var(--c-open); box-shadow: inset 0 0 0 1px #9c8a1c; }
-.editable.open.editing { width: auto; padding: 0; background: #fff; box-shadow: 0 0 0 2px var(--accent); }
+.ck-fill { font-size: 11.5px; padding: 1px 7px; letter-spacing: 0; }
+.inco-FOB { background: var(--c-inco-fob); color: var(--c-inco-fob-ink); }
+.inco-DAP { background: var(--c-inco-dap); color: var(--c-inco-dap-ink); }
+.inco-CIF { background: var(--c-inco-cif); color: var(--c-inco-cif-ink); }
+.inco-N-A { background: var(--c-inco-na); color: var(--c-inco-na-ink); }
 
 /* "Still missing" items in Paperwork to chase are open blanks too */
 #view-terms .chip { background: var(--c-open); border-color: var(--c-open-line); color: var(--c-open-ink); }
@@ -97,6 +150,9 @@ table.sub.legs input[data-key$=".actual_bbl"]:not(:placeholder-shown) {
 .th-grade.grade-text-HSFO { background: var(--c-hsfo); color: var(--c-hsfo-ink); }
 table.grid th:has(.grade-text-LSFO) { border-bottom: 3px solid var(--c-lsfo); }
 table.grid th:has(.grade-text-HSFO) { border-bottom: 3px solid var(--c-hsfo); }
+table.grid th.tank-grade-LSFO { background: #fdf7e2; }
+table.grid th.tank-grade-HSFO { background: #eaf6fc; }
+table.grid.sheet th.tank.active { background: var(--accent-soft); color: var(--accent); }
 table.grid.ledger th.total:nth-last-child(2) { border-bottom: 3px solid var(--c-lsfo); }
 table.grid.ledger th.total:last-child { border-bottom: 3px solid var(--c-hsfo); }
 
@@ -140,9 +196,7 @@ tr.gauge-row td { background: var(--c-monthend-fill); border-top: 2px solid var(
 .mtype-RAIL { background: var(--c-type-rail); color: var(--c-type-rail-ink); }
 .mtype-TANK-TRANSFER { background: var(--c-type-transfer); color: var(--c-type-transfer-ink); }
 .mtype-BOOKOUT { background: var(--c-type-bookout); color: var(--c-type-bookout-ink); }
-.transport-cell .sub-line { color: var(--muted); margin-top: 2px; }
-table.grid.board tbody tr.past .mtype { opacity: .85; }
-.drawer-head .meta-line .mtype, .drawer-head .meta-line .tag { font-size: 12px; margin-left: 0; }
+.drawer-head .meta-line .mtype, .drawer-head .meta-line .tag { font-size: 11.5px; margin-left: 0; }
 .drawer-head .meta-line > span.mtype:not(:last-child):not(.pill)::after,
 .drawer-head .meta-line > span.tag:not(:last-child):not(.pill)::after { content: none; }
 

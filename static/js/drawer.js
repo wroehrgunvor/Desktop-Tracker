@@ -5,6 +5,7 @@ import { confirmDialog } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass } from './colorkey.js';
 import { isConflict, resolveConflict, withWas, isRemote, openDocumentHere } from './share.js';
+import { wireReorder } from './reorder.js';
 
 const drawerEl = () => document.getElementById('drawer');
 let current = null;
@@ -12,6 +13,7 @@ let loadSeq = 0;
 let saving = 0;      // saves on their way to the tracker
 let saveCount = 0;   // saves sent so far; a reload that started before one of them is out of date
 let staleBy = null;  // who changed this movement while the user was typing in it
+let checklistOpen = false;
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
 
@@ -306,13 +308,14 @@ function renderFields() {
   const m = current;
   const meta = state.meta;
   const saveField = (f) => (v) => save(`/movements/${m.id}`, { [f]: v });
+  const rowsFor = (v) => ((v || '').includes('\n') || (v || '').length > 52 ? 2 : 1);
   return h('div', { class: 'section' },
     h('header', {}, 'Movement'),
     h('div', { class: 'content form-grid' },
       field('Date', textInput('m.move_date', m.move_date, saveField('move_date'), { type: 'date' })),
-      field('Laycan / window from', textInput('m.window_start', m.window_start, saveField('window_start'), { type: 'date' })),
-      field('Laycan / window to', textInput('m.window_end', m.window_end, saveField('window_end'), { type: 'date' })),
-      field('Potential deal', h('label', { class: 'check-label', title: 'Potential deals can be switched off in the Tank Projection' },
+      field('Window from', textInput('m.window_start', m.window_start, saveField('window_start'), { type: 'date' })),
+      field('Window to', textInput('m.window_end', m.window_end, saveField('window_end'), { type: 'date' })),
+      field('Potential', h('label', { class: 'check-label', title: 'Potential deals can be switched off in the Tank Projection' },
         h('input', { type: 'checkbox', checked: m.is_potential, dataset: { key: 'm.is_potential' }, onchange: (e) => save(`/movements/${m.id}`, { is_potential: e.target.checked }) }),
         'Not yet firm')),
       field('Type', selectInput('m.movement_type', meta.movement_types, m.movement_type, saveField('movement_type'))),
@@ -321,8 +324,8 @@ function renderFields() {
       field('Inspector', selectInput('m.inspector', meta.inspectors, m.inspector, saveField('inspector'), { blank: true })),
       field('T4 #', textInput('m.t4_number', m.t4_number, saveField('t4_number'), { cls: 'mono', placeholder: 'KME-GUN-FUELOIL-000-XXX' }), 'span2'),
       field('Linkage', textInput('m.linkage', m.linkage, saveField('linkage'), { cls: 'mono', placeholder: '000000FUO' })),
-      field('Description', areaInput('m.description', m.description, saveField('description'), 2), 'span4'),
-      field('Notes', areaInput('m.notes', m.notes, saveField('notes'), 2), 'span4'),
+      field('Description', areaInput('m.description', m.description, saveField('description'), rowsFor(m.description)), 'span2'),
+      field('Notes', areaInput('m.notes', m.notes, saveField('notes'), rowsFor(m.notes)), 'span2'),
     ));
 }
 
@@ -343,13 +346,15 @@ function renderDeals() {
     const k = (f) => `d.${d.id}.${f}`;
     const isTerm = !!d.term_stem || d.term_lifting_no != null || termOpen.has(d.id);
     const unitWord = { KB: 'kb', MT: 'mt', CARS: 'car' }[d.contract_unit];
-    return h('div', { class: 'leg-card' },
+    return h('div', { class: 'leg-card', dataset: { id: d.id } },
       h('div', { class: 'leg-title' },
+        m.deals.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to change the order of the legs' }, '⋮⋮') : null,
         h('span', { class: `side side-${d.side}` }, d.side === 'INTERNAL' ? 'INT' : d.side),
         h('span', { class: 'leg-summary' }, dealSentence(d)),
         d.bbl_equiv == null
-          ? h('span', { class: 'leg-bbl missing' }, 'enter a quantity')
+          ? h('span', { class: 'leg-bbl missing' }, 'enter qty')
           : h('span', { class: 'leg-bbl', title: 'Contract quantity × bbl per unit' }, `≈ ${fmtNum(d.bbl_equiv)} bbl`),
+        !isTerm ? h('button', { class: 'linkbtn small', title: 'Add term contract stem & lifting #', onclick: () => { termOpen.add(d.id); render(); } }, 'Term?') : null,
         h('button', {
           class: 'btn xs danger', title: 'Remove this deal leg',
           onclick: async () => { if (await confirmDialog(`Remove the ${d.side} ${d.trade_number || ''} leg?`, { okLabel: 'Remove', danger: true })) save(`/deals/${d.id}`, undefined, 'DELETE'); },
@@ -364,18 +369,18 @@ function renderDeals() {
         field('Quantity', numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
         field('Unit', selectInput(k('contract_unit'), meta.units, d.contract_unit, saveDeal(d, 'contract_unit'))),
         h('div', { class: 'f', title: `Used to estimate barrels. Default for this unit and grade: ${d.default_bbl_per_unit}` },
-          h('label', {}, unitWord ? `bbl per ${unitWord}` : 'Conversion'),
+          h('label', {}, unitWord ? `bbl/${unitWord}` : 'Conv.'),
           numInput(k('est_bbl_per_unit'), d.est_bbl_per_unit, saveDeal(d, 'est_bbl_per_unit'), { dp: 2 })),
         field('Pricing', h('label', { class: 'check-label', title: 'FOB sales in the Platts window need the terminal nomination 72 h before laycan' },
           h('input', { type: 'checkbox', checked: !!d.is_platts_window, dataset: { key: k('platts') }, onchange: (e) => save(`/deals/${d.id}`, { is_platts_window: e.target.checked }) }),
-          'Platts window')),
+          'Platts')),
         field('Notes', textInput(k('notes'), d.notes, saveDeal(d, 'notes')))),
       isTerm
         ? h('div', { class: 'leg-grid g3' },
             field('Term contract #', textInput(k('term_stem'), d.term_stem, saveDeal(d, 'term_stem'), { cls: 'mono', placeholder: 'e.g. ZS260619454' })),
             field('Lifting #', numInput(k('term_lifting_no'), d.term_lifting_no, saveDeal(d, 'term_lifting_no'), { dp: 0 })),
-            h('div', { class: 'f hint-text' }, 'Filled in automatically from trade numbers like ZS260619454.006'))
-        : h('button', { class: 'linkbtn small', onclick: () => { termOpen.add(d.id); render(); } }, 'Part of a term contract?'));
+            h('div', { class: 'f hint-text' }, 'Auto-filled from trade numbers like ZS260619454.006'))
+        : null);
   });
   const p = m.position;
   const summary = p.commercial
@@ -392,15 +397,21 @@ function renderDeals() {
     incoterm: side === 'INTERNAL' ? 'N/A' : null,
     grade: m.deals[0]?.grade || null,
   }, 'POST');
+  const content = h('div', { class: 'content' },
+    m.deals.length ? cards : h('div', { class: 'muted' }, 'No deal legs yet — add the buy and/or sell this movement fulfils.'),
+    summary);
+  // Buys are listed before sells by themselves; dragging a leg by its grip sets an order of your own.
+  wireReorder(content, {
+    item: '.leg-card', handle: '.leg-grip',
+    order: (ids) => save(`/movements/${m.id}/deals/order`, { order: ids.map(Number) }, 'POST'),
+  });
   return h('div', { class: 'section' },
     h('header', {}, `Deal legs (${m.deals.length})`,
       h('div', { class: 'right' },
         h('button', { class: 'btn xs', onclick: () => add('BUY') }, '+ Buy'),
         h('button', { class: 'btn xs', onclick: () => add('SELL') }, '+ Sell'),
         h('button', { class: 'btn xs', title: 'Tank-to-tank transfer or other non-commercial leg', onclick: () => add('INTERNAL') }, '+ Internal'))),
-    h('div', { class: 'content' },
-      m.deals.length ? cards : h('div', { class: 'muted' }, 'No deal legs yet — add the buy and/or sell this movement fulfils.'),
-      summary));
+    content);
 }
 
 function renderTankLegs() {
@@ -460,7 +471,9 @@ function renderTankLegs() {
               h('th', { class: 'num', title: 'Tank balance at the end of the movement date' }, 'Tank EOD'),
               h('th', {}))),
             h('tbody', {}, rows))
-        : h('div', { class: 'muted' }, m.location === 'BOSTCO' ? 'No tank assigned yet.' : 'No tank impact — this movement is not at BOSTCO.'),
+        : h('div', { class: 'muted' }, m.location !== 'BOSTCO' ? 'No tank impact — this movement is not at BOSTCO.'
+          : m.position.has_buy && m.position.has_sell ? 'No tank assigned — none is needed: this movement has a buy and a sell.'
+          : 'No tank assigned yet.'),
       m.tank_legs.length ? h('div', { class: 'position-line' },
         h('span', {}, 'Net tank movement ', h('b', {}, `${fmtSigned(total, 2)} bbl`)),
         h('span', { class: 'muted' }, 'uses Actual where entered, otherwise Planned')) : null));
@@ -469,6 +482,9 @@ function renderTankLegs() {
 function renderChecklist() {
   const m = current;
   const today = state.board?.today || state.meta.today;
+  const allItems = [...m.checklist.flatMap((s) => s.items), ...m.reminders.flatMap((r) => r.items)];
+  const done = allItems.filter((i) => i.ok).length;
+  const overdue = m.reminders.flatMap((r) => r.items).filter((i) => !i.ok && i.due && i.due < today).length;
   const groups = m.checklist.map((step) => h('div', { class: 'check-group' },
     h('h4', { style: { color: step.reached ? 'inherit' : 'var(--muted)' } }, step.stage),
     step.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
@@ -478,21 +494,27 @@ function renderChecklist() {
     r.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
       h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.text,
       it.due ? h('span', { class: `due ${!it.ok && it.due < today ? 'overdue' : ''}` }, `due ${fmtDate(it.due)}`) : null))));
-  return h('div', { class: 'section' },
-    h('header', {}, 'Checklist', h('span', { class: 'small muted' }, 'ticks itself as you fill in the movement')),
+  const details = h('details', { class: 'section checklist-sec', open: checklistOpen },
+    h('summary', {},
+      h('span', {}, 'Checklist'),
+      h('span', { class: `pill ${done === allItems.length ? 'ok' : ''}` },
+        done === allItems.length ? `✓ ${done}/${allItems.length} complete` : `${done}/${allItems.length} · ${allItems.length - done} open`),
+      overdue ? h('span', { class: 'pill danger' }, `${overdue} overdue`) : null,
+      h('span', { class: 'small muted sec-caret' }, 'expand')),
     h('div', { class: 'content checklist' },
       h('div', {}, h('div', { class: 'col-title' }, 'By stage'), groups),
       h('div', {}, h('div', { class: 'col-title' }, 'Who nominates what (Incoterm)'),
         reminders.length ? reminders : h('div', { class: 'muted small' }, 'Set an Incoterm (FOB / DAP / CIF) on a deal leg to see nomination reminders.'))));
+  details.addEventListener('toggle', () => { checklistOpen = details.open; });
+  return details;
 }
 
 function renderDocuments() {
   const m = current;
   const meta = state.meta;
   const fileInput = h('input', { type: 'file', multiple: true, class: 'hidden', onchange: (e) => doUpload([...e.target.files]) });
-  const zone = h('div', { class: 'dropzone', onclick: () => fileInput.click() },
-    h('div', {}, 'Drop the recap, T4 nomination, inspector updates and final report, COA, invoice… here (.msg / .eml / PDF) — or click to browse'),
-    h('div', { class: 'small' }, 'Recaps, T4 nominations and inspector reports are read for you; you confirm before anything changes.'));
+  const zone = h('div', { class: 'dropzone compact', onclick: () => fileInput.click() },
+    h('span', {}, h('b', {}, 'Drop files here'), ' (.msg, .eml, PDF, report, COA) — or click to browse · recaps, T4 & reports auto-read'));
   wireDrop(zone, doUpload);
   const list = h('div', { class: 'doc-list' }, m.documents.map((d) => h('div', { class: 'doc-row' },
     selectInput(`doc.${d.id}.type`, meta.doc_types, d.doc_type, async (v) => {
@@ -501,7 +523,7 @@ function renderDocuments() {
     h('span', { class: 'fname', title: d.rel_path }, d.filename),
     h('span', { class: 'small muted' }, fmtDate(d.added_at.slice(0, 10))),
     canRead(d.filename)
-      ? h('button', { class: 'btn xs', title: 'Read this email again and choose what to apply to the movement', onclick: () => readDocument(d.id) }, 'Read')
+      ? h('button', { class: 'btn xs', title: 'Read this email or PDF again and choose what to apply to the movement', onclick: () => readDocument(d.id) }, 'Read')
       : null,
     h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),

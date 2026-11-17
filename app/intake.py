@@ -1,12 +1,14 @@
-"""Work out what an incoming email would change on the schedule.
+"""Work out what an incoming email or PDF would change on the schedule.
 
-Three kinds of email are understood:
+Three kinds of document are understood, as a saved email (with or without a PDF attached) or as the
+PDF on its own:
 
 * a deal recap (broker confirm or a trader's forwarded recap)  -> a new Booked movement, or the
   differences against the movement that already carries the deal
 * a Transport4 (T4) nomination                                  -> T4 #, planned tank legs, inspector,
   stage Nominated
-* an inspector's update / final report                          -> the day the oil actually moved
+* an inspector's update / final report                          -> the day the oil actually moved and,
+  from the report PDF, the gauged barrels in and out of each tank (the actuals), stage Gauged
 
 Nothing in this module writes to the database. ``propose`` returns a Proposal whose changes each carry
 the operations that would apply them; api.py shows the proposal and applies only what the user ticks.
@@ -87,6 +89,11 @@ def fmt_bbl(value, signed=False) -> str:
     sign = ("+" if value > 0 else "−" if value < 0 else "") if signed else ""
     body = f"{abs(value):,.2f}".rstrip("0").rstrip(".") if abs(value) % 1 else f"{abs(value):,.0f}"
     return f"{sign}{body} bbl"
+
+
+def _noun(msg: Message) -> str:
+    """What to call the file in messages: an email, or a PDF / text file dropped on its own."""
+    return "email" if msg.is_mail else "document"
 
 
 def _sentence(parts) -> str:
@@ -370,8 +377,8 @@ def parse_recap(msg: Message, known_counterparties=(), today: date | None = None
     number = _DEAL_NO_RE.search(msg.body)
     if number:
         r.trade = number.group(1)
-    else:  # a trade number typed above the forwarded recap
-        head = re.split(r"(?m)^\s*From:", msg.body, maxsplit=1)[0]
+    else:  # a trade number typed above the forwarded recap; for a PDF, one put in the file name
+        head = re.split(r"(?m)^\s*From:", msg.body, maxsplit=1)[0] if msg.is_mail else msg.subject
         found = TRADE_RE.search(head.upper())
         if found:
             r.trade = found.group(0).rstrip(".")
@@ -551,7 +558,7 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
 
     if leg is None:
         if not r.side:
-            p.notes.append("Could not tell from the email whether this is a buy or a sell, so no deal leg is proposed.")
+            p.notes.append("Could not tell from the recap whether this is a buy or a sell, so no deal leg is proposed.")
         else:
             p.changes.append(Change("deal.add", "Add deal leg", None, _leg_sentence(r),
                                     ops=[("deal_insert", _leg_fields(r))]))
@@ -565,7 +572,7 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
         if r.trade and not (leg.get("trade_number") or "").strip():
             deal_change("trade", "Trade #", "blank", r.trade, {"trade_number": r.trade})
         elif conflict(leg):
-            p.notes.append(f"The deal leg already carries trade # {leg['trade_number']}; the email says {r.trade}. "
+            p.notes.append(f"The deal leg already carries trade # {leg['trade_number']}; the recap says {r.trade}. "
                            "Left as it is.")
         if r.counterparty and not (leg.get("counterparty") or "").strip():
             deal_change("counterparty", "Counterparty", "blank", r.counterparty, {"counterparty": r.counterparty})
@@ -623,7 +630,7 @@ def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
     p.fact("Terminal", r.location_text)
     p.fact("Laycan", fmt_window(r.window_start, r.window_end))
     if r.found < 2:
-        p.notes.append("Could not find deal terms (quantity, product, laycan, counterparty) in this email.")
+        p.notes.append(f"Could not find deal terms (quantity, product, laycan, counterparty) in this {_noun(msg)}.")
         if choice is None and linked_id not in ds.movements:
             p.mode = "choose"
             return p
@@ -652,7 +659,8 @@ def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
         p.mode, p.reason = "new", "No movement carries this deal yet"
 
     start = r.window_start or reference
-    notes = "Created from recap email" + (f" (BC# {r.ref})" if r.ref else "") + (f": {msg.subject}" if msg.subject else "")
+    notes = (f"Created from recap {_noun(msg)}" + (f" (BC# {r.ref})" if r.ref else "")
+             + (f": {msg.subject}" if msg.subject else ""))
     p.new_movement = {
         "move_date": start.isoformat(),
         "movement_type": "RAIL" if r.unit == "CARS" else None,
@@ -675,7 +683,8 @@ def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
         if r.location is None:
             p.notes.append("The recap does not name one of our locations; BOSTCO is assumed — change it if needed.")
         if not r.window_start:
-            p.notes.append("No laycan in the recap; the movement is dated from the email — set the real date.")
+            p.notes.append("No laycan in the recap; the movement is dated "
+                           + ("from the email" if msg.sent else "today") + " — set the real date.")
     elif p.mode == "existing":
         _recap_changes_existing(ds, ds.movements[p.movement_id], r, p)
     return p
@@ -872,7 +881,7 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
     p.fact("Batch remark", t.remark)
     p.notes.extend(t.problems)
     if not t.number:
-        p.notes.append("No T4 nomination number was found in this email.")
+        p.notes.append(f"No T4 nomination number was found in this {_noun(msg)}.")
     elif not t.events:
         p.notes.append("The nomination's event table could not be read, so no tank legs are proposed.")
     elif not t.legs and not t.problems:
@@ -893,7 +902,7 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
     else:
         p.mode = "choose"
         p.reason = ("Pick the movement this nomination is for" if t.number
-                    else "Pick a movement to file this email on")
+                    else f"Pick a movement to file this {_noun(msg)} on")
     if p.mode == "existing" and t.number:
         _t4_changes(ds, ds.movements[p.movement_id], t, p)
     return p
@@ -901,8 +910,12 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
 
 # --------------------------------------------------------------------------- inspector time log
 
-_LOG_DATE_WORD = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})\b\s*")     # 9-Nov-2026 / 04-NOV-2026
-_LOG_DATE_SLASH = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?!\d)\s*")  # 11/9/2026 / 11/4/26 (US)
+_LOG_DATES = [  # how a time-log line starts -> (year, month, day)
+    (re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})\b\s*"), lambda g: (g[2], _month_no(g[1]), g[0])),  # 9-Nov-2026
+    (re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?!\d)\s*"), lambda g: (_year(g[2]), g[0], g[1])),    # 11/9/26 (US)
+    (re.compile(r"^([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})\b\s*"),                                 # November 9, 2026
+     lambda g: (g[2], _month_no(g[0]), g[1])),
+]
 _LOG_TIME = re.compile(r"^(?:([01]?\d|2[0-3]):([0-5]\d)|([01]\d|2[0-3])([0-5]\d))(?![\d:/-])\s*")
 _MAIL_HEADER = re.compile(r"^(From|Sent|To|Cc|Subject|Date):", re.I)
 _OPERATION = r"LOAD|DISCHARG|TRANSFER|PUMP|DELIVER|RECEI[PV]|CARGO\s+OPERATION"
@@ -924,8 +937,9 @@ class Span:
 def time_log(text: str) -> list[tuple[date, time | None, str]]:
     """Dated lines of an inspector's time log: (date, time, description).
 
-    Handles '9-Nov-2026 22:15 Commenced…', '11/5/26 1030 Finished loading', and the cell-per-line
-    layout where a date line is followed by time lines and description lines."""
+    Handles '9-Nov-2026 22:15 Commenced…', '11/5/26 1030 Finished loading', 'November 9, 2026 21:00
+    Transfer commenced', and the cell-per-line layout where a date line is followed by time lines and
+    description lines."""
     events = []
     day, pending = None, None
     for raw in (text or "").split("\n"):
@@ -936,13 +950,13 @@ def time_log(text: str) -> list[tuple[date, time | None, str]]:
             day, pending = None, None  # a quoted email starts; its dates are not log dates
             continue
         dated = False
-        match = _LOG_DATE_WORD.match(line)
-        if match:
-            month = _month_no(match.group(2))
-            parsed = _mk(match.group(3), month, match.group(1)) if month else None
-        else:
-            match = _LOG_DATE_SLASH.match(line)
-            parsed = _mk(_year(match.group(3)), match.group(1), match.group(2)) if match else None
+        match = parsed = None
+        for pattern, parts in _LOG_DATES:
+            match = pattern.match(line)
+            if match:
+                year, month, number = parts(match.groups())
+                parsed = _mk(year, month, number) if month else None
+                break
         if match and parsed:
             day, pending, dated = parsed, None, True
             line = line[match.end():]
@@ -995,20 +1009,155 @@ def _stamp(when: datetime) -> str:
     return f"{fmt_day(when.date())} {when:%H:%M}"
 
 
+# --------------------------------------------------------------------------- inspector report: tank volumes
+
+_N2 = r"-?\d{1,3}(?:,\d{3})*\.\d{2}"                                   # 16,995.66
+_STATED = re.compile(rf"(?<![\d.,]){_N2}(?![\d,])")
+_NMK_TANK = re.compile(r"^(\S+)\s+Gauge\b")                             # "200-3 Gauge HT Gauge BBLS ..."
+_NMK_ROW = re.compile(rf"^([OC])\s+\d{{1,2}}/\d{{1,2}}\b.*?({_N2})\s*$")  # "O 11/10 16:30 ... 187,076.51"
+_AMSPEC_TANK = re.compile(rf"^(\S+)" + rf"\s+({_N2})" * 6 + r"\s*$")    # tank, open TOV/water/GSV, close TOV/water/GSV
+_AMSPEC_TRANSFER = re.compile(r"(?m)^SHORE_TANK:\s*(\S+)\s+to\s+(\S+)\s*$")
+_ADDRESS_DOMAIN = re.compile(r"@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+
+
+def _gauged(text: str, ours: set):
+    """(tank, opening GSV, closing GSV, signed change) for each of our tanks, in the report layouts the
+    desk receives. The change is closing minus opening: negative when the tank delivered."""
+    lines = [line.strip() for line in text.split("\n")]
+    for i, line in enumerate(lines):
+        # NMK: a gauge table per tank, an "O" (open) and a "C" (close) row, each ending in its GSV
+        tank = _NMK_TANK.match(line)
+        if tank and tank.group(1) in ours:
+            rows = {}
+            for following in lines[i + 1:i + 4]:
+                row = _NMK_ROW.match(following)
+                if row:
+                    rows.setdefault(row.group(1), _num(row.group(2)))
+            if len(rows) == 2:
+                yield tank.group(1), rows["O"], rows["C"], rows["C"] - rows["O"]
+            continue
+        # AmSpec: one line per tank
+        tank = _AMSPEC_TANK.match(line)
+        if tank and tank.group(1) in ours:
+            opened, closed = _num(tank.group(4)), _num(tank.group(7))
+            yield tank.group(1), opened, closed, closed - opened
+            continue
+        # Camin: a block of cells per tank; open / close values come in pairs, and the block ends with the
+        # tank's GSV after any line adjustment ("Adj: GSV")
+        if line == "Tank:" and i + 1 < len(lines) and lines[i + 1] in ours:
+            block = []
+            for following in lines[i + 2:]:
+                if following == "Tank:" or re.match(r"Page \d+ of \d+", following):
+                    break
+                block.append(following)
+            values = [_num(cell) for cell in block if re.fullmatch(_N2, cell)]
+            have = {round(v, 2) for v in values}
+            big = [v for v in values if v >= 100]
+            pair = next(((a, b) for a, b in zip(big, big[1:]) if a != b and round(abs(a - b), 2) in have), None)
+            adjusted = (next((_num(cell) for cell in block[block.index("Adj:") + 1:] if re.fullmatch(_N2, cell)), None)
+                        if "Adj:" in block else None)
+            if pair and adjusted and 0.9 * abs(pair[0] - pair[1]) <= adjusted <= 1.02 * abs(pair[0] - pair[1]):
+                yield lines[i + 1], pair[0], pair[1], adjusted if pair[1] > pair[0] else -adjusted
+
+
+def tank_volumes(text: str, tank_ids) -> dict[str, float]:
+    """Our tank -> barrels it received (+) or delivered (−), GSV at 60 °F, from an inspector's report.
+
+    Only figures the report itself states are used: a change worked out from the opening and closing
+    gauges counts only when the same number is printed in the report."""
+    ours = set(tank_ids)
+    stated = {round(abs(_num(x)), 2) for x in _STATED.findall(text or "")}
+    found: dict[str, list] = {}
+    for tank, opened, closed, change in _gauged(text or "", ours):
+        if abs(change) >= 1 and round(abs(change), 2) in stated:
+            found.setdefault(tank, []).append((opened, closed, change))
+    out = {}
+    for tank, entries in found.items():
+        kept = []
+        for entry in sorted(entries, key=lambda e: -abs(e[2])):
+            # a gauge taken part-way (after the transfer, before the line strip) shares the opening or
+            # the closing gauge of the whole operation and is already counted in it
+            if not any(abs(entry[0] - k[0]) < 0.02 or abs(entry[1] - k[1]) < 0.02 for k in kept):
+                kept.append(entry)
+        out[tank] = round(sum(e[2] for e in kept), 2)
+    # AmSpec tank-to-tank transfer: the summary's Delivered / Received figures fill in a tank whose line was not read
+    transfer = _AMSPEC_TRANSFER.search(text or "")
+    if transfer:
+        for tank, label, sign in ((transfer.group(1), "Delivered", -1), (transfer.group(2), "Received", 1)):
+            figure = re.search(rf"(?m)^{label}:\s*({_N2})\s*$", text)
+            if tank in ours and tank not in out and figure and _num(figure.group(1)) >= 1:
+                out[tank] = sign * _num(figure.group(1))
+    return out
+
+
+def inspector_in_text(text: str):
+    """(tracker inspector code, display name) from the email addresses printed in a report."""
+    counts: dict[tuple, int] = {}
+    for found in _ADDRESS_DOMAIN.findall(text or ""):
+        company = inspector_company(found.lower())
+        if company:
+            counts[company] = counts.get(company, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def _volume_changes(ds, m: dict, volumes: dict, final: bool, p: Proposal) -> None:
+    """Actual barrels per tank from the report, against what the movement carries."""
+    legs = ds.legs.get(m["id"], [])
+    for tank, bbl in volumes.items():
+        leg = next((x for x in legs if x["tank_id"] == tank), None)
+        if leg is None:
+            p.changes.append(Change(f"vol.{tank}", f"Tank {tank}", "not allocated", f"actual {fmt_bbl(bbl, True)}",
+                                    checked=final,
+                                    ops=[("leg_insert", {"tank_id": tank, "actual_bbl": bbl,
+                                                         "notes": "From the inspector's report"})]))
+        elif leg["actual_bbl"] is None:
+            planned = leg["planned_bbl"]
+            flipped = bool(planned) and (planned > 0) != (bbl > 0)
+            if flipped:
+                p.notes.append(f"Tank {tank} is planned {fmt_bbl(planned, True)} but the report shows "
+                               f"{fmt_bbl(bbl, True)} — the other direction. Left unticked; check it.")
+            p.changes.append(Change(f"vol.{tank}", f"Tank {tank} actual",
+                                    f"planned {fmt_bbl(planned, True)}" if planned is not None else "blank",
+                                    fmt_bbl(bbl, True), checked=final and not flipped,
+                                    ops=[("leg_update", leg["id"], {"actual_bbl": bbl})]))
+        elif abs(leg["actual_bbl"] - bbl) > 0.5:
+            p.changes.append(Change(f"vol.{tank}", f"Tank {tank} actual", f"actual {fmt_bbl(leg['actual_bbl'], True)}",
+                                    fmt_bbl(bbl, True), checked=False,
+                                    ops=[("leg_update", leg["id"], {"actual_bbl": bbl})]))
+            p.notes.append(f"Tank {tank} already has an actual that differs from the report; the report's figure is "
+                           "offered but left unticked.")
+    if not final:
+        p.notes.append("This is not a final report, so its volumes are left unticked.")
+    # Every tank leg has its shore actual once these are applied: that is what "Gauged" means.
+    if (final and volumes and m["stage"] in PRE_GAUGE_STAGES
+            and all(leg["actual_bbl"] is not None or leg["tank_id"] in volumes for leg in legs)):
+        p.changes.append(Change("report.stage", "Stage", m["stage"], "Gauged", ops=[("movement", {"stage": "Gauged"})]))
+
+
 def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
     tank_ids = [t["id"] for t in ds.tanks]
     span = operation_span(msg, tank_ids)
+    # The report itself: the PDF attached to the inspector's email, or the PDF dropped on its own.
+    report = msg.attachment_text() if msg.is_mail else msg.body
+    volumes = tank_volumes(report, tank_ids)
     guess = vault.guess_doc_type(msg.subject)
-    p = Proposal(kind="inspector", doc_type=guess if guess in (FINAL_REPORT, INSPECTOR_UPDATE) else INSPECTOR_UPDATE)
-    company = inspector_company(msg.sender_domain)
+    if guess not in (FINAL_REPORT, INSPECTOR_UPDATE):  # a report with gauged tank volumes is the final one
+        guess = FINAL_REPORT if volumes else INSPECTOR_UPDATE
+    p = Proposal(kind="inspector", doc_type=guess)
+    final = p.doc_type == FINAL_REPORT
+    company = inspector_company(msg.sender_domain) or inspector_in_text(report)
     p.fact("Inspector", company[1] if company else None)
-    p.fact("Report", "Final report" if p.doc_type == FINAL_REPORT else "Update")
+    p.fact("Report", "Final report" if final else "Update")
     if span.start:
         p.fact("Started", f"{_stamp(span.start)} — {span.start_text[:60]}")
     if span.end:
         p.fact("Completed", f"{_stamp(span.end)} — {span.end_text[:60]}")
     else:
-        p.notes.append("No completion time was found in this email, so the movement date is left alone.")
+        p.notes.append(f"No completion time was found in this {_noun(msg)}, so the movement date is left alone.")
+    for tank, bbl in volumes.items():
+        p.fact(f"Tank {tank}", f"{fmt_bbl(bbl, True)} — {'received' if bbl > 0 else 'delivered'}, shore tank GSV")
+    if final and not volumes and (report or "").strip():
+        p.notes.append("Tank volumes could not be read from this report's layout — enter the actuals by hand.")
 
     keys = vault.find_keys(msg.subject + "\n" + msg.body)
     index = vault.build_index(ds)
@@ -1019,19 +1168,36 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
                 scores.setdefault(mid, []).append({"t4": "T4 # ", "linkage": "Linkage ", "trade": "Trade # "}[kind] + value)
     keyed = [_candidate(ds.movements[mid], ", ".join(sorted(set(hits)))) for mid, hits in scores.items()]
 
-    # No reference number in the email (NMK quotes only its own file #): suggest movements around the
-    # operation dates that share the inspector, the location or the barge / vessel named in the email.
+    # No reference number in the email or report (NMK quotes only its own file #): suggest movements around
+    # the operation dates that move the same tanks, or share the inspector, the location or the barge / vessel.
     done = span.end.date() if span.end else (msg.sent.date() if msg.sent else today)
     began = span.start.date() if span.start else done
     head = (msg.subject + "\n" + re.split(r"(?m)^\s*From:", msg.body, maxsplit=1)[0]).upper()
     place = next((loc for pattern, loc in LOCATION_PATTERNS if re.search(pattern, head)), None)
-    numbers = set(re.findall(r"\b\d{3,5}\b", head))
+    # A PDF report is full of figures; only its file name is searched for barge numbers.
+    numbers = set(re.findall(r"\b\d{3,5}\b", head if msg.is_mail else msg.subject.upper()))
     nearby = []
+    by_tanks, by_volume = set(), set()
+    # movements whose actuals are already this report's volumes (typed in by hand, or read from it before)
+    carrying = {m["id"] for m in ds.movements.values() if volumes and all(
+        any(leg["tank_id"] == tank and leg["actual_bbl"] is not None and abs(leg["actual_bbl"] - bbl) <= 0.5
+            for leg in ds.legs.get(m["id"], [])) for tank, bbl in volumes.items())}
     for m in ds.movements.values():
         day = domain.parse_date(m["move_date"])
         if m["id"] in scores or not (began - timedelta(days=10) <= day <= done + timedelta(days=3)):
             continue
         rank, why = 0, []
+        legs = ds.legs.get(m["id"], [])
+        if volumes and all(any(leg["tank_id"] == tank and (domain.effective_bbl(leg) > 0) == (bbl > 0) for leg in legs)
+                           for tank, bbl in volumes.items()):
+            rank += 4
+            why.append(f"moves tank {' and '.join(volumes)} the same way")
+            by_tanks.add(m["id"])
+            if all(any(leg["tank_id"] == tank and abs(domain.effective_bbl(leg) - bbl) <= 0.10 * abs(bbl) for leg in legs)
+                   for tank, bbl in volumes.items()):
+                rank += 1
+                why.append("same volume")
+                by_volume.add(m["id"])
         transport = (m.get("transport") or "").upper()
         transport_numbers = set(re.findall(r"\b\d{3,5}\b", transport))
         name = re.sub(r"[^A-Z ]", "", transport).strip()
@@ -1040,7 +1206,7 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
             why.append("same barge / vessel numbers")
         elif m["movement_type"] == "VESSEL" and len(name) >= 5 and name != "TBN" and name in head:
             rank += 3
-            why.append("vessel is named in the email")
+            why.append(f"vessel is named in the {_noun(msg)}")
         if company and m.get("inspector") == company[0]:
             rank += 2
             why.append(f"{company[1]} job")
@@ -1050,7 +1216,9 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         if rank >= 2:
             nearby.append((-rank, abs((day - done).days), _candidate(m, _sentence(why))))
     nearby.sort(key=lambda item: item[:2])
-    p.candidates = keyed or [c for _, _, c in nearby[:5]]
+    p.candidates = keyed or (
+        [_candidate(ds.movements[mid], "Already carries this report's volumes") for mid in sorted(carrying)]
+        + [c for _, _, c in nearby if c["movement_id"] not in carrying])[:5]
 
     if isinstance(choice, int) and choice in ds.movements:
         p.mode, p.movement_id = "existing", choice
@@ -1058,9 +1226,25 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         p.mode, p.movement_id, p.reason = "existing", linked_id, "Filed on this movement"
     elif len(keyed) == 1:
         p.mode, p.movement_id, p.reason = "existing", keyed[0]["movement_id"], "Matched on " + keyed[0]["reason"]
+    elif not keyed and len(carrying) == 1:
+        (only,) = carrying
+        p.mode, p.movement_id = "existing", only
+        p.reason = f"{ds.movements[only]['move_code']} already carries this report's volumes"
+    elif not keyed and (len(by_volume) == 1 or len(by_tanks) == 1):
+        # no reference number in the report, but only one movement around these dates moves these tanks this way
+        (only,) = by_volume if len(by_volume) == 1 else by_tanks
+        best = next(c for _, _, c in nearby if c["movement_id"] == only)
+        p.mode, p.movement_id, p.reason = "existing", only, best["reason"]
     else:
         p.mode, p.reason = "choose", "Pick the movement this report is for"
 
+    if p.mode == "existing":
+        m = ds.movements[p.movement_id]
+        if volumes:
+            _volume_changes(ds, m, volumes, final, p)
+        if company and not m.get("inspector"):
+            p.changes.append(Change("report.inspector", "Inspector", "blank", company[0],
+                                    ops=[("movement", {"inspector": company[0]})]))
     if p.mode == "existing" and span.end:
         m = ds.movements[p.movement_id]
         day, done = domain.parse_date(m["move_date"]), span.end.date()
@@ -1076,6 +1260,13 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
                                     f"{fmt_day(done)} (completed {span.end:%H:%M})",
                                     ops=[("movement", {"move_date": done.isoformat()})]))
             p.notes.append("Only the movement date changes — tank balances follow it. The laycan / window stays as it is.")
+    if p.mode == "existing" and carrying and p.movement_id not in carrying:
+        # the same barrels must not land on two movements
+        for change in p.changes:
+            change.checked = False
+        codes = ", ".join(sorted(ds.movements[mid]["move_code"] for mid in carrying))
+        p.notes.insert(0, f"{codes} already carries this report's volumes as its actuals, so everything is left unticked "
+                          f"here — check the report belongs to {ds.movements[p.movement_id]['move_code']}.")
     return p
 
 
@@ -1109,14 +1300,15 @@ def detect(msg: Message, tank_ids=()) -> str:
         return "inspector"
     if t4_like:
         return "t4"
+    # A PDF on its own has no sender or subject line to go by: an inspector's report shows itself by its
+    # gauged tank volumes or its time log.
+    if not msg.is_mail and (tank_volumes(msg.body, tank_ids) or operation_span(msg, tank_ids).end):
+        return "inspector"
     labels = _recap_label_count(msg.body)
     if labels >= 3 and (_RECAP_SOFT_SUBJECT.search(subject) or re.search(r"(?i)\brecap\b", msg.body[:8000])):
         return "recap"
-    if not msg.is_mail:
-        if labels >= 4:
-            return "recap"
-        if operation_span(msg, tank_ids).end:
-            return "inspector"
+    if not msg.is_mail and labels >= 4:
+        return "recap"
     return "unknown"
 
 

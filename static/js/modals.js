@@ -59,55 +59,25 @@ export function confirmDialog(message, { okLabel = 'OK', danger = false } = {}) 
   });
 }
 
-// ---------------------------------------------------------------- new movement
-
-export function newMovementModal(onCreated) {
-  const m = state.meta;
-  const f = {
-    move_date: h('input', { type: 'date', value: m.today, required: true }),
-    movement_type: h('select', {}, options(m.movement_types, 'BARGE')),
-    location: h('select', {}, options(m.locations, 'BOSTCO')),
-    description: h('input', { type: 'text', placeholder: 'e.g. Valero to Centalion 45kb LSFO Nov 14-16' }),
-    is_potential: h('input', { type: 'checkbox' }),
-  };
-  const body = h('div', { class: 'form-grid' },
-    h('div', { class: 'f' }, h('label', {}, 'Date'), f.move_date),
-    h('div', { class: 'f' }, h('label', {}, 'Type'), f.movement_type),
-    h('div', { class: 'f' }, h('label', {}, 'Location'), f.location),
-    h('div', { class: 'f' }, h('label', {}, 'Potential'), h('div', {}, f.is_potential, ' not yet firm')),
-    h('div', { class: 'f span4' }, h('label', {}, 'Description'), f.description),
-  );
-  const create = async () => {
-    const created = await post('/movements', {
-      move_date: f.move_date.value,
-      movement_type: f.movement_type.value,
-      location: f.location.value,
-      description: f.description.value,
-      is_potential: f.is_potential.checked,
-    });
-    await refreshBoard();
-    onCreated?.(created);
-  };
-  body.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA') { e.preventDefault(); create().then(close); }
-  });
-  const close = openModal({
-    title: 'New Movement',
-    body,
-    actions: [{ label: 'Cancel' }, { label: 'Create & open', primary: true, run: create }],
-  });
-}
-
 // ---------------------------------------------------------------- help
 
 export function helpModal() {
   const key = (k, text) => h('div', { class: 'help-row' }, h('span', { class: 'keys' }, k.split(' ').map((x) => h('kbd', {}, x))), h('span', {}, text));
   const swatch = (cls, text) => h('div', { class: 'help-row' }, h('span', { class: `help-sw ${cls}` }), h('span', {}, text));
   openModal({
-    title: 'How to read the tracker',
+    title: 'How to use the tracker',
     wide: true,
     body: h('div', { class: 'help-grid' },
       h('div', {},
+        h('h4', {}, 'Editing the schedule'),
+        h('div', { class: 'help-text' }, 'It works like the spreadsheet: click a cell and type. ',
+          h('b', {}, 'Enter'), ' saves and moves down, ', h('b', {}, 'Tab'), ' saves and moves across, ', h('b', {}, 'Esc'), ' cancels. There is no Save button. ',
+          'In a tank column type the barrels, ', h('span', { class: 'mono' }, '+'), ' into the tank and ', h('span', { class: 'mono' }, '−'), ' out of it (',
+          h('span', { class: 'mono' }, '-45k'), ' works). A new volume is planned (yellow); press ', h('b', {}, 'A'), ' or ', h('b', {}, 'Mark actual'),
+          ' under the grid to turn it green. ', h('b', {}, 'Delete'), ' empties a cell and ', h('b', {}, 'Ctrl Z'), ' undoes your last change. ',
+          h('b', {}, '+ New Movement'), ' or ', h('b', {}, '+ Add row'), ' on a day adds a line; the ', h('b', {}, '›'), ' at the start of a row opens the movement ',
+          'for deal legs, incoterm, location, laycan, notes, documents and its checklist. ',
+          'A movement\'s deal legs are listed buys first; drag a leg up or down in the Deal cell to put them in your own order.'),
         h('h4', {}, 'Colours'),
         swatch('planned', 'Yellow — planned volume, or still to fill in (TBN, T4 #, linkage)'),
         swatch('actual', 'Green — actual volume recorded'),
@@ -121,34 +91,40 @@ export function helpModal() {
         h('div', { class: 'help-text' },
           h('b', {}, 'Booked'), ' deal logged → ', h('b', {}, 'Planned'), ' tank assigned → ', h('b', {}, 'Nominated'), ' transport, inspector and T4 in → ',
           h('b', {}, 'Gauged'), ' shore actuals entered → ', h('b', {}, 'Actualized'), ' linkage confirmed and the inspector\'s final report on file. ',
-          'Open a movement to see exactly what the next stage still needs.'),
-        h('h4', {}, 'Emails'),
-        h('div', { class: 'help-text' }, 'Save the email from Outlook (drag it to the desktop) and drop it on the board, or use ', h('b', {}, 'Read email…'), '. ',
+          'You set the stage yourself; when a row has everything the next stage needs, the tracker offers the step. ',
+          'Open a movement to see exactly what is still missing.'),
+        h('h4', {}, 'Emails and PDFs'),
+        h('div', { class: 'help-text' }, 'Save the email from Outlook (drag it to the desktop), or take the PDF itself, and drop it on the board — or use ', h('b', {}, 'Read email / PDF…'), '. ',
           'A deal recap opens a pre-filled Booked movement, or shows what differs from the one already scheduled. ',
           'A T4 nomination fills the T4 #, tank legs and inspector and moves the stage to Nominated. ',
-          'An inspector update or final report offers to move the movement to the day the transfer finished. ',
-          'Nothing changes until you confirm.'),
+          'An inspector update or final report offers to move the movement to the day the transfer finished; ',
+          'a final report PDF (NMK, AmSpec, Camin) also offers the gauged barrels for each tank as the actuals. ',
+          'A scanned PDF has no text and cannot be read. Nothing changes until you confirm.'),
         h('h4', {}, 'COAs'),
         h('div', { class: 'help-text' }, 'Drop each new certificate on the ', h('b', {}, 'COAs'), ' tab. The tank, sample date and specs are read from it for you to check, then the tab shows every tank\'s latest specs. ',
-          'Under each tank: how many days ago it was sampled, and whether product has gone into the tank since — green if not, amber with the barrels if so.'),
-        h('h4', {}, 'Editing'),
-        h('div', { class: 'help-text' }, 'Click a row to open it. Every field saves as soon as you leave it — there is no Save button. ',
-          'Double-click Transport, T4 # or Linkage on the board to edit in place. Numbers accept shorthand such as ', h('span', { class: 'mono' }, '45k'), '.')),
+          'Under each tank: how many days ago it was sampled, and whether product has gone into the tank since — green if not, amber with the barrels if so.')),
       h('div', {},
-        h('h4', {}, 'Keyboard'),
+        h('h4', {}, 'Keys in the schedule'),
+        key('↑ ↓ ← →', 'Move the cell cursor'),
+        key('Enter', 'Edit the cell; again to save and move down'),
+        key('Tab', 'Save and move across'),
+        key('Alt Enter', 'New line inside Movement'),
+        key('Esc', 'Cancel; close the panel; clear the cursor'),
+        key('Delete', 'Empty the cell'),
+        key('A', 'Tank cell: planned ↔ actual'),
+        key('Ctrl Enter', 'Tank cell: save as actual'),
+        key('Ctrl Z', 'Undo your last change'),
+        h('h4', {}, 'Shortcuts (when no cell is selected)'),
+        key('N', 'New row'),
         key('/', 'Search'),
-        key('N', 'New movement'),
-        key('↑ ↓', 'Move between rows (also J / K)'),
-        key('Enter', 'Open the selected row'),
-        key('Esc', 'Close the panel or dialog'),
-        key('A', 'Show only movements that need action'),
         key('T', 'Jump to today'),
+        key('A', 'Show only movements that need action'),
         key('1 2 3 4', 'Switch between the four views'),
-        key('Ctrl S', 'Back up to OneDrive now'),
         key('?', 'This help'),
+        key('Ctrl S', 'Back up to OneDrive now (always)'),
         h('h4', {}, 'Backups'),
         h('div', { class: 'help-text' }, 'The database lives on this PC. A copy goes to OneDrive about a minute after your last edit and when you close the window; ',
-          'the pill in the top bar shows the last successful backup.'),
+          'the status in the top bar shows the last successful backup, and clicking it backs up straight away.'),
         h('h4', {}, 'Two operators'),
         h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open the tracker from their own PC with a passcode. ',
           'Their changes appear here within a few seconds and the row flashes blue; an open movement shows who changed it last. ',
@@ -331,6 +307,12 @@ export async function settingsModal() {
   // A tracker that has not been restarted since sharing was added does not know these settings yet.
   const share = s.host_addresses ? sharingSection(s) : null;
   const reasons = s.restart_reasons || (s.restart_required ? ['use the new database path'] : []);
+  let closeSettings = null;
+  const restoreBtn = h('button', {
+    class: 'btn',
+    title: 'Replace the local database with an earlier backup from OneDrive (saves a PreRestore safety copy first)',
+    onclick: () => { closeSettings?.(); restoreModal().catch((e) => toast(e.message, { kind: 'error' })); },
+  }, 'Restore from Cloud Backup…');
   const body = h('div', {},
     reasons.length
       ? h('div', { class: 'note warn' }, h('b', {}, `Restart needed to ${reasons.join(' and ')}: `), `${restartHow(s)}.`,
@@ -342,12 +324,13 @@ export async function settingsModal() {
         h('span', { class: 'small muted' }, 'Auto-detected: ', s.detected_cloud_root)),
       h('div', { class: 'f' }, h('label', {}, 'Auto-backup after idle (s)'), f.backup_debounce_s),
       h('div', { class: 'f' }, h('label', {}, 'Keep daily backups (days)'), f.backup_retention_days),
-      h('div', { class: 'f span2' }, h('label', {}, 'Track open paperwork from'), f.paperwork_since),
+      h('div', { class: 'f' }, h('label', {}, 'Track open paperwork from'), f.paperwork_since),
+      h('div', { class: 'f', style: { justifyContent: 'flex-end' } }, restoreBtn),
     ),
     tanks.el,
     share?.el,
     h('div', { class: 'small muted', style: { marginTop: '10px' } }, 'Settings file: ', s.app_home, '\\settings.json'));
-  openModal({
+  closeSettings = openModal({
     title: 'Settings',
     body,
     wide: true,

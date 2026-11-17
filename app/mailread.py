@@ -1,8 +1,9 @@
 """Read the files the desk actually receives: Outlook .msg, .eml, and loose PDF / text files.
 
 Everything is read-only. A file becomes a Message: subject, sender, sent time, plain-text body and the
-text of any PDF / text attachments. Tables come out as one cell per line, which is what the parsers in
-intake.py expect.
+text of any PDF / text attachments. A PDF on its own (an inspection report, a broker's confirmation) becomes
+a Message whose body is the PDF's text and whose subject is the file name. Tables come out as one cell per
+line, which is what the parsers in intake.py expect.
 """
 from __future__ import annotations
 
@@ -60,19 +61,37 @@ def tidy(text: str) -> str:
     return "\n".join(out).strip()[:MAX_TEXT]
 
 
+def _pdf_pages(data: bytes) -> list[str]:
+    """The text of each page. Raises when the file cannot be opened."""
+    from pypdf import PdfReader
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reader = PdfReader(io.BytesIO(data))
+        if reader.is_encrypted and not reader.decrypt(""):
+            raise Unreadable("The PDF is password-protected, so it cannot be read.")
+        return [page.extract_text() or "" for page in reader.pages[:MAX_PDF_PAGES]]
+
+
 def pdf_text(data: bytes) -> str:
+    """Text of a PDF attached to an email; empty when it cannot be read."""
     try:
-        from pypdf import PdfReader
-    except ImportError:
-        return ""
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            reader = PdfReader(io.BytesIO(data))
-            pages = [page.extract_text() or "" for page in reader.pages[:MAX_PDF_PAGES]]
+        return tidy("\n".join(_pdf_pages(data)))
     except Exception:  # noqa: BLE001 - a damaged attachment must not stop the email from being read
         return ""
-    return tidy("\n".join(pages))
+
+
+def _read_pdf(path: Path) -> "Message":
+    """A PDF on its own (an inspection report, a broker's confirmation): its text is the message body."""
+    try:
+        import pypdf  # noqa: F401
+    except ImportError:
+        raise Unreadable("Reading PDF files needs the 'pypdf' package. "
+                         "Run: .venv\\Scripts\\python.exe -m pip install -r requirements.txt") from None
+    pages = _pdf_pages(path.read_bytes())
+    text = tidy("\n".join(pages))
+    if not text:
+        raise Unreadable(f"{path.name} is a scan (pictures of the pages, with no text in them), so it cannot be read.")
+    return Message(subject=path.stem, body=text, is_mail=False, pages=len(pages))
 
 
 @dataclass
@@ -107,6 +126,7 @@ class Message:
     body: str = ""
     attachments: list[Attachment] = field(default_factory=list)
     is_mail: bool = True  # False for a loose PDF or text file
+    pages: int | None = None  # pages read, for a loose PDF
 
     @property
     def sender_domain(self) -> str:
@@ -260,7 +280,7 @@ def read(path) -> Message | None:
         if suffix == ".eml":
             return _read_eml(path)
         if suffix == ".pdf":
-            return Message(subject=path.stem, body=pdf_text(path.read_bytes()), is_mail=False)
+            return _read_pdf(path)
         return Message(subject=path.stem, body=tidy(_decode(path.read_bytes())), is_mail=False)
     except Unreadable:
         raise

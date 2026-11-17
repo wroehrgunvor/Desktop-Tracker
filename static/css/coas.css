@@ -1,42 +1,70 @@
-/* COAs tab: drop a certificate, each tank's current specs, and every certificate on file. */
+/* COAs tab: compact drop bar, striped/bordered tank spec matrix, and scannable certificate list. */
 
 #view-coas .panel { flex: 0 0 auto; }
 #view-coas .nowrap { white-space: nowrap; }
 
-.coa-drop { padding: 16px 14px; background: var(--panel); }
+.coa-drop {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 6px 12px; text-align: left; background: var(--panel); flex: 0 0 auto;
+}
+.coa-drop-text { font-size: 13px; color: var(--text); }
 /* A file dragged anywhere over the tab lights the dropzone: the whole tab takes it. */
 #view-coas.over .coa-drop { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 
 /* ---- tank specs: one column per tank, one row per spec */
 #view-coas .scroll { overflow-x: auto; }
-table.coa-matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13.5px; table-layout: fixed; min-width: 980px; }
-table.coa-matrix th, table.coa-matrix td { padding: 5px 10px; border-bottom: 1px solid var(--line-soft); }
-table.coa-matrix th.coa-spec { text-align: left; font-weight: 600; width: 168px; color: #333b46; white-space: nowrap; }
-table.coa-matrix th.coa-tank, table.coa-matrix td { border-left: 1px solid var(--line-soft); }
-table.coa-matrix thead th { vertical-align: top; border-bottom: 1px solid var(--line); background: #f7f8fa; }
-table.coa-matrix th.coa-tank { text-align: right; font-weight: 400; padding-top: 8px; padding-bottom: 9px; }
-table.coa-matrix th.coa-tank > div { margin-bottom: 4px; }
-table.coa-matrix th.coa-tank > div:last-child { margin-bottom: 0; }
-.coa-tank-name { font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
-.coa-date { font-weight: 700; }
-.coa-age { font-size: 12.5px; color: var(--muted); }
-.coa-none { color: var(--muted); font-style: italic; padding: 6px 0; }
-table.coa-matrix th.coa-tank .pill { white-space: normal; text-align: right; line-height: 1.25; padding: 2px 9px; cursor: help; }
-.coa-actions { display: flex; gap: 5px; justify-content: flex-end; margin-top: 6px; }
+table.coa-matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; table-layout: fixed; min-width: 980px; }
+table.coa-matrix th, table.coa-matrix td { padding: 4px 9px; border-bottom: 1px solid var(--line-soft); }
+table.coa-matrix th.coa-spec {
+  position: sticky; left: 0; z-index: 1; background: #fff;
+  text-align: left; font-weight: 500; width: 168px; color: #3a4350; white-space: nowrap;
+  border-right: 2px solid #9aa5b4;
+}
+table.coa-matrix th.coa-spec.core { font-weight: 700; color: #15191f; }
+table.coa-matrix thead th { vertical-align: top; border-bottom: 1px solid #b9c2ce; background: #f4f6f9; }
+table.coa-matrix thead th.coa-spec.corner { z-index: 3; vertical-align: bottom; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+table.coa-matrix th.coa-tank, table.coa-matrix td { border-left: 1px solid var(--line); }
+table.coa-matrix th.coa-tank { text-align: left; font-weight: 400; padding: 6px 9px 7px; }
+table.coa-matrix th.coa-tank.coa-grade-LSFO { border-top: 3px solid var(--c-lsfo); background: #fdfaf0; }
+table.coa-matrix th.coa-tank.coa-grade-HSFO { border-top: 3px solid var(--c-hsfo); background: #f1f9fd; }
+table.coa-matrix th.coa-tank.none { background: #f2f4f7; }
+
+.coa-tank-top { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
+.coa-tank-name { font-size: 14.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; }
+.coa-actions { margin-left: auto; display: inline-flex; gap: 4px; }
+.coa-meta { font-size: 12px; line-height: 1.3; margin-bottom: 3px; }
+.coa-date { font-weight: 700; color: var(--text); }
+.coa-age { color: var(--muted); }
+.coa-fresh-row .pill { font-size: 11px; padding: 1px 7px; cursor: help; }
+.coa-none { color: #788290; font-style: italic; font-size: 12px; padding: 2px 0; }
+
 table.coa-matrix td { font-variant-numeric: tabular-nums; }
-table.coa-matrix td .unit { color: var(--muted); font-size: 11.5px; }
-table.coa-matrix td.none { background: #fafbfc; }
-table.coa-matrix tbody tr:hover th, table.coa-matrix tbody tr:hover td { background: #f3f7fc; }
+table.coa-matrix td.val-cell .val { font-weight: 600; color: #15191f; }
+table.coa-matrix td .unit { color: var(--muted); font-size: 11px; }
+table.coa-matrix td.empty-spec { color: #9aa5b4; }
+table.coa-matrix td.none { background: #f3f5f8; }
+table.coa-matrix tbody tr:nth-child(even) th.coa-spec,
+table.coa-matrix tbody tr:nth-child(even) td:not(.none) { background: #f8fafc; }
+table.coa-matrix tbody tr:hover th.coa-spec,
+table.coa-matrix tbody tr:hover td { background: #eaf2fc; }
 table.coa-matrix tbody tr:last-child th, table.coa-matrix tbody tr:last-child td { border-bottom: 0; }
 
 /* ---- files with no specs yet, and the full list */
-.coa-waiting { padding: 4px 12px 6px; }
+.coa-waiting { padding: 4px 10px 6px; }
 .coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 46%; }
 .coa-waiting .doc-row .btn.primary { margin-left: auto; }
 .coa-current { margin-left: 3px; }
 table.coa-list td { vertical-align: middle; }
-table.coa-list td.coa-file { max-width: 280px; }
-table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.coa-list td.coa-file { max-width: 240px; }
+table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.coa-spec-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+.spec-chip {
+  display: inline-flex; align-items: baseline; gap: 3px;
+  background: #f2f5f9; border: 1px solid #d8dee6; border-radius: 4px;
+  padding: 1px 6px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.spec-chip .k { color: var(--muted); font-size: 11px; }
+.spec-chip.more { background: transparent; border-style: dashed; color: var(--muted); }
 
 /* ---- the review dialog */
 .coa-dialog .coa-file-line { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }

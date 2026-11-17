@@ -335,10 +335,31 @@ class SharingTest(unittest.TestCase):
         self.assertEqual(db.pending_upgrades(conn), [])
         row = conn.execute("SELECT move_code, updated_by FROM movements").fetchone()
         self.assertEqual((row["move_code"], row["updated_by"]), ("FO-2611-001", None))
-        self.assertEqual(db.get_meta(conn, "schema_version"), "3")
+        self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
         conn.close()
-        copies = list((self.tmp / "PreUpgrade").glob("schema2_before_schema3_*.db"))
+        copies = list((self.tmp / "PreUpgrade").glob(f"schema2_before_schema{db.SCHEMA_VERSION}_*.db"))
         self.assertEqual(len(copies), 1)  # the pre-upgrade copy sits next to the database, on local disk
+
+    def test_5b_schema_upgrade_adds_deal_leg_order(self):
+        path = self.tmp / "schema3.db"
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        db.init_db(conn)
+        conn.execute("INSERT INTO movements (id, move_code, move_date, movement_type, location) "
+                     "VALUES (1, 'FO-2611-001', '2026-11-05', 'BARGE', 'BOSTCO')")
+        conn.execute("INSERT INTO deal_legs (movement_id, side, counterparty) VALUES (1, 'SELL', 'Buyer Co'), (1, 'BUY', 'Seller Co')")
+        conn.commit()
+        conn.execute("ALTER TABLE deal_legs DROP COLUMN sort_order")  # as schema 3 left it
+        conn.commit()
+        self.assertEqual(db.pending_upgrades(conn), ["deal_order"])
+        db.init_db(conn)
+        self.assertEqual(db.pending_upgrades(conn), [])
+        self.assertEqual([(r["side"], r["counterparty"], r["sort_order"]) for r in conn.execute("SELECT * FROM deal_legs ORDER BY id")],
+                         [("SELL", "Buyer Co", None), ("BUY", "Seller Co", None)])
+        from app import domain
+        self.assertEqual([d["side"] for d in domain.load(conn).deals[1]], ["BUY", "SELL"])  # nothing dragged: buys first
+        conn.close()
+        self.assertEqual(len(list((self.tmp / "PreUpgrade").glob(f"schema3_before_schema{db.SCHEMA_VERSION}_*.db"))), 1)
 
 
 class FakeWindow:

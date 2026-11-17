@@ -677,6 +677,27 @@ def update_deal(deal_id: int, payload: dict = Body(...)):
         return movement_detail(conn, row["movement_id"])
 
 
+@app.post("/api/movements/{movement_id}/deals/order")
+def order_deals(movement_id: int, payload: dict = Body(...)):
+    """Deal legs dragged into a new order. Dragging them back to buys-then-sells returns the movement to automatic."""
+    try:
+        order = [int(x) for x in payload.get("order") or []]
+    except (TypeError, ValueError):
+        raise HTTPException(422, "'order' must be a list of deal leg ids") from None
+    with db.session() as conn:
+        with _writing(conn):
+            _movement_or_404(conn, movement_id)
+            automatic = [r["id"] for r in conn.execute(
+                f"SELECT id FROM deal_legs WHERE movement_id = ? ORDER BY {domain.DEAL_AUTO_ORDER}", (movement_id,))]
+            if sorted(order) != sorted(automatic):
+                raise HTTPException(409, "The deal legs on this movement have changed. Look again, then reorder.")
+            for position, deal_id in enumerate(order):
+                conn.execute("UPDATE deal_legs SET sort_order = ? WHERE id = ?",
+                             (None if order == automatic else position, deal_id))
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
 @app.delete("/api/deals/{deal_id}")
 def delete_deal(deal_id: int):
     with db.session() as conn:
@@ -1261,6 +1282,7 @@ def read_document(doc_id: int, movement_id: str | None = None, kind: str | None 
             "sent": message.sent.isoformat(timespec="minutes") if message.sent else None,
             "attachments": [a.name for a in message.attachments],
             "is_mail": message.is_mail,
+            "pages": message.pages,
         },
         "facts": p.facts,
         "doc_type": doc_type,

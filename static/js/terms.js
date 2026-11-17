@@ -1,9 +1,10 @@
 import { get, post, put, del, upload } from './api.js';
-import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtDate, fmtDay, options, toast } from './util.js';
+import { state, on, refreshBoard, movementById } from './state.js';
+import { h, fmtNum, fmtDate, fmtDay, daysBetween, options, toast } from './util.js';
 import { confirmDialog } from './modals.js';
 import { openDoc, wireDrop, summarizeUpload } from './drawer.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
+import { typeChip, gradeWord } from './colorkey.js';
 
 const root = () => document.getElementById('view-terms');
 let els = null;
@@ -16,9 +17,10 @@ export function initTerms() {
     paperwork: h('div', { class: 'panel' }),
     dropzone: h('div', { class: 'panel' }),
   };
-  root().append(h('div', { class: 'terms-layout' },
+  els.layout = h('div', { class: 'terms-layout' },
     h('div', { class: 'col' }, els.terms, els.paperwork),
-    h('div', { class: 'col' }, els.dropzone)));
+    h('div', { class: 'col' }, els.dropzone));
+  root().append(els.layout);
   on('board', () => { if (state.view === 'terms') showTerms(); });
 }
 
@@ -60,7 +62,7 @@ function renderTerms(terms) {
         h('span', { class: `side side-${t.side}` }, t.side),
         h('b', {}, t.counterparty || '—')),
       h('td', { class: 'mono small' }, t.term_stem),
-      h('td', {}, t.grade || ''),
+      h('td', {}, gradeWord(t.grade) || ''),
       h('td', { class: 'num' }, t.lifting_count,
         t.missing_numbers.length ? h('div', { class: 'small muted', title: 'Lifting numbers below the latest that are not in the tracker — usually liftings from before the tracker started' }, `not in tracker: #${ranges(t.missing_numbers)}`) : null),
       h('td', {}, t.latest_lifting_no == null ? '' : h('b', {}, `#${t.latest_lifting_no}`), ' ', h('span', { class: 'muted' }, fmtDate(t.last_date, true))),
@@ -90,16 +92,28 @@ function renderTerms(terms) {
 }
 
 function renderPaperwork(items) {
+  const today = state.board?.today || state.meta.today;
   els.paperwork.replaceChildren(
-    h('h3', {}, `Paperwork to chase (${items.length})`, h('span', { class: 'small muted' }, 'movements already past their date with something missing · click to open')),
+    h('h3', {}, `Paperwork to chase (${items.length})`, h('span', { class: 'small muted' }, 'past-date movements with open items · click to open')),
     h('div', { class: 'scroll' }, items.length
-      ? h('table', { class: 'grid' },
-          h('thead', {}, h('tr', {}, ['Date', 'Movement', 'Stage', 'Still missing'].map((x) => h('th', {}, x)))),
-          h('tbody', {}, items.map((p) => h('tr', { onclick: () => openMovement(p.movement_id) },
-            h('td', { class: 'date-cell' }, fmtDay(p.move_date)),
-            h('td', { class: 'desc' }, (p.description || p.move_code).split('\n')[0]),
-            h('td', {}, h('span', { class: `pill stage stage-${p.stage}` }, p.stage)),
-            h('td', {}, p.missing.map((m) => h('span', { class: 'chip' }, m)))))))
+      ? h('table', { class: 'grid paperwork-grid' },
+          h('thead', {}, h('tr', {}, ['Date / Age', 'Movement', 'Counterparty / Transport', 'Stage', 'Still missing'].map((x) => h('th', {}, x)))),
+          h('tbody', {}, items.map((p) => {
+            const m = movementById(p.movement_id);
+            const age = daysBetween(p.move_date, today);
+            const cps = [...new Set((m?.deals || []).map((d) => d.counterparty).filter(Boolean))].join(', ');
+            return h('tr', { onclick: () => openMovement(p.movement_id) },
+              h('td', { class: 'date-cell' },
+                fmtDay(p.move_date),
+                age > 0 ? h('span', { class: `age-badge ${age >= 14 ? 'warn' : ''}`, title: `${age} day${age > 1 ? 's' : ''} past movement date` }, `${age}d`) : null),
+              h('td', { class: 'desc' }, (p.description || p.move_code).split('\n')[0]),
+              h('td', { class: 'pw-ctx' },
+                cps ? h('span', { class: 'pw-cp' }, cps) : null,
+                typeChip(p.movement_type),
+                m?.transport ? h('span', { class: 'muted small' }, m.transport) : null),
+              h('td', {}, h('span', { class: `pill stage stage-${p.stage}` }, p.stage)),
+              h('td', {}, p.missing.map((x) => h('span', { class: 'chip' }, x))));
+          })))
       : h('div', { class: 'empty' }, '✓ All caught up. (Tracking starts from the date set in Settings.)')));
 }
 
@@ -109,11 +123,12 @@ function movementOptions() {
 }
 
 function renderDropzone(docs) {
+  els.layout?.classList.toggle('drop-empty', !docs.length);
   const fileInput = h('input', { type: 'file', multiple: true, class: 'hidden', onchange: (e) => doUpload([...e.target.files]) });
-  const zone = h('div', { class: 'dropzone big', onclick: () => fileInput.click() },
-    h('div', {}, h('b', {}, 'Unassigned Dropzone')),
-    h('div', { class: 'small' }, 'Drop PDFs, spreadsheets, .msg / .eml here. Files go to ', h('span', { class: 'mono' }, 'Documents\\_Unassigned'), ' until linked.'),
-    h('div', { class: 'small' }, 'Deal recaps, T4 nominations and inspector reports are read and offered for review straight away.'));
+  const zone = h('div', { class: `dropzone ${docs.length ? '' : 'slim-empty'}`, onclick: () => fileInput.click() },
+    h('div', {}, h('b', {}, 'Drop files here')),
+    h('div', { class: 'small' }, 'PDF, .msg / .eml, spreadsheet — click to browse.'),
+    h('div', { class: 'small' }, 'Recaps, T4 noms & reports open for review; others stay here until linked.'));
   wireDrop(zone, doUpload);
   const movOpts = movementOptions();
   const list = docs.map((d) => {
@@ -125,7 +140,7 @@ function renderDropzone(docs) {
         }, options(state.meta.doc_types, d.doc_type)),
         h('span', { class: 'fname', title: d.rel_path }, d.filename),
         canRead(d.filename)
-          ? h('button', { class: 'btn xs', title: 'Read this email: find its movement and what it would change', onclick: () => readDocument(d.id) }, 'Read')
+          ? h('button', { class: 'btn xs', title: 'Read this email or PDF: find its movement and what it would change', onclick: () => readDocument(d.id) }, 'Read')
           : null,
         h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
         h('button', {
@@ -144,12 +159,11 @@ function renderDropzone(docs) {
       match ? renderMatch(match) : null);
   });
   els.dropzone.replaceChildren(
-    h('h3', {}, `Unassigned documents (${docs.length})`,
-      h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
-        matches?.some((m) => m.candidates.length) ? h('button', { class: 'btn xs', onclick: applyAllMatches }, 'Link all best matches') : null,
-        h('button', { class: 'btn xs primary', onclick: runAutoMatch, disabled: !docs.length }, 'Auto-Match'))),
-    h('div', { class: 'scroll', style: { padding: '8px 10px' } }, zone, fileInput,
-      docs.length ? list : h('div', { class: 'empty' }, 'Dropzone is empty.')));
+    h('h3', {}, `Unassigned (${docs.length})`,
+      docs.length ? h('div', { style: { marginLeft: 'auto', display: 'flex', gap: '6px' } },
+        matches?.some((m) => m.candidates.length) ? h('button', { class: 'btn xs', onclick: applyAllMatches }, 'Link best') : null,
+        h('button', { class: 'btn xs primary', onclick: runAutoMatch }, 'Auto-Match')) : null),
+    h('div', { class: 'scroll', style: { padding: '8px 10px' } }, zone, fileInput, docs.length ? list : null));
 }
 
 function renderMatch(match) {

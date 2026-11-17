@@ -1,5 +1,5 @@
-// Reading emails into the schedule: deal recaps, T4 nominations and inspector reports.
-// The server works out what an email says and what it would change; nothing is written until the
+// Reading emails and PDFs into the schedule: deal recaps, T4 nominations and inspector reports.
+// The server works out what the file says and what it would change; nothing is written until the
 // user confirms in the review dialog below.
 import { get, post } from './api.js';
 import { state, refreshBoard } from './state.js';
@@ -11,8 +11,8 @@ const READABLE = /\.(msg|eml|pdf|txt)$/i;
 export const canRead = (filename) => READABLE.test(filename || '');
 
 /**
- * After an upload: read each email and, where it has something to say about the schedule, ask what
- * to apply. Dialogs open one after another. Returns how many files were reviewed.
+ * After an upload: read each email or PDF and, where it has something to say about the schedule, ask
+ * what to apply. Dialogs open one after another. Returns how many files were reviewed.
  */
 export async function readUploaded(results, { quiet = true } = {}) {
   let reviewed = 0;
@@ -125,7 +125,7 @@ function reviewDialog(docId, first) {
         const r = await post(`/documents/${docId}/apply`, payload);
         toast(r.created ? `Created ${r.move_code} from the recap — check it over`
           : r.applied.length ? `${r.move_code} updated: ${r.applied.join(', ')}`
-          : `Email filed on ${r.move_code}`);
+          : `${p.mail.is_mail ? 'Email' : 'Document'} filed on ${r.move_code}`);
         await refreshBoard();
         close();
         document.dispatchEvent(new CustomEvent('open-movement', { detail: r.movement_id }));
@@ -140,6 +140,7 @@ function reviewDialog(docId, first) {
       const mode = p.target.mode;
       const meta = state.meta;
       const mail = p.mail;
+      const noun = mail.is_mail ? 'email' : 'document'; // a PDF dropped on its own is not an email
       const kindSel = h('select', {}, options(p.kinds, p.kind, p.kind === 'unknown' ? { blank: true, blankLabel: 'not recognised' } : {}));
       kindSel.addEventListener('change', () => { if (kindSel.value) reload(choiceOf(p), kindSel.value); });
       const typeSel = h('select', {}, options(meta.doc_types, docType));
@@ -148,7 +149,7 @@ function reviewDialog(docId, first) {
       const facts = p.facts.length
         ? h('table', { class: 'sub intake-facts' }, h('tbody', {}, p.facts.map((f) =>
             h('tr', {}, h('th', {}, f.label), h('td', {}, f.value)))))
-        : h('div', { class: 'muted small' }, 'Nothing was read from this email.');
+        : h('div', { class: 'muted small' }, `Nothing was read from this ${noun}.`);
 
       const filedHere = mode === 'existing' && p.document.movement_id === p.target.movement_id;
       const target = h('div', { class: 'intake-target' },
@@ -156,7 +157,7 @@ function reviewDialog(docId, first) {
         movementSelect(p, choiceOf(p), (v) => reload(v, p.kind)),
         p.target.reason ? h('div', { class: 'small muted' }, p.target.reason) : null,
         mode === 'existing' ? h('div', { class: 'small muted' },
-          filedHere ? 'This email is already filed on this movement.' : 'The email will be filed on this movement.') : null);
+          filedHere ? `This ${noun} is already filed on this movement.` : `The ${noun} will be filed on this movement.`) : null);
 
       let newForm = null;
       if (mode === 'new') {
@@ -193,11 +194,12 @@ function reviewDialog(docId, first) {
           h('div', { class: 'subject' }, mail.subject || p.document.filename),
           h('div', { class: 'small muted' },
             [mail.from, mail.sent ? fmtDateTime(mail.sent) : null,
-              mail.attachments.length ? `${mail.attachments.length} attachment${mail.attachments.length > 1 ? 's' : ''} read` : null]
+              mail.attachments.length ? `${mail.attachments.length} attachment${mail.attachments.length > 1 ? 's' : ''} read` : null,
+              mail.pages ? `PDF · ${mail.pages} page${mail.pages > 1 ? 's' : ''} read` : null]
               .filter(Boolean).join(' · '))),
         h('div', { class: 'intake-cols' },
           h('div', {},
-            h('div', { class: 'intake-h' }, 'What the email says'),
+            h('div', { class: 'intake-h' }, `What the ${noun} says`),
             facts),
           h('div', {},
             h('div', { class: 'form-grid two' },
@@ -227,7 +229,8 @@ function reviewDialog(docId, first) {
 
     adopt(first, false);
     const close = openModal({
-      title: p.kind === 'recap' ? 'Deal recap' : p.kind === 't4' ? 'T4 nomination' : p.kind === 'inspector' ? 'Inspector report' : 'Read email',
+      title: p.kind === 'recap' ? 'Deal recap' : p.kind === 't4' ? 'T4 nomination' : p.kind === 'inspector' ? 'Inspector report'
+        : p.mail.is_mail ? 'Read email' : 'Read document',
       body, wide: true, actions: [], onClose: resolve,
     });
     render();

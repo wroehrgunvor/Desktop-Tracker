@@ -116,11 +116,11 @@ function renderPill(others) {
   if (!pill) return;
   const s = state.session;
   const names = others.map((o) => o.name || (o.is_host ? s.host_user || 'Host' : 'Someone'));
-  const here = names.length ? `${names.join(', ')} online` : s.is_host ? 'no one else online' : null;
+  const here = names.length ? `${names.join(', ')} online` : null;
   pill.className = `pill share-pill ${names.length ? 'ok' : ''}`;
-  pill.textContent = s.is_host ? `Shared · ${here}` : [`${s.name}`, here].filter(Boolean).join(' · ');
+  pill.textContent = s.is_host ? (here ? `Shared · ${here}` : 'Shared') : [`${s.name}`, here].filter(Boolean).join(' · ');
   pill.title = s.is_host
-    ? `Sharing is on. The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nThe tracker keeps running when this window is closed (Settings → Quit tracker stops it).`
+    ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nThe tracker keeps running when this window is closed (Settings → Quit tracker stops it).`
     : `Signed in as ${s.name} on the tracker shared from ${s.host_pc}. Click to sign out.`;
 }
 
@@ -174,7 +174,7 @@ function flash(ids) {
 
 /** Bring the screen up to date, unless that would pull an input out from under the user's cursor. */
 async function flush() {
-  if (!stale || document.querySelector('.editable.editing')) return;
+  if (!stale || document.querySelector('.cell-editing')) return;
   stale = false;
   const ids = new Set(changedIds);
   const deleted = new Set(deletedIds);

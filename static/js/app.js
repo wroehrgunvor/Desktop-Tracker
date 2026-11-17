@@ -1,13 +1,14 @@
 import { get, post, upload } from './api.js';
 import { state, loadMeta, refreshBoard, on } from './state.js';
 import { toast, isTyping, fmtDateTime } from './util.js';
-import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate } from './board.js';
+import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate, addMovement } from './board.js';
+import { clearSelection, selection } from './cells.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } from './drawer.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
-import { initProjection, showProjection } from './projection.js';
+import { initProjection, showProjection, projectionKey } from './projection.js';
 import { initTerms, showTerms } from './terms.js';
 import { initCoas, showCoas } from './coas.js';
-import { newMovementModal, restoreModal, settingsModal, helpModal, closeTopModal } from './modals.js';
+import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
 const VIEWS = ['board', 'tanks', 'terms', 'coas'];
@@ -24,29 +25,34 @@ function setView(view) {
   if (view === 'coas') showCoas();
 }
 
-// ---------------------------------------------------------------- backup pill
+// ---------------------------------------------------------------- backup status (the button that also backs up)
 
 async function refreshBackup() {
+  const btn = document.getElementById('btn-backup');
   const pill = document.getElementById('backup-pill');
   try {
     const s = await get('/backup/status');
     let cls = 'ok';
     let text;
-    if (s.last_error) { cls = 'danger'; text = '✕ Backup failed — hover for details'; }
-    else if (s.dirty) { cls = 'warn'; text = s.auto_due_in_s > 0 ? `Changes not yet in OneDrive · backing up in ${s.auto_due_in_s}s` : 'Backing up…'; }
-    else if (s.last_success_at) { text = `✓ Backed up to OneDrive ${fmtDateTime(s.last_success_at)}`; }
-    else { cls = ''; text = 'Not backed up yet'; }
-    if (!s.cloud_in_onedrive && !s.last_error) { cls = 'warn'; text += ' · not in OneDrive'; }
-    pill.className = `pill ${cls}`;
+    if (s.last_error) { cls = 'danger'; text = '✕ Backup failed'; }
+    else if (s.dirty) { cls = 'warn'; text = s.auto_due_in_s > 0 ? `● Unsaved · ${s.auto_due_in_s}s` : '● Backing up…'; }
+    else if (s.last_success_at) {
+      const stamp = fmtDateTime(s.last_success_at);
+      const sameDay = state.meta?.today && s.last_success_at.slice(0, 10) === state.meta.today;
+      text = `✓ Saved ${sameDay ? stamp.slice(-5) : stamp.split(' ')[0]}`;
+    } else { cls = ''; text = 'Not backed up'; }
+    if (!s.cloud_in_onedrive && !s.last_error) { cls = 'warn'; text += ' · local'; }
+    btn.className = `sync-btn ${cls}`;
     pill.textContent = text;
-    pill.title = [
+    btn.title = [
+      'Click to back up to OneDrive now (Ctrl+S)',
       `Cloud root: ${s.cloud_root}`,
       s.last_success_at ? `Last success: ${fmtDateTime(s.last_success_at)} (${s.last_reason})` : null,
       s.last_error ? `Error: ${s.last_error}` : null,
       s.last_export_error ? `Excel snapshot: ${s.last_export_error}` : null,
     ].filter(Boolean).join('\n');
   } catch {
-    pill.className = 'pill danger';
+    btn.className = 'sync-btn danger';
     pill.textContent = 'Server offline';
   }
 }
@@ -80,9 +86,9 @@ async function exportNow() {
   }
 }
 
-// ---------------------------------------------------------------- reading emails
+// ---------------------------------------------------------------- reading emails and PDFs
 
-/** Files dropped on the board or picked with "Read email…": file them, then read what they say. */
+/** Files dropped on the board or picked with "Read email / PDF…": file them, then read what they say. */
 async function readFiles(files) {
   if (document.querySelector('.modal-backdrop')) return;
   try {
@@ -104,26 +110,36 @@ async function readFiles(files) {
 
 // ---------------------------------------------------------------- keyboard
 
+function newRow() {
+  setView('board');
+  addMovement();
+}
+
 function onKey(e) {
   if (e.key === 'Escape') {
     if (closeTopModal()) { e.preventDefault(); return; }
     if (isDrawerOpen()) { closeDrawer(); e.preventDefault(); return; }
-    if (isTyping(e)) e.target.blur();
+    if (isTyping(e)) { e.target.blur(); return; }
+    if (state.view === 'tanks' && projectionKey(e)) { e.preventDefault(); return; } // one tank -> all tanks
+    if (state.view === 'board' && selection()) clearSelection(); // back to the app shortcuts
     return;
   }
   if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); document.activeElement?.blur(); backupNow(); return; }
-  if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (document.querySelector('.modal-backdrop')) return;
+  if (isTyping(e) || document.querySelector('.modal-backdrop')) return;
+  // The schedule gets the key first: arrows, Enter, typing into the cell under the cursor, Ctrl+Z.
+  // Enter and Space on a focused button still press that button.
+  const onButton = (e.key === 'Enter' || e.key === ' ') && e.target.closest?.('button, a, summary');
+  if (state.view === 'board' && !onButton && boardKey(e)) { e.preventDefault(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('terms');
   if (e.key === '4') return setView('coas');
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
-  if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newMovementModal((m) => { setView('board'); openDrawer(m.id); }); return; }
+  if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
     if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
     if (e.key === 't') { scrollToToday(); return; }
-    if (boardKey(e)) e.preventDefault();
   }
 }
 
@@ -147,9 +163,8 @@ async function boot() {
     const b = e.target.closest('button[data-view]');
     if (b) setView(b.dataset.view);
   });
-  document.getElementById('btn-new').onclick = () => newMovementModal((m) => { setView('board'); openDrawer(m.id); });
+  document.getElementById('btn-new').onclick = (e) => { e.currentTarget.blur(); newRow(); };
   document.getElementById('btn-backup').onclick = backupNow;
-  document.getElementById('btn-restore').onclick = () => restoreModal().catch((e) => toast(e.message, { kind: 'error' }));
   document.getElementById('btn-export').onclick = exportNow;
   document.getElementById('btn-settings').onclick = () => settingsModal().catch((e) => toast(e.message, { kind: 'error' }));
   document.getElementById('btn-help').onclick = helpModal;
