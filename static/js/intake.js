@@ -3,7 +3,7 @@
 // user confirms in the review dialog below.
 import { get, post } from './api.js';
 import { state, refreshBoard } from './state.js';
-import { h, setChildren, options, toast, fmtDate, fmtDateTime } from './util.js';
+import { h, setChildren, options, toast, fmtDate, fmtDateTime, stageName } from './util.js';
 import { openModal } from './modals.js';
 
 const READABLE = /\.(msg|eml|pdf|txt)$/i;
@@ -169,7 +169,7 @@ function reviewDialog(docId, first) {
               options(meta.movement_types, newFields.movement_type, { blank: true, blankLabel: 'choose…' }))),
           h('div', { class: 'f' }, h('label', {}, newFields.location_assumed ? 'Location (assumed)' : 'Location'),
             h('select', { onchange: set('location') }, options(meta.locations, newFields.location))),
-          h('div', { class: 'f' }, h('label', {}, 'Stage'), h('input', { type: 'text', value: 'Booked', disabled: true })),
+          h('div', { class: 'f' }, h('label', {}, 'Stage'), h('input', { type: 'text', value: stageName('Booked'), disabled: true })),
           h('div', { class: 'f span4' }, h('label', {}, 'Description'),
             h('input', { type: 'text', value: newFields.description || '', onchange: set('description') })));
       }
@@ -177,13 +177,14 @@ function reviewDialog(docId, first) {
       const changes = p.changes.length ? h('div', { class: 'intake-changes' },
         h('div', { class: 'intake-h' }, mode === 'new' ? 'It will carry' : 'Changes — untick anything you do not want'),
         p.changes.map((c) => {
+          const said = (v) => (c.id.endsWith('.stage') ? stageName(v) : v);
           const box = h('input', { type: 'checkbox', checked: ticked.has(c.id), disabled: c.fixed });
           box.addEventListener('change', () => { box.checked ? ticked.add(c.id) : ticked.delete(c.id); renderActions(); });
           return h('label', { class: 'intake-change' }, box,
             h('span', { class: 'lbl' }, c.label),
-            c.from != null ? h('span', { class: 'was' }, c.from) : null,
+            c.from != null ? h('span', { class: 'was' }, said(c.from)) : null,
             c.from != null ? h('span', { class: 'arrow' }, '→') : null,
-            h('span', { class: 'now' }, c.to));
+            h('span', { class: 'now' }, said(c.to)));
         })) : null;
 
       const notes = p.notes.map((n) => h('div', { class: 'note' }, n));

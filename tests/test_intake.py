@@ -244,7 +244,10 @@ class ParserTest(unittest.TestCase):
 
     def test_quantities_and_windows(self):
         self.assertEqual(intake.parse_quantity("45kb +/- 10%"), (45.0, "KB", None))
-        self.assertEqual(intake.parse_quantity("7,000 MT"), (7000.0, "MT", None))
+        # metric tons are kept in thousands, however they are written
+        for text in ("7,000 MT", "7mt", "7 KT", "7000 metric tons"):
+            self.assertEqual(intake.parse_quantity(text), (7.0, "MT", None), text)
+        self.assertEqual(intake.parse_quantity("35,500 MT"), (35.5, "MT", None))
         self.assertEqual(intake.parse_quantity("600 bbl"), (600.0, "BBL", None))
         self.assertIsNone(intake.parse_quantity("Buyer's Shore Tank Up Gauge"))
         self.assertIsNone(intake.parse_quantity("3 days after ROI"))
@@ -433,7 +436,7 @@ class UpgradeTest(IsolatedHome):
         path = self.tmp / "home" / "old.db"
         make_schema_1(path)
         conn = db.connect(path)
-        self.assertEqual(db.pending_upgrades(conn), ["retired_fields", "document_types"])
+        self.assertEqual(db.pending_upgrades(conn), ["retired_fields", "document_types", "mt_thousands"])
         db.init_db(conn)
         self.check_upgraded(conn)
         copies = list((path.parent / "PreUpgrade").glob(f"old_before_schema{db.SCHEMA_VERSION}_*.db"))
@@ -546,7 +549,7 @@ class EmailFlowTest(IsolatedHome):
             changes = {x["id"]: x for x in p["changes"]}
             self.assertEqual(set(changes), {"deal.grade", "deal.quantity"})
             self.assertEqual((changes["deal.quantity"]["from"], changes["deal.quantity"]["to"]),
-                             ("11 cars (≈ 5,500 bbl)", "9 cars (≈ 4,725 bbl)"))
+                             ("11 cars (≈ 6,050 bbl)", "9 cars (≈ 4,725 bbl)"))
             r = c.post(f"/api/documents/{doc2}/apply", json={"movement_id": rail["id"], "kind": "recap",
                                                              "changes": ["deal.quantity"]}).json()
             leg = r["movement"]["deals"][0]

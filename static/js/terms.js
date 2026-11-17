@@ -1,6 +1,6 @@
 import { get, post, put, del, upload } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
-import { h, fmtNum, fmtDate, fmtDay, daysBetween, options, toast } from './util.js';
+import { h, fmtNum, fmtDate, fmtDay, daysBetween, options, toast, stageName } from './util.js';
 import { confirmDialog } from './modals.js';
 import { openDoc, wireDrop, summarizeUpload } from './drawer.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
@@ -64,7 +64,7 @@ function renderTerms(terms) {
       h('td', { class: 'mono small' }, t.term_stem),
       h('td', {}, gradeWord(t.grade) || ''),
       h('td', { class: 'num' }, t.lifting_count,
-        t.missing_numbers.length ? h('div', { class: 'small muted', title: 'Lifting numbers below the latest that are not in the tracker — usually liftings from before the tracker started' }, `not in tracker: #${ranges(t.missing_numbers)}`) : null),
+        t.missing_numbers.length ? h('div', { class: 'small muted', title: 'Lifting numbers below the latest that are not in HELM — usually liftings from before HELM started' }, `not in HELM: #${ranges(t.missing_numbers)}`) : null),
       h('td', {}, t.latest_lifting_no == null ? '' : h('b', {}, `#${t.latest_lifting_no}`), ' ', h('span', { class: 'muted' }, fmtDate(t.last_date, true))),
       h('td', { class: 'num' }, fmtNum(t.total_bbl))));
     if (open) {
@@ -75,7 +75,7 @@ function renderTerms(terms) {
             h('td', {}, l.lifting_no == null ? '' : `#${l.lifting_no}`),
             h('td', { class: 'mono' }, l.trade_number || ''),
             h('td', {}, fmtDate(l.move_date, true)),
-            h('td', {}, h('span', { class: `pill stage stage-${l.stage}` }, l.stage)),
+            h('td', {}, h('span', { class: `pill stage stage-${l.stage}` }, stageName(l.stage))),
             h('td', { class: 'num' }, fmtNum(l.bbl_equiv)),
             h('td', {}, (l.description || l.move_code).split('\n')[0]))))))));
     }
@@ -111,7 +111,7 @@ function renderPaperwork(items) {
                 cps ? h('span', { class: 'pw-cp' }, cps) : null,
                 typeChip(p.movement_type),
                 m?.transport ? h('span', { class: 'muted small' }, m.transport) : null),
-              h('td', {}, h('span', { class: `pill stage stage-${p.stage}` }, p.stage)),
+              h('td', {}, h('span', { class: `pill stage stage-${p.stage}` }, stageName(p.stage))),
               h('td', {}, p.missing.map((x) => h('span', { class: 'chip' }, x))));
           })))
       : h('div', { class: 'empty' }, '✓ All caught up. (Tracking starts from the date set in Settings.)')));

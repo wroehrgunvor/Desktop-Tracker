@@ -21,7 +21,7 @@ from datetime import date, datetime, time, timedelta
 
 from . import domain, vault
 from .constants import (
-    FINAL_REPORT, INCOTERMS, INSPECTOR_UPDATE, PRE_GAUGE_STAGES, T4_RE, TRADE_RE, default_bbl_per_unit,
+    FINAL_REPORT, INCOTERMS, INSPECTOR_UPDATE, PRE_GAUGE_STAGES, T4_RE, TRADE_RE, contract_bbl,
     trade_core,
 )
 from .mailread import Message
@@ -226,7 +226,7 @@ _INLINE_RE = re.compile(rf"^({_LABEL_ALT})\s+(\S.*)$")                    # "QUA
 _SELLER_BUYER_RE = re.compile(r"^SELLER\s+(?!COMMISSION)(.+?)\s+BUYER\s+(.+)$")
 _QTY_RE = re.compile(
     r"^[~≈\s]*(\d[\d,]*(?:\.\d+)?)\s*"
-    r"(k\s?bbls?|m\s?bbls?|kb|mb|bbls?|barrels?|mts?|metric\s+tons?|rail\s*cars?|cars?)?(?![A-Za-z])", re.I)
+    r"(k\s?bbls?|m\s?bbls?|kb|mb|bbls?|barrels?|kts?|mts?|metric\s+tons?|rail\s*cars?|cars?)?(?![A-Za-z])", re.I)
 _APPROX_BBL_RE = re.compile(r"[~≈]\s*(\d[\d,]*(?:\.\d+)?)\s*(?:bbls?|barrels?)", re.I)
 _DEAL_DATE_RE = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})\b")
 _DEAL_NO_RE = re.compile(r"(?m)^\s*B\s*\*\s*#?:?\s*(3\d{7})\b")
@@ -300,7 +300,7 @@ class Recap:
     def bbl(self) -> float | None:
         if self.qty is None or not self.unit:
             return None
-        return self.qty * (self.bbl_per_unit or default_bbl_per_unit(self.unit, self.grade))
+        return contract_bbl(self.qty, self.unit, self.grade, self.bbl_per_unit)
 
     @property
     def found(self) -> int:
@@ -316,7 +316,7 @@ def _first(fields, key, test=lambda value: True):
 
 
 def parse_quantity(text: str):
-    """'20,000 BBL' -> (20, 'KB', None);  '9 railcars(~4725bbl)' -> (9, 'CARS', 525)."""
+    """'20,000 BBL' -> (20, 'KB', None);  '7,000 MT' or '7 kt' -> (7, 'MT', None);  '9 railcars(~4725bbl)' -> (9, 'CARS', 525)."""
     match = _QTY_RE.match(text or "")
     if not match:
         return None
@@ -330,8 +330,10 @@ def parse_quantity(text: str):
         return number, "CARS", per_car
     if unit.startswith(("KB", "MB")):
         return number, "KB", None
-    if unit.startswith("M"):  # MT, MTS, METRICTONS
+    if unit.startswith("KT"):
         return number, "MT", None
+    if unit.startswith("M"):  # MT, MTS, METRICTONS: kept in thousands, so 7,000 mt and the desk's "7 mt" are both 7
+        return (round(number / 1000, 4) if number >= 100 else number), "MT", None
     if unit.startswith(("BBL", "BARREL")) or not unit:
         if number >= 1000:
             return round(number / 1000, 4), "KB", None
@@ -583,9 +585,8 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
         if r.incoterm and leg.get("incoterm") != r.incoterm:
             deal_change("incoterm", "Incoterm", leg.get("incoterm") or "blank", r.incoterm, {"incoterm": r.incoterm})
         if r.qty is not None and r.unit:
-            factor = r.bbl_per_unit or (leg.get("est_bbl_per_unit") if leg.get("contract_unit") == r.unit else None) \
-                or default_bbl_per_unit(r.unit, r.grade or leg.get("grade"))
-            new_bbl, old_bbl = r.qty * factor, domain.deal_bbl(leg)
+            factor = r.bbl_per_unit or (leg.get("est_bbl_per_unit") if leg.get("contract_unit") == r.unit else None)
+            new_bbl, old_bbl = contract_bbl(r.qty, r.unit, r.grade or leg.get("grade"), factor), domain.deal_bbl(leg)
             if old_bbl is None or abs(new_bbl - old_bbl) > 0.005 * max(abs(new_bbl), 1):
                 values = {"contract_qty": r.qty, "contract_unit": r.unit}
                 if r.bbl_per_unit:

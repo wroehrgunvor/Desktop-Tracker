@@ -2,6 +2,8 @@
 import re
 
 STAGES = ["Booked", "Planned", "Nominated", "Gauged", "Actualized"]
+# What the stages are called on screen and in the Excel snapshot (static/js/util.js has the same list).
+STAGE_LABELS = {"Booked": "New Deal", "Planned": "Confirmed", "Gauged": "In Progress"}
 MOVEMENT_TYPES = ["VESSEL", "BARGE", "RAIL", "TANK TRANSFER", "BOOKOUT"]
 LOCATIONS = ["BOSTCO", "HOFTI", "MT AIRY", "FREEPORT", "ROCKY POINT", "BOOKOUT"]
 INSPECTORS = ["AMSPEC", "NMK", "CAMIN", "INTERTEK", "INSPECTORATE", "SGS", "N/A"]
@@ -36,14 +38,31 @@ TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
 SPOT_TRADE_RE = re.compile(r"^(?:Z[PS]\d{4})?(3\d{7})$")
 
 
+# MT quantities are entered in thousands of metric tons, the way they are said on the desk ("7 mt"), as KB is for barrels.
+UNIT_SCALE = {"MT": 1000.0}
+
+
 def default_bbl_per_unit(unit, grade):
+    """Barrels in one KB, one rail car, or one metric ton, until a leg is given its own figure.
+
+    Barrels per metric ton is 6.2898 / density (kg/l at 15 C):
+    * HSFO 6.35 - the Platts and CME conversion for fuel oil, i.e. the 0.991 maximum density of RMG 380.
+    * Low sulphur 6.65 - Platts prices 0.5% marine fuel at 6.35 as well, but that is its maximum density;
+      material actually delivered averages about 0.95 (6.62) and is often lighter.
+    A rail car of heavy fuel oil is limited by weight, not volume: about 194,000 lb in a 286,000 lb car, or 550-560 bbl.
+    """
     if unit == "KB":
         return 1000.0
     if unit == "CARS":
-        return 500.0
+        return 550.0
     if unit == "MT":
         return 6.35 if grade == "HSFO" else 6.65
     return 1.0
+
+
+def contract_bbl(qty, unit, grade=None, factor=None):
+    """Barrels in a contract quantity: 7 MT of LSFO is 7 x 1,000 x 6.65 = 46,550 bbl."""
+    return float(qty) * UNIT_SCALE.get(unit, 1.0) * float(factor or default_bbl_per_unit(unit, grade))
 
 
 def grade_family(grade):

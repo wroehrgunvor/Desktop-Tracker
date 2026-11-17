@@ -113,13 +113,13 @@ function renderTanks() {
       keys.length ? null : h('div', { class: 'empty' }, 'No certificates filed yet. Drop the first one above.')));
 }
 
-/** COA / COQ files that are in the tracker (often on a movement) but whose specs have not been filed against a tank. */
+/** COA / COQ files that are in HELM (often on a movement) but whose specs have not been filed against a tank. */
 function renderWaiting() {
   const docs = data.waiting;
   els.waiting.classList.toggle('hidden', !docs.length);
   if (!docs.length) return;
   els.waiting.replaceChildren(
-    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in the tracker whose specs have not been put against a tank')),
+    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been put against a tank')),
     h('div', { class: 'coa-waiting' }, docs.map((d) => h('div', { class: 'doc-row' },
       h('span', { class: 'chip' }, d.doc_type),
       h('span', { class: 'fname', title: d.filename }, d.filename),
@@ -215,7 +215,7 @@ async function dropped(files) {
   await refreshBoard().catch(() => {});
   for (const x of results) {
     if (x.status === 'duplicate') {
-      toast(`${x.filename} is already in the tracker${x.linked_to ? ` (on ${x.linked_to})` : ''} — showing it`, { kind: 'warn', timeout: 7000 });
+      toast(`${x.filename} is already in HELM${x.linked_to ? ` (on ${x.linked_to})` : ''} — showing it`, { kind: 'warn', timeout: 7000 });
     }
     const saved = await coaDialog(x.document_id);
     if (!saved && x.status === 'added') {

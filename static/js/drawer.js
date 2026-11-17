@@ -1,6 +1,6 @@
 import { api, post, put, del, upload } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName } from './util.js';
 import { confirmDialog } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass } from './colorkey.js';
@@ -10,7 +10,7 @@ import { wireReorder } from './reorder.js';
 const drawerEl = () => document.getElementById('drawer');
 let current = null;
 let loadSeq = 0;
-let saving = 0;      // saves on their way to the tracker
+let saving = 0;      // saves on their way to HELM
 let saveCount = 0;   // saves sent so far; a reload that started before one of them is out of date
 let staleBy = null;  // who changed this movement while the user was typing in it
 let checklistOpen = false;
@@ -19,7 +19,7 @@ const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.mess
 
 export function initDrawer() {
   on('restored', () => { if (state.drawerId) openDrawer(state.drawerId); });
-  // The other person changed something (share.js follows the tracker's change feed).
+  // The other person changed something (share.js follows HELM's change feed).
   on('remote-change', ({ ids, deleted, by }) => {
     if (!current || !ids.has(current.id)) return;
     if (deleted.has(current.id)) {
@@ -107,7 +107,7 @@ export function isDrawerOpen() {
   return !!state.drawerId;
 }
 
-/** The record a PUT edits, as this window last saw it (sent along so the tracker can spot a clash). */
+/** The record a PUT edits, as this window last saw it (sent along so HELM can spot a clash). */
 function editedRecord(path) {
   const [, kind, id] = /^\/(movements|deals|tank-legs)\/(\d+)$/.exec(path) || [];
   if (!kind || !current) return null;
@@ -212,7 +212,7 @@ async function setStage(stage) {
   if (!current || stage === current.stage) return;
   const ok = await save(`/movements/${current.id}`, { stage });
   if (ok && current?.stage_gaps.length) {
-    toast(`Marked ${stage} — still to do: ${current.stage_gaps.map((g) => g.split(': ')[1]).join(', ')}`, { kind: 'warn', timeout: 7000 });
+    toast(`Marked ${stageName(stage)} — still to do: ${current.stage_gaps.map((g) => g.split(': ')[1]).join(', ')}`, { kind: 'warn', timeout: 7000 });
   }
 }
 
@@ -227,9 +227,9 @@ function nextStepHints(m) {
     const need = next.items.filter((i) => !i.ok).map((i) => i.label);
     out.push(h('div', { class: `hint ${need.length ? 'next' : 'ready'}` },
       need.length
-        ? h('span', {}, h('b', {}, `Next — ${next.stage}: `), `needs ${need.join(' · ')}`)
-        : h('span', {}, h('b', {}, `Ready for ${next.stage}`), ' — everything it needs is in place'),
-      h('button', { class: `btn xs ${need.length ? '' : 'primary'}`, onclick: () => setStage(next.stage) }, `Mark ${next.stage} →`)));
+        ? h('span', {}, h('b', {}, `Next — ${stageName(next.stage)}: `), `needs ${need.join(' · ')}`)
+        : h('span', {}, h('b', {}, `Ready for ${stageName(next.stage)}`), ' — everything it needs is in place'),
+      h('button', { class: `btn xs ${need.length ? '' : 'primary'}`, onclick: () => setStage(next.stage) }, `Mark ${stageName(next.stage)} →`)));
   } else if (!open.length) {
     out.push(h('div', { class: 'hint ready' }, h('b', {}, '✓ Complete'), ' — actualised, with linkage and the inspector\'s final report on file'));
   }
@@ -247,13 +247,13 @@ function renderHead() {
       class: `step ${step.reached ? 'reached' : ''} ${isCurrent ? 'current' : ''} ${step.reached && gaps.length ? 'has-gaps' : ''}`,
       title: step.items.map((it) => `${it.ok ? '✓' : '○'} ${it.label}`).join('\n') + '\n\nClick to set the stage',
       onclick: () => setStage(step.stage),
-    }, h('span', { class: 'mark' }, mark), step.stage);
+    }, h('span', { class: 'mark' }, mark), stageName(step.stage));
   }));
   const year = m.move_date.slice(0, 4);
   return h('div', { class: 'drawer-head' },
     h('div', { class: 'row1' },
       h('div', { class: 'headline' }, lines[0] || h('span', { class: 'muted' }, 'Untitled movement')),
-      h('button', { class: 'btn xs', title: 'Copy as a new Booked movement (trade numbers cleared)', onclick: duplicate }, 'Duplicate'),
+      h('button', { class: 'btn xs', title: 'Copy as a New Deal movement (trade numbers cleared)', onclick: duplicate }, 'Duplicate'),
       h('button', { class: 'btn xs danger', onclick: remove }, 'Delete'),
       h('button', { class: 'btn xs close', title: 'Close (Esc)', onclick: closeDrawer }, '✕ Close')),
     h('div', { class: 'meta-line' },
@@ -366,7 +366,9 @@ function renderDeals() {
         field('Grade', selectInput(k('grade'), meta.grades, d.grade, saveDeal(d, 'grade'), { blank: true })),
         field('Incoterm', selectInput(k('incoterm'), meta.incoterms, d.incoterm, saveDeal(d, 'incoterm'), { blank: true }))),
       h('div', { class: 'leg-grid g2' },
-        field('Quantity', numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
+        h('div', { class: 'f', title: d.contract_unit === 'MT' ? 'In thousand metric tons: 7 = 7,000 mt' : d.contract_unit === 'KB' ? 'In thousand barrels' : null },
+          h('label', {}, d.contract_unit === 'MT' ? 'Quantity (000 mt)' : 'Quantity'),
+          numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
         field('Unit', selectInput(k('contract_unit'), meta.units, d.contract_unit, saveDeal(d, 'contract_unit'))),
         h('div', { class: 'f', title: `Used to estimate barrels. Default for this unit and grade: ${d.default_bbl_per_unit}` },
           h('label', {}, unitWord ? `bbl/${unitWord}` : 'Conv.'),
@@ -486,7 +488,7 @@ function renderChecklist() {
   const done = allItems.filter((i) => i.ok).length;
   const overdue = m.reminders.flatMap((r) => r.items).filter((i) => !i.ok && i.due && i.due < today).length;
   const groups = m.checklist.map((step) => h('div', { class: 'check-group' },
-    h('h4', { style: { color: step.reached ? 'inherit' : 'var(--muted)' } }, step.stage),
+    h('h4', { style: { color: step.reached ? 'inherit' : 'var(--muted)' } }, stageName(step.stage)),
     step.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
       h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.label))));
   const reminders = m.reminders.map((r) => h('div', { class: 'check-group' },

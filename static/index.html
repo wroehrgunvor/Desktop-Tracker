@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Fuel Oil Ops Tracker</title>
+  <title>HELM</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- The lion head: window and taskbar icon (the shortcut made by make_shortcut.py uses lion.ico). -->
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/lion-32.png">
-  <link rel="icon" type="image/png" sizes="192x192" href="/static/img/lion-192.png">
-  <link rel="shortcut icon" href="/static/img/lion.ico">
+  <!-- Atlas holding up the world: window and taskbar icon (the shortcut made by make_shortcut.py uses helm.ico). -->
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/helm-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/img/helm-192.png">
+  <link rel="shortcut icon" href="/static/img/helm.ico">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/colors.css">
   <link rel="stylesheet" href="/static/css/share.css">
@@ -18,7 +18,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-dot"></span>Fuel Oil Ops</div>
+    <div class="brand" title="Hub for Logistics, Execution, and Movements"><span class="brand-dot"></span>HELM</div>
     <nav class="tabs" id="tabs">
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
@@ -33,7 +33,7 @@
     <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
     <button id="btn-new" class="btn primary" title="Add a row to the schedule (N)">+ New Movement</button>
     <button id="btn-settings" class="btn ghost icon" title="Settings, tanks and restore">⚙</button>
-    <button id="btn-help" class="btn ghost icon" title="How to read the tracker, and keyboard shortcuts (?)">?</button>
+    <button id="btn-help" class="btn ghost icon" title="How to read HELM, and keyboard shortcuts (?)">?</button>
   </header>
 
   <main>

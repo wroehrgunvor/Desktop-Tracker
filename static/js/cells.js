@@ -2,7 +2,7 @@
 // sheet.js draws the cells; this module moves the cursor, opens an editor inside a cell and saves what was typed.
 import { post, put, del } from './api.js';
 import { state, refreshBoard, movementById } from './state.js';
-import { h, toast, parseNumber, fmtSigned, fmtDate, options } from './util.js';
+import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName } from './util.js';
 import { confirmDialog } from './modals.js';
 import { isConflict, resolveConflict, withWas } from './share.js';
 
@@ -127,10 +127,10 @@ function offerNextStage(detail) {
   const i = detail.checklist.findIndex((s) => s.stage === detail.stage);
   const next = detail.checklist[i + 1];
   if (!next || !detail.checklist.slice(0, i + 2).every((s) => s.items.every((it) => it.ok))) return;
-  toast(`${detail.move_code} has everything ${next.stage} needs`, {
+  toast(`${detail.move_code} has everything ${stageName(next.stage)} needs`, {
     timeout: 9000,
     action: {
-      label: `Mark ${next.stage}`,
+      label: `Mark ${stageName(next.stage)}`,
       run: async () => {
         try {
           await put(`/movements/${detail.id}`, { stage: next.stage });

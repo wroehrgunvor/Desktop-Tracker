@@ -2,7 +2,7 @@
 // The schedule itself is drawn by sheet.js and edited in place through cells.js.
 import { post, del } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
-import { h, setChildren, fmtNum, fmtDate, toast, debounce, options, addDays, parseISO, iso } from './util.js';
+import { h, setChildren, fmtNum, fmtDate, toast, debounce, options, stageName, addDays, parseISO, iso } from './util.js';
 import { openDrawer, closeDrawer } from './drawer.js';
 import { colorKey } from './colorkey.js';
 import { initSheet, renderSheet, scrollToToday } from './sheet.js';
@@ -16,7 +16,7 @@ let els = null;
 // What each guardrail is called on screen. Order = order of the "Attention" chips.
 export const ISSUES = [
   { code: 'tank_limit', label: 'Tank limit' },
-  { code: 'allocation_mismatch', label: 'Allocation mismatch' },
+  { code: 'unbalanced', label: 'Not balanced' },
   { code: 'unallocated', label: 'No tank assigned' },
   { code: 'paperwork', label: 'Paperwork open' },
 ];
@@ -166,7 +166,7 @@ function buildFilters() {
   const stagePill = (label, active, onclick) => h('button', { class: `toggle-pill ${active ? 'on' : ''}`, onclick }, label);
   const stages = h('div', { class: 'group seg' },
     stagePill('All', !f.stages.size, () => { f.stages.clear(); applyFilters(); }),
-    m.stages.map((s) => stagePill(s, f.stages.has(s), () => {
+    m.stages.map((s) => stagePill(stageName(s), f.stages.has(s), () => {
       f.stages.has(s) ? f.stages.delete(s) : f.stages.add(s);
       applyFilters();
     })));

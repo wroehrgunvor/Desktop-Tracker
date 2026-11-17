@@ -1,6 +1,6 @@
-// Sharing the tracker with a second PC: sign-in for the other PC, who else is online,
+// Sharing HELM with a second PC: sign-in for the other PC, who else is online,
 // picking up the other person's changes within a few seconds, and "you both changed this" dialogs.
-// The tracker itself (and its database) stays on the host PC; the other PC is only a window onto it.
+// HELM itself (and its database) stays on the host PC; the other PC is only a window onto it.
 
 import { get, post, del, download, CLIENT } from './api.js';
 import { state, emit, refreshBoard, loadMeta } from './state.js';
@@ -14,7 +14,8 @@ const POLL_HIDDEN_MS = 10000;
 
 function gate(...children) {
   document.querySelector('.gate')?.remove();
-  const el = h('div', { class: 'gate' }, h('div', { class: 'gate-card' }, h('div', { class: 'gate-brand' }, 'Fuel Oil Ops Tracker'), children));
+  const el = h('div', { class: 'gate' }, h('div', { class: 'gate-card' }, h('div', { class: 'gate-brand' }, 'HELM'),
+    h('div', { class: 'small muted', style: { marginBottom: '12px' } }, 'Hub for Logistics, Execution, and Movements'), children));
   document.body.append(el);
   return el;
 }
@@ -51,7 +52,7 @@ function signInScreen(s) {
     h('div', { class: 'f' }, h('label', {}, 'Your name'), name,
       h('span', { class: 'small muted' }, 'Shown next to the changes you make')),
     h('div', { class: 'f' }, h('label', {}, 'Passcode'), pass,
-      h('span', { class: 'small muted' }, `Ask ${s.host_user || 'the person who shares the tracker'} for it`)),
+      h('span', { class: 'small muted' }, `Ask ${s.host_user || 'the person who shares HELM'} for it`)),
     msg, btn);
     const el = gate(form);
     setTimeout(() => (name.value ? pass : name).focus(), 0);
@@ -69,7 +70,7 @@ function sharingOffScreen(s) {
     }, 'Try again');
     const el = gate(
       h('div', { class: 'gate-sub' }, `Sharing is switched off on ${s.host_pc || 'the host PC'}`),
-      h('div', { class: 'gate-text' }, `Ask ${s.host_user || 'the person who shares the tracker'} to switch it on (Settings → Share with another PC) and restart the tracker.`),
+      h('div', { class: 'gate-text' }, `Ask ${s.host_user || 'the person who shares HELM'} to switch it on (Settings → Share with another PC) and restart HELM.`),
       btn);
   });
 }
@@ -80,7 +81,7 @@ export async function startSession() {
   try {
     s = await get('/session');
   } catch (err) {
-    if (err.status === 404) return state.session; // the tracker has not been restarted since sharing was added
+    if (err.status === 404) return state.session; // HELM has not been restarted since sharing was added
     throw err;
   }
   while (!s.is_host && !(s.sharing && s.signed_in)) {
@@ -89,11 +90,11 @@ export async function startSession() {
   Object.assign(state.session, s, { legacy: false });
   document.body.classList.toggle('remote', !s.is_host);
   document.body.classList.toggle('sharing', !!s.sharing);
-  if (!s.is_host) document.title = `Fuel Oil Ops Tracker — ${s.host_pc}`;
+  if (!s.is_host) document.title = `HELM — ${s.host_pc}`;
   return state.session;
 }
 
-/** True when this window is on another PC than the tracker (files must travel to it as downloads). */
+/** True when this window is on another PC than HELM (files must travel to it as downloads). */
 export const isRemote = () => !state.session.is_host;
 
 // ---------------------------------------------------------------- files, from another PC
@@ -120,8 +121,8 @@ function renderPill(others) {
   pill.className = `pill share-pill ${names.length ? 'ok' : ''}`;
   pill.textContent = s.is_host ? (here ? `Shared · ${here}` : 'Shared') : [`${s.name}`, here].filter(Boolean).join(' · ');
   pill.title = s.is_host
-    ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nThe tracker keeps running when this window is closed (Settings → Quit tracker stops it).`
-    : `Signed in as ${s.name} on the tracker shared from ${s.host_pc}. Click to sign out.`;
+    ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nHELM keeps running when this window is closed (Settings → Quit HELM stops it).`
+    : `Signed in as ${s.name} on HELM shared from ${s.host_pc}. Click to sign out.`;
 }
 
 async function signOut() {
@@ -140,8 +141,8 @@ function setOnline(ok) {
   banner = h('div', { class: 'offline-banner' },
     h('b', {}, 'Connection lost. '),
     state.session.is_host
-      ? 'The tracker on this PC is not answering — changes are not being saved. Retrying…'
-      : `Cannot reach the tracker on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`);
+      ? 'HELM on this PC is not answering — changes are not being saved. Retrying…'
+      : `Cannot reach HELM on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`);
   document.body.append(banner);
 }
 
@@ -231,7 +232,7 @@ async function tick() {
   setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_MS);
 }
 
-/** Start following the other person's changes. Does nothing unless the tracker is being shared. */
+/** Start following the other person's changes. Does nothing unless HELM is being shared. */
 export function startLive() {
   const s = state.session;
   if (s.legacy || !s.sharing) return;

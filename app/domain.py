@@ -10,10 +10,11 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from .constants import (
-    FINAL_REPORT, PHYSICAL_TYPES, PRE_GAUGE_STAGES, STAGES, default_bbl_per_unit, grade_family,
+    FINAL_REPORT, PHYSICAL_TYPES, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
 )
 
 MISMATCH_TOL = 0.10
+BALANCE_TOL = 0.05  # how far apart the two sides of a movement may be before it is flagged
 LOOKAHEAD_DAYS = 14
 
 
@@ -28,8 +29,7 @@ def parse_date(value) -> date | None:
 def deal_bbl(leg: dict) -> float | None:
     if leg.get("contract_qty") is None:
         return None
-    factor = leg.get("est_bbl_per_unit") or default_bbl_per_unit(leg.get("contract_unit"), leg.get("grade"))
-    return float(leg["contract_qty"]) * float(factor)
+    return contract_bbl(leg["contract_qty"], leg.get("contract_unit"), leg.get("grade"), leg.get("est_bbl_per_unit"))
 
 
 def effective_bbl(tank_leg: dict) -> float:
@@ -201,6 +201,43 @@ def deal_position(ds: Dataset, movement_id: int) -> dict:
     }
 
 
+def movement_balance(ds: Dataset, movement_id: int) -> dict | None:
+    """Barrels arriving on a movement (bought, or out of a tank) against barrels leaving it (sold, or into a tank).
+
+    None when there is nothing to compare: a contract quantity is missing, or everything entered is of one kind
+    (only a buy, only tank receipts, ...).
+    """
+    buys = sells = 0.0
+    for d in ds.deals.get(movement_id, []):
+        if d["side"] not in ("BUY", "SELL"):
+            continue
+        bbl = deal_bbl(d)
+        if bbl is None:
+            return None
+        if d["side"] == "BUY":
+            buys += bbl
+        else:
+            sells += bbl
+    moved = [effective_bbl(leg) for leg in ds.legs.get(movement_id, [])]
+    tank_out = -sum(v for v in moved if v < 0)
+    tank_in = sum(v for v in moved if v > 0)
+    if sum(1 for v in (buys, sells, tank_out, tank_in) if v > 0) < 2:
+        return None
+    arriving, leaving = buys + tank_out, sells + tank_in
+    gap = abs(arriving - leaving)
+    return {
+        "buys": buys, "tank_out": tank_out, "sells": sells, "tank_in": tank_in,
+        "arriving": arriving, "leaving": leaving, "gap": gap, "gap_pct": gap / max(arriving, leaving),
+        "balanced": gap <= BALANCE_TOL * max(arriving, leaving),
+    }
+
+
+def _balance_side(parts: list[tuple[str, float]]) -> str:
+    named = [f"{label} {_fmt(v)}" for label, v in parts if v > 0]
+    total = sum(v for _, v in parts)
+    return f"{_fmt(total)} bbl" + (f" ({' + '.join(named)})" if named else "")
+
+
 def dominant_grade(ds: Dataset, movement_id: int) -> str | None:
     weights = defaultdict(float)
     for d in ds.deals.get(movement_id, []):
@@ -269,25 +306,17 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
                                   f"{_fmt(tank['min_circ'] - bal)} under Min Circ {_fmt(tank['min_circ'])}",
                     })
 
-        # Allocation mismatch (planning stages, BOSTCO, non pass-through)
-        if (bostco_physical and legs and pos["commercial"] and pos["known"]
-                and not pos["pass_through"] and m["stage"] in PRE_GAUGE_STAGES):
-            tank_net = sum(effective_bbl(leg) for leg in legs)
-            expected = abs(pos["net"])
-            allocated = abs(tank_net)
-            if expected > 0 and abs(allocated - expected) / expected > MISMATCH_TOL:
-                warns.append({
-                    "code": "allocation_mismatch", "severity": "warning",
-                    "title": "Allocation mismatch",
-                    "detail": f"Tank legs total {_fmt(allocated)} bbl vs deal equivalent "
-                              f"{_fmt(expected)} bbl ({(allocated - expected) / expected:+.0%})",
-                })
-            elif expected > 0 and (tank_net > 0) != (pos["net"] > 0):
-                warns.append({
-                    "code": "allocation_mismatch", "severity": "warning",
-                    "title": "Allocation direction",
-                    "detail": "Tank legs move the opposite way to the net deal position",
-                })
+        # The two sides do not balance: what is bought or drawn from tanks against what is sold or put into tanks.
+        bal = movement_balance(ds, mid)
+        if bal and not bal["balanced"]:
+            warns.append({
+                "code": "unbalanced", "severity": "warning",
+                "title": "Volumes don't balance",
+                "detail": f"In {_balance_side([('bought', bal['buys']), ('out of tanks', bal['tank_out'])])}, "
+                          f"out {_balance_side([('sold', bal['sells']), ('into tanks', bal['tank_in'])])}: "
+                          f"{_fmt(bal['gap'])} bbl apart ({bal['gap_pct']:.0%})",
+                "gap_bbl": round(bal["gap"]),
+            })
 
         # Unallocated BOSTCO deal. A movement with both a buy and a sell does not need a tank:
         # the product goes straight from one counterparty to the other.

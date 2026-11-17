@@ -65,7 +65,7 @@ export function helpModal() {
   const key = (k, text) => h('div', { class: 'help-row' }, h('span', { class: 'keys' }, k.split(' ').map((x) => h('kbd', {}, x))), h('span', {}, text));
   const swatch = (cls, text) => h('div', { class: 'help-row' }, h('span', { class: `help-sw ${cls}` }), h('span', {}, text));
   openModal({
-    title: 'How to use the tracker',
+    title: 'How to use HELM — Hub for Logistics, Execution, and Movements',
     wide: true,
     body: h('div', { class: 'help-grid' },
       h('div', {},
@@ -77,7 +77,10 @@ export function helpModal() {
           ' under the grid to turn it green. ', h('b', {}, 'Delete'), ' empties a cell and ', h('b', {}, 'Ctrl Z'), ' undoes your last change. ',
           h('b', {}, '+ New Movement'), ' or ', h('b', {}, '+ Add row'), ' on a day adds a line; the ', h('b', {}, '›'), ' at the start of a row opens the movement ',
           'for deal legs, incoterm, location, laycan, notes, documents and its checklist. ',
-          'A movement\'s deal legs are listed buys first; drag a leg up or down in the Deal cell to put them in your own order.'),
+          'A movement\'s deal legs are listed buys first; drag a leg up or down in the Deal cell to put them in your own order. ',
+          'Quantities in MT are thousand metric tons, as KB is thousand barrels: 7 mt of LSFO counts as 46,550 bbl. ',
+          'A small ', h('b', {}, '≠'), ' flag with the barrels in between shows when what comes in (bought, or out of a tank) and what goes out ',
+          '(sold, or into a tank) are more than 5% apart.'),
         h('h4', {}, 'Colours'),
         swatch('planned', 'Yellow — planned volume, or still to fill in (TBN, T4 #, linkage)'),
         swatch('actual', 'Green — actual volume recorded'),
@@ -89,13 +92,13 @@ export function helpModal() {
         h('div', { class: 'help-text small muted' }, 'Movement type, location and stage colours: see "Colour key" above the schedule.'),
         h('h4', {}, 'Stages'),
         h('div', { class: 'help-text' },
-          h('b', {}, 'Booked'), ' deal logged → ', h('b', {}, 'Planned'), ' tank assigned → ', h('b', {}, 'Nominated'), ' transport, inspector and T4 in → ',
-          h('b', {}, 'Gauged'), ' shore actuals entered → ', h('b', {}, 'Actualized'), ' linkage confirmed and the inspector\'s final report on file. ',
-          'You set the stage yourself; when a row has everything the next stage needs, the tracker offers the step. ',
+          h('b', {}, 'New Deal'), ' deal logged → ', h('b', {}, 'Confirmed'), ' tank assigned → ', h('b', {}, 'Nominated'), ' transport, inspector and T4 in → ',
+          h('b', {}, 'In Progress'), ' shore actuals entered → ', h('b', {}, 'Actualized'), ' linkage confirmed and the inspector\'s final report on file. ',
+          'You set the stage yourself; when a row has everything the next stage needs, HELM offers the step. ',
           'Open a movement to see exactly what is still missing.'),
         h('h4', {}, 'Emails and PDFs'),
         h('div', { class: 'help-text' }, 'Save the email from Outlook (drag it to the desktop), or take the PDF itself, and drop it on the board — or use ', h('b', {}, 'Read email / PDF…'), '. ',
-          'A deal recap opens a pre-filled Booked movement, or shows what differs from the one already scheduled. ',
+          'A deal recap opens a pre-filled New Deal movement, or shows what differs from the one already scheduled. ',
           'A T4 nomination fills the T4 #, tank legs and inspector and moves the stage to Nominated. ',
           'An inspector update or final report offers to move the movement to the day the transfer finished; ',
           'a final report PDF (NMK, AmSpec, Camin) also offers the gauged barrels for each tank as the actuals. ',
@@ -126,7 +129,7 @@ export function helpModal() {
         h('div', { class: 'help-text' }, 'The database lives on this PC. A copy goes to OneDrive about a minute after your last edit and when you close the window; ',
           'the status in the top bar shows the last successful backup, and clicking it backs up straight away.'),
         h('h4', {}, 'Two operators'),
-        h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open the tracker from their own PC with a passcode. ',
+        h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open HELM from their own PC with a passcode. ',
           'Their changes appear here within a few seconds and the row flashes blue; an open movement shows who changed it last. ',
           'If you both change the same field, the second save shows both values and asks which to keep. ',
           'Restore and Settings stay on the PC that holds the database.'))),
@@ -171,22 +174,22 @@ export async function restoreModal() {
 
 // ---------------------------------------------------------------- settings
 
-/** How to restart, which differs while sharing: closing the window alone leaves the tracker running. */
+/** How to restart, which differs while sharing: closing the window alone leaves HELM running. */
 function restartHow(s) {
   return s.sharing_now
-    ? 'use "Quit tracker" below, then open the tracker again'
-    : 'close this window and open the tracker again';
+    ? 'use "Quit HELM" below, then open HELM again'
+    : 'close this window and open HELM again';
 }
 
 async function quitTracker() {
   const ok = await confirmDialog(
-    'Quit the tracker on this PC? The other PC is disconnected until you open the tracker again. A backup is written to OneDrive on the way out.',
-    { okLabel: 'Quit tracker', danger: true });
+    'Quit HELM on this PC? The other PC is disconnected until you open HELM again. A backup is written to OneDrive on the way out.',
+    { okLabel: 'Quit HELM', danger: true });
   if (!ok) return;
   await post('/host/stop');
   document.body.replaceChildren(h('div', { class: 'empty' },
-    h('div', { style: { fontSize: '17px', fontWeight: '700', marginBottom: '6px' } }, 'The tracker has stopped'),
-    'You can close this window. Open the tracker again from its shortcut when you need it.'));
+    h('div', { style: { fontSize: '17px', fontWeight: '700', marginBottom: '6px' } }, 'HELM has stopped'),
+    'You can close this window. Open HELM again from its shortcut when you need it.'));
 }
 
 /** Settings → "Share with another PC". Only the host PC ever sees this. */
@@ -217,16 +220,16 @@ function sharingSection(s) {
             ? h('div', { class: 'small', style: { marginTop: '4px' } }, 'If the name is not found (for example over VPN), try ', s.host_addresses.by_ip.join(' or '))
             : null)
       : s.host_enabled
-        ? h('div', { class: 'note' }, 'Once the tracker has been restarted, the other PC opens ',
+        ? h('div', { class: 'note' }, 'Once HELM has been restarted, the other PC opens ',
             h('span', { class: 'mono', style: { fontWeight: '700' } }, address), ' in Edge or Chrome and signs in with the passcode.')
         : null;
   const el = h('div', { class: 'share-box' },
     h('h4', {}, 'Share with another PC'),
     h('div', { class: 'lead' },
-      'Lets a second operator open this tracker from their own PC and edit at the same time. The database stays on this PC; ',
+      'Lets a second operator open HELM from their own PC and edit at the same time. The database stays on this PC; ',
       'their PC only shows it. This PC has to be on, awake and on the company network (or VPN) for them to connect. ',
-      'While sharing is on, the tracker keeps running after you close the window, so they stay connected.'),
-    h('label', { class: 'check-label' }, f.host_enabled, 'Share this tracker on the company network'),
+      'While sharing is on, HELM keeps running after you close the window, so they stay connected.'),
+    h('label', { class: 'check-label' }, f.host_enabled, 'Share HELM on the company network'),
     h('div', { class: 'form-grid' },
       h('div', { class: 'f' }, h('label', {}, 'Your name'), f.host_user_name),
       h('div', { class: 'f span2' }, h('label', {}, 'Passcode for the other PC'), f.host_passcode),
@@ -237,8 +240,8 @@ function sharingSection(s) {
     status,
     s.sharing_now
       ? h('div', { class: 'quit-row' },
-          h('button', { class: 'btn danger', onclick: () => quitTracker().catch((e) => toast(e.message, { kind: 'error' })) }, 'Quit tracker'),
-          h('span', { class: 'small muted' }, 'Stops the tracker on this PC and disconnects the other PC. Closing the window does not.'))
+          h('button', { class: 'btn danger', onclick: () => quitTracker().catch((e) => toast(e.message, { kind: 'error' })) }, 'Quit HELM'),
+          h('span', { class: 'small muted' }, 'Stops HELM on this PC and disconnects the other PC. Closing the window does not.'))
       : null);
   const values = () => {
     const out = {
@@ -253,7 +256,7 @@ function sharingSection(s) {
 }
 
 const TANK_FIELDS = [
-  ['gross_safe_fill', 'Gross safe fill', 'The limit the tracker warns against (red when a balance goes over it)'],
+  ['gross_safe_fill', 'Gross safe fill', 'The limit HELM warns against (red when a balance goes over it)'],
   ['net_safe_fill', 'Net safe fill', 'Kept for reference; shown when you hover over a tank card'],
   ['min_circ', 'Min circulation', 'Amber when a balance drops below it'],
   ['rate_in', 'Rate in /hr', ''],

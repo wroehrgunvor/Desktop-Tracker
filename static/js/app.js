@@ -150,7 +150,7 @@ async function boot() {
     await startSession(); // on another PC this waits at the sign-in screen
     await loadMeta();
   } catch (err) {
-    document.body.innerHTML = `<div class="empty">Cannot reach the tracker server: ${err.message}</div>`;
+    document.body.innerHTML = `<div class="empty">Cannot reach the HELM server: ${err.message}</div>`;
     return;
   }
   initBoard();
@@ -199,7 +199,7 @@ async function boot() {
   else if (deep === 'help') helpModal();
   refreshBackup();
   setInterval(refreshBackup, 5000);
-  startLive(); // while the tracker is shared: the other person's changes, and who is online
+  startLive(); // while HELM is shared: the other person's changes, and who is online
   if (!isRemote()) {
     // Tells the launcher this PC's window is still open.
     setInterval(() => post('/heartbeat').catch(() => {}), 15000);

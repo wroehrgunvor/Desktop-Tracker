@@ -47,7 +47,7 @@ export function upload(files, { movementId = null, docType = null } = {}) {
   return api('/documents/upload', { method: 'POST', form });
 }
 
-/** Fetch a file from the tracker and hand it to the browser as a download (used from another PC). */
+/** Fetch a file from HELM and hand it to the browser as a download (used from another PC). */
 export async function download(path, fallbackName) {
   const res = await fetch('/api' + path, { headers: { 'X-FOT-Client': CLIENT } });
   if (!res.ok) {

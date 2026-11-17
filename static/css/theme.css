@@ -20,7 +20,7 @@ body { font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   border-bottom: 1px solid var(--line); box-shadow: 0 1px 2px rgba(16, 24, 40, .04);
 }
 .brand { display: flex; align-items: center; gap: 8px; font-size: 14.5px; letter-spacing: 0; margin-right: 10px; }
-.brand-dot { width: 20px; height: 20px; flex: none; background: url(/static/img/lion-64.png) center / contain no-repeat; }
+.brand-dot { width: 20px; height: 20px; flex: none; background: url(/static/img/helm-64.png) center / contain no-repeat; }
 .tabs { gap: 2px; }
 .tabs button { color: #475569; padding: 5px 11px; border-radius: 6px; font-size: 13.5px; }
 .tabs button:hover { color: var(--text); background: #f1f4f8; }

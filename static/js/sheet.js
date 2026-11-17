@@ -2,7 +2,7 @@
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
 import { post } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast } from './util.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName } from './util.js';
 import { slug, openFields } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel } from './cells.js';
 import { wireReorder } from './reorder.js';
@@ -22,7 +22,7 @@ function buildCols() {
   return [
     { key: 'open', kind: 'head' },
     { key: 'move_date', label: 'Date', kind: 'date', cls: 'c-date' },
-    { key: 'stage', label: 'Stage', kind: 'select', cls: 'c-stage', options: () => meta.stages },
+    { key: 'stage', label: 'Stage', kind: 'select', cls: 'c-stage', options: () => meta.stages.map((s) => [s, stageName(s)]) },
     { key: 'movement_type', label: 'Type', kind: 'select', cls: 'c-type', options: () => meta.movement_types.map((t) => [t, sentenceCase(t)]) },
     { key: 'description', label: 'Movement', kind: 'text', cls: 'c-desc', multiline: true },
     { key: 'deal', label: 'Deal', kind: 'open', cls: 'c-deal' },
@@ -107,7 +107,7 @@ function flagText(w) {
     const hit = /,\s*([\d,]+)\s+(over|under)/i.exec(w.detail || '');
     if (tank && hit) return hit[2].toLowerCase() === 'over' ? `${tank} +${hit[1]} over` : `${tank} −${hit[1]} low`;
   }
-  if (w.code === 'allocation_mismatch') return 'Tanks ≠ deal';
+  if (w.code === 'unbalanced') return `≠ ${fmtNum(w.gap_bbl)}`; // how many barrels apart the two sides are
   if (w.code === 'unallocated') return 'No tank';
   if (w.code === 'paperwork') { // the column is headed "To do", so the chip only names what is missing
     const miss = w.missing || [];
@@ -153,7 +153,7 @@ function moveRow(m, today) {
         return cell(col, '', h('span', {
           class: `pill stage stage-${m.stage} ${m.is_potential ? 'is-potential' : ''}`,
           title: m.is_potential ? 'Potential — not yet firm' : null,
-        }, m.stage, m.is_potential ? ' ?' : null));
+        }, stageName(m.stage), m.is_potential ? ' ?' : null));
       // Whole cells are filled, as in the sheet: one colour family per column.
       case 'movement_type': // "Transfer" fits the column
         return cell(col, `fill ty-${type}`, m.movement_type === 'TANK TRANSFER' ? 'Transfer' : sentenceCase(m.movement_type), sentenceCase(m.movement_type));

@@ -54,7 +54,7 @@ async def lifespan(app: FastAPI):
 
 
 # No interactive API pages: once the tracker is shared they would be open to anyone on the network.
-app = FastAPI(title="Fuel Oil Ops Tracker", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="HELM", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # The launcher sets these for a real run; on their own they describe a tracker only this PC can reach.
 app.state.hosting = False
 app.state.port = None
@@ -107,14 +107,14 @@ async def gatekeeper(request: Request, call_next):
             who.name = sharing.read_token(request.cookies.get(sharing.COOKIE), settings)
             if path != "/api/session":
                 if who.name is None:
-                    return _refuse(401, "Sign in with the tracker passcode", sign_in=True)
+                    return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
                 if _host_only(path):
                     return _refuse(403, "That can only be done on the host PC")
         # A web page somewhere else must not be able to post to the tracker through this browser.
         origin = request.headers.get("origin")
         if (request.method in WRITE_METHODS and origin
                 and urlsplit(origin).netloc.lower() != (request.headers.get("host") or "").lower()):
-            return _refuse(403, "Request refused: it did not come from the tracker window")
+            return _refuse(403, "Request refused: it did not come from the HELM window")
 
     token = sharing.enter(who)
     try:
@@ -639,7 +639,8 @@ def _deal_defaults(values: dict, existing: dict | None, payload: dict) -> dict:
         values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit") or "BBL", merged.get("grade"))
     elif existing is not None and ("contract_unit" in values or "grade" in values) and "est_bbl_per_unit" not in payload:
         old_default = default_bbl_per_unit(existing.get("contract_unit"), existing.get("grade"))
-        if existing.get("est_bbl_per_unit") in (None, old_default):
+        # a figure for the old unit means nothing for a new one; a figure typed in by hand survives a change of grade
+        if merged.get("contract_unit") != existing.get("contract_unit") or existing.get("est_bbl_per_unit") in (None, old_default):
             values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit"), merged.get("grade"))
     return values
 

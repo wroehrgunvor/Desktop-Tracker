@@ -361,6 +361,30 @@ class SharingTest(unittest.TestCase):
         conn.close()
         self.assertEqual(len(list((self.tmp / "PreUpgrade").glob(f"schema3_before_schema{db.SCHEMA_VERSION}_*.db"))), 1)
 
+    def test_5c_schema_upgrade_puts_metric_tons_in_thousands(self):
+        from app import domain
+        path = self.tmp / "schema4.db"
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        db.init_db(conn)
+        conn.execute("INSERT INTO movements (id, move_code, move_date, movement_type, location) "
+                     "VALUES (1, 'FO-2611-001', '2026-11-05', 'BARGE', 'BOSTCO')")
+        conn.execute("INSERT INTO deal_legs (movement_id, side, grade, contract_qty, contract_unit, est_bbl_per_unit) VALUES "
+                     "(1, 'SELL', 'LSFO', 7000, 'MT', 6.65), (1, 'SELL', 'HSFO', 35500, 'MT', 6.35), "
+                     "(1, 'BUY', 'LSFO', 47, 'KB', 1000), (1, 'SELL', 'LSFO', 7, 'MT', 6.65), (1, 'SELL', NULL, NULL, 'MT', NULL)")
+        db.set_meta(conn, "schema_version", "4")  # as schema 4 left it: metric tons one by one
+        self.assertEqual(db.pending_upgrades(conn), ["mt_thousands"])
+        db.init_db(conn)
+        legs = [dict(r) for r in conn.execute("SELECT * FROM deal_legs ORDER BY id")]
+        self.assertEqual([(d["contract_qty"], d["est_bbl_per_unit"]) for d in legs],
+                         [(7.0, 6.65), (35.5, 6.35), (47.0, 1000.0), (7.0, 6.65), (None, None)])  # a 7 already in thousands is left
+        self.assertEqual([domain.deal_bbl(d) for d in legs[:3]], [46550.0, 225425.0, 47000.0])  # the barrels are what they were
+        self.assertEqual((db.pending_upgrades(conn), db.get_meta(conn, "schema_version")), ([], str(db.SCHEMA_VERSION)))
+        db.init_db(conn)  # and it never runs twice
+        self.assertEqual(conn.execute("SELECT contract_qty FROM deal_legs WHERE id = 1").fetchone()[0], 7.0)
+        conn.close()
+        self.assertEqual(len(list((self.tmp / "PreUpgrade").glob(f"schema4_before_schema{db.SCHEMA_VERSION}_*.db"))), 1)
+
 
 class FakeWindow:
     """Stands in for the Edge app window the launcher opens."""

@@ -19,7 +19,8 @@ log = logging.getLogger("tracker.db")
 # 2: IOR file # and demurrage retired from movements; inspector update / final report document types.
 # 3: movements.updated_by (who last changed it, once the tracker is shared with a second PC).
 # 4: deal_legs.sort_order (deal legs dragged into an order of the user's own).
-SCHEMA_VERSION = 4
+# 5: MT quantities are in thousands of metric tons ("7 mt"), as KB is for barrels; existing ones are divided by 1,000.
+SCHEMA_VERSION = 5
 _active_path: Path | None = None
 
 
@@ -193,6 +194,14 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("document_types")
     if "sort_order" not in {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}:
         steps.append("deal_order")
+    # Up to schema 4 an MT quantity was in single metric tons. Nothing in the shape shows it, so the version decides.
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        version = int(row[0]) if row else None
+    except (sqlite3.OperationalError, TypeError, ValueError):
+        version = None
+    if version is not None and version < 5:
+        steps.append("mt_thousands")
     return steps
 
 
@@ -263,6 +272,14 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
             _rebuild_documents(conn)
         if "deal_order" in steps:
             conn.execute("ALTER TABLE deal_legs ADD COLUMN sort_order INTEGER")
+        if "mt_thousands" in steps:
+            # 7,000 MT becomes 7 MT (thousand metric tons); bbl per metric ton stays as it is, so the barrels do not change.
+            # Anything under 100 was already typed the desk's way.
+            conn.execute("UPDATE deal_legs SET contract_qty = ROUND(contract_qty / 1000.0, 6) "
+                         "WHERE contract_unit = 'MT' AND contract_qty >= 100")
+        # Recorded with the steps, so a step that converts values can never run twice.
+        conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(SCHEMA_VERSION),))
         conn.commit()
     except BaseException:
         conn.rollback()

@@ -149,9 +149,9 @@ def save_settings(updates: dict) -> dict:
         merged["host_user_name"] = str(merged["host_user_name"] or "").strip()[:40]
         if merged["host_enabled"]:
             if not merged["host_user_name"]:
-                raise ValueError("Enter your name before sharing the tracker")
+                raise ValueError("Enter your name before sharing HELM")
             if not merged["host_passcode_hash"]:
-                raise ValueError("Set a passcode before sharing the tracker")
+                raise ValueError("Set a passcode before sharing HELM")
             if not merged["host_secret"]:
                 merged["host_secret"] = secrets.token_hex(32)
 

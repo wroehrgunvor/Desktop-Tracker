@@ -1,6 +1,9 @@
-"""Make the "Fuel Oil Ops Tracker" shortcut (lion head icon) on the Desktop and in the Start menu.
+"""Make the "HELM" shortcut (Atlas holding up the world) on the Desktop and in the Start menu.
 
 Run it again if the project folder is moved:   .venv\\Scripts\\python.exe make_shortcut.py
+
+Shortcuts this script made under the program's earlier name are replaced, and one already pinned to the
+taskbar is given the new icon where it sits (Windows keeps a pin's name until it is unpinned and pinned again).
 
 Pin either shortcut to the taskbar. The shortcut carries the same taskbar identity that Edge gives the
 tracker's window, so the open tracker sits on the pinned icon (clicking the pin switches to it) instead
@@ -9,13 +12,16 @@ of showing up as a second button. Windows only: uses the shell's own COM objects
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NAME = "Fuel Oil Ops Tracker"
-ICON = ROOT / "static" / "img" / "lion.ico"
+NAME = "HELM"
+FULL_NAME = "HELM - Hub for Logistics, Execution, and Movements"
+EARLIER_NAMES = ("Fuel Oil Ops Tracker",)
+ICON = ROOT / "static" / "img" / "helm.ico"
 # Edge names an --app window after the page address without its port ("127.0.0.1_/") and the profile
 # folder it runs in ("EdgeProfile", see run_tracker.pyw). Measured on Edge, on two different ports.
 APP_ID = "MSEdge.127.0.0.1_/.EdgeProfile.Default"
@@ -96,7 +102,7 @@ def write(lnk: Path) -> None:
     call(link, SET_ARGS, f'"{ROOT / "run_tracker.pyw"}"')
     call(link, SET_WORKDIR, str(ROOT))
     call(link, SET_ICON, str(ICON), 0)
-    call(link, SET_DESCRIPTION, "Fuel oil schedule, tank balances and documents")
+    call(link, SET_DESCRIPTION, FULL_NAME)
     store = interface(link, IID_IPropertyStore)
     key, value = app_id_key(), PROPVARIANT(vt=VT_LPWSTR, text=APP_ID)
     call(store, SET_VALUE, ctypes.byref(key), ctypes.byref(value))
@@ -119,6 +125,21 @@ def read(lnk: Path) -> dict:
             "app_id": value.text if value.vt == VT_LPWSTR else None}
 
 
+def is_ours(lnk: Path) -> bool:
+    """True for a shortcut that starts this program (never touch anything else that happens to share the name)."""
+    try:
+        return lnk.is_file() and "run_tracker.pyw" in read(lnk)["arguments"]
+    except OSError:
+        return False
+
+
+def make(lnk: Path) -> None:
+    write(lnk)
+    back = read(lnk)
+    ok = back["app_id"] == APP_ID and Path(back["icon"]) == ICON and Path(back["target"]).name.lower() == "pythonw.exe"
+    print(f"{'OK ' if ok else 'CHECK '} {lnk}\n     {back}")
+
+
 def main() -> int:
     missing = [p for p in (ROOT / ".venv" / "Scripts" / "pythonw.exe", ROOT / "run_tracker.pyw", ICON) if not p.is_file()]
     if missing:
@@ -126,11 +147,18 @@ def main() -> int:
         return 1
     ole32.CoInitialize(None)
     for folder in (known_folder(FOLDER_DESKTOP), known_folder(FOLDER_PROGRAMS)):
-        lnk = folder / f"{NAME}.lnk"
-        write(lnk)
-        back = read(lnk)
-        ok = back["app_id"] == APP_ID and Path(back["icon"]) == ICON and Path(back["target"]).name.lower() == "pythonw.exe"
-        print(f"{'OK ' if ok else 'CHECK '} {lnk}\n     {back}")
+        make(folder / f"{NAME}.lnk")
+        for earlier in EARLIER_NAMES:
+            old = folder / f"{earlier}.lnk"
+            if is_ours(old):
+                old.unlink()
+                print(f"Removed {old}")
+    pins = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Internet Explorer" / "Quick Launch" / "User Pinned" / "TaskBar"
+    pinned = [pins / f"{name}.lnk" for name in (NAME, *EARLIER_NAMES) if is_ours(pins / f"{name}.lnk")]
+    for lnk in pinned:
+        make(lnk)  # same file, new icon: the pin stays where it is
+    if any(lnk.stem != NAME for lnk in pinned):
+        print(f'\nThe taskbar pin has the new icon but keeps its old name. To rename it: unpin it, then pin "{NAME}".')
     print('\nTo pin: right-click the shortcut - "Show more options" - "Pin to taskbar" (or find it in Start and pin from there).')
     return 0
 

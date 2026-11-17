@@ -93,7 +93,7 @@ export function relDay(s, today) {
 
 const UNIT_LABELS = { BBL: 'bbl', KB: 'kb', MT: 'mt', CARS: 'cars' };
 
-/** "20 kb", "7,000 mt", "5 cars" — contract quantity the way it is said on the desk. */
+/** "20 kb", "7 mt" (thousand metric tons), "5 cars" — contract quantity the way it is said on the desk. */
 export function fmtQty(qty, unit) {
   if (qty == null || qty === '') return '';
   const q = Number(qty);
@@ -168,6 +168,10 @@ export function isTyping(e) {
   const t = e.target;
   return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
 }
+
+// What each stage is called on screen. The stored names are unchanged, so existing data needs no conversion.
+const STAGE_NAMES = { Booked: 'New Deal', Planned: 'Confirmed', Gauged: 'In Progress' };
+export const stageName = (s) => STAGE_NAMES[s] || s;
 
 export function options(values, current, { blank = false, blankLabel = '—' } = {}) {
   const out = [];

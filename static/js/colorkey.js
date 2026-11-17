@@ -1,6 +1,6 @@
 // Colour coding helpers. The colours themselves live in static/css/colors.css (one palette for every view);
 // this module only hands out the class names and builds the "Colour key" pop-up.
-import { h, sentenceCase } from './util.js';
+import { h, sentenceCase, stageName } from './util.js';
 
 /** "TANK TRANSFER" -> "TANK-TRANSFER", "N/A" -> "N-A": the tail of a colour class name. */
 export const slug = (s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-');
@@ -61,10 +61,10 @@ export function colorKeyBody() {
       group('Incoterm', fills('inco', ['FOB', 'DAP', 'CIF', 'N/A'])),
       group('Inspector', fills('insp', ['AMSPEC', 'NMK', 'CAMIN', 'INTERTEK', 'INSPECTORATE', 'SGS', 'N/A'])),
       group('Stage',
-        h('div', { class: 'ck-chips' }, PRE_GAUGE.concat(['Gauged', 'Actualized']).map((s) => h('span', { class: `pill stage stage-${s}` }, s)))),
+        h('div', { class: 'ck-chips' }, PRE_GAUGE.concat(['Gauged', 'Actualized']).map((s) => h('span', { class: `pill stage stage-${s}` }, stageName(s))))),
       group('Deal side',
         h('div', { class: 'ck-chips' }, h('span', { class: 'side side-BUY' }, 'BUY'), h('span', { class: 'side side-SELL' }, 'SELL'), h('span', { class: 'side side-INTERNAL' }, 'INT'))),
-      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are the tracker\'s own.')));
+      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are HELM\'s own.')));
 }
 
 /** "Colour key" button with a pop-up panel, for the bar above the schedule. */

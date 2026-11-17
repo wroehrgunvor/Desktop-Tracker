@@ -86,7 +86,7 @@ def validate_snapshot(path: Path) -> None:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         missing = REQUIRED_TABLES - tables
         if missing:
-            raise ValueError("Not a tracker database (missing " + ", ".join(sorted(missing)) + ")")
+            raise ValueError("Not a HELM database (missing " + ", ".join(sorted(missing)) + ")")
     finally:
         conn.close()
 

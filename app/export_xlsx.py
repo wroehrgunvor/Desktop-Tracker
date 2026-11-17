@@ -11,6 +11,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from . import config, db, domain
+from .constants import STAGE_LABELS
 
 EXPORT_NAME = "Fuel Oil Schedule - Latest.xlsx"
 HEADER_FILL = PatternFill("solid", fgColor="FFDC6D")
@@ -95,7 +96,7 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         )
         incoterms = "/".join(sorted({d["incoterm"] for d in deals if d.get("incoterm")}))
         warn = "; ".join(w["title"] for w in warnings.get(m["id"], []))
-        row = [domain.parse_date(m["move_date"]), m["stage"], "Yes" if m["is_potential"] else "",
+        row = [domain.parse_date(m["move_date"]), STAGE_LABELS.get(m["stage"], m["stage"]), "Yes" if m["is_potential"] else "",
                m["movement_type"], m.get("description"), trades, m.get("t4_number"), m.get("transport"),
                incoterms, m["location"], m.get("linkage"), m.get("inspector")]
         row += [per_tank.get(t) for t in tank_ids] + [None] + [running[t] for t in tank_ids] + [warn, m["move_code"]]
@@ -148,7 +149,8 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         for d in ds.deals.get(m["id"], []):
             ws.append([m["move_code"], domain.parse_date(m["move_date"]), d["side"], d.get("trade_number"),
                        d.get("counterparty"), d.get("grade"), d.get("incoterm"), d.get("contract_qty"),
-                       d.get("contract_unit"), d.get("est_bbl_per_unit"), domain.deal_bbl(d),
+                       "000 MT" if d.get("contract_unit") == "MT" else d.get("contract_unit"),  # 7 = 7,000 metric tons
+                       d.get("est_bbl_per_unit"), domain.deal_bbl(d),
                        "Yes" if d.get("is_platts_window") else "", d.get("term_stem"), d.get("term_lifting_no"),
                        d.get("notes")])
             ws.cell(ws.max_row, 2).number_format = "dd-mmm-yy"
@@ -189,12 +191,12 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         ws.append([m["move_code"] if m else "(unassigned)", d["doc_type"], d["filename"], d["rel_path"], d["added_at"]])
 
     info = wb.create_sheet("About", 0)
-    info["A1"] = "Fuel Oil Ops Tracker — read-only snapshot"
+    info["A1"] = "HELM (Hub for Logistics, Execution, and Movements) — read-only snapshot"
     info["A1"].font = Font(bold=True, size=14)
     info["A3"] = "Generated"
     info["B3"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     info["A4"] = "Source"
-    info["B4"] = "Edit data in the Ops Tracker app; changes made in this file are not imported back."
+    info["B4"] = "Edit data in HELM; changes made in this file are not imported back."
     info["A5"] = "Colours"
     info["B5"] = "Yellow tank cell = planned (no actual yet). Red balance = over Gross Safe Fill. Amber = under Min Circ."
     info.column_dimensions["A"].width = 14

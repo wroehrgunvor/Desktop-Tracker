@@ -2,7 +2,7 @@
 // and everything that has gone through it — movements, gauges and COA samples on one timeline.
 import { get } from './api.js';
 import { state } from './state.js';
-import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, toast, niceTicks, shortT4, sentenceCase } from './util.js';
+import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
 import { slug } from './colorkey.js';
 import { openDoc } from './drawer.js';
 import { coaDialog, ago, freshness, SPEC_PRIORITY } from './coas.js';
@@ -413,7 +413,7 @@ function historyPanel(t, latest) {
         title: r.planned ? 'Planned — not yet actualised' : 'Actual',
       }, h('span', {}, fmtSigned(r.v))),
       balCell,
-      h('td', {}, h('span', { class: `pill stage stage-${m.stage}` }, m.stage)),
+      h('td', {}, h('span', { class: `pill stage stage-${m.stage}` }, stageName(m.stage))),
       h('td', { class: `mono ${m.linkage ? 'lk-done' : ''}` }, stack(m.linkage)),
       h('td', { class: m.inspector ? `fill insp-${slug(m.inspector)}` : '' }, m.inspector || '')));
   }

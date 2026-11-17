@@ -126,9 +126,10 @@ class TrackerSmokeTest(unittest.TestCase):
                                                  "location": "BOSTCO", "description": "Test sale 7kt LSFO"}).json()
             m = c.post(f"/api/movements/{m['id']}/deals", json={
                 "side": "SELL", "trade_number": "ZS261199999.004", "counterparty": "Test",
-                "grade": "LSFO", "incoterm": "FOB", "contract_qty": 7000, "contract_unit": "MT",
+                "grade": "LSFO", "incoterm": "FOB", "contract_qty": 7, "contract_unit": "MT",  # 7 mt = 7,000 metric tons
                 "is_platts_window": True}).json()
             self.assertEqual(m["deals"][0]["est_bbl_per_unit"], 6.65)
+            self.assertAlmostEqual(m["deals"][0]["bbl_equiv"], 46550.0)
             self.assertEqual(m["deals"][0]["term_stem"], "ZS261199999")
             self.assertEqual(m["deals"][0]["term_lifting_no"], 4)
             codes = {w["code"] for w in m["warnings"]}
@@ -141,17 +142,31 @@ class TrackerSmokeTest(unittest.TestCase):
             self.assertAlmostEqual(m["tank_legs"][0]["planned_bbl"], -46550.0)
             self.assertNotIn("unallocated", {w["code"] for w in m["warnings"]})
 
-            # A movement with both a buy and a sell needs no tank: no flag, whatever the volumes,
-            # and the buy is listed above the sell even though the sell was entered first.
+            # A movement with both a buy and a sell needs no tank, and the buy is listed above the sell
+            # even though the sell was entered first. The two sides are flagged while they are more than 5% apart.
             b2b = c.post("/api/movements", json={"move_date": "2026-11-27", "movement_type": "BARGE",
                                                    "location": "BOSTCO", "description": "Back to back"}).json()
             b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={
-                "side": "SELL", "counterparty": "Buyer Co", "contract_qty": 7000, "contract_unit": "MT"}).json()
-            self.assertIn("unallocated", {w["code"] for w in b2b["warnings"]})  # a sell alone still needs a tank
+                "side": "SELL", "counterparty": "Buyer Co", "contract_qty": 7, "contract_unit": "MT"}).json()
+            self.assertEqual({w["code"] for w in b2b["warnings"]}, {"unallocated"})  # a sell alone still needs a tank
             b2b = c.post(f"/api/movements/{b2b['id']}/deals", json={
                 "side": "BUY", "counterparty": "Seller Co", "contract_qty": 40, "contract_unit": "KB"}).json()
-            self.assertNotIn("unallocated", {w["code"] for w in b2b["warnings"]})
             self.assertEqual([d["side"] for d in b2b["deals"]], ["BUY", "SELL"])
+            off = [w for w in b2b["warnings"] if w["code"] == "unbalanced"]
+            self.assertEqual({w["code"] for w in b2b["warnings"]}, {"unbalanced"})  # 40,000 bought, 46,550 sold
+            self.assertEqual((off[0]["gap_bbl"], off[0]["detail"]),
+                             (6550, "In 40,000 bbl (bought 40,000), out 46,550 bbl (sold 46,550): 6,550 bbl apart (14%)"))
+            buy_leg = next(d for d in b2b["deals"] if d["side"] == "BUY")
+            b2b = c.put(f"/api/deals/{buy_leg['id']}", json={"contract_qty": 47}).json()
+            self.assertEqual(b2b["warnings"], [])  # 47 kb against 7 mt: 450 bbl apart, 1%
+            # a tank on the same side as the buy puts it out again; taking the same barrels out of another tank does not
+            b2b = c.post(f"/api/movements/{b2b['id']}/tank-legs", json={"tank_id": "30-1", "planned_bbl": -3000}).json()
+            self.assertEqual([w["gap_bbl"] for w in b2b["warnings"] if w["code"] == "unbalanced"], [3450])
+            b2b = c.post(f"/api/movements/{b2b['id']}/tank-legs", json={"tank_id": "30-2", "planned_bbl": 3000}).json()
+            self.assertNotIn("unbalanced", {w["code"] for w in b2b["warnings"]})
+            for leg in b2b["tank_legs"]:
+                c.delete(f"/api/tank-legs/{leg['id']}")
+            b2b = c.get(f"/api/movements/{b2b['id']}").json()
             planned = next(s for s in b2b["checklist"] if s["stage"] == "Planned")
             self.assertTrue(all(item["ok"] for item in planned["items"]))
             on_board = next(x for x in c.get("/api/board").json()["movements"] if x["id"] == b2b["id"])
@@ -183,11 +198,11 @@ class TrackerSmokeTest(unittest.TestCase):
             self.assertEqual(len(c.get(f"/api/movements/{b2b['id']}").json()["deals"]), 4)
             self.assertEqual(c.delete(f"/api/movements/{b2b['id']}").status_code, 200)
 
-            # Over-allocation -> Allocation Mismatch; overfill -> Tank Limit Breach
+            # Over-allocation -> the sides no longer balance; overfill -> Tank Limit Breach
             leg_tank = m["tank_legs"][0]["tank_id"]
             c.post(f"/api/movements/{m['id']}/tank-legs", json={"tank_id": leg_tank, "planned_bbl": -20000})
             m = c.get(f"/api/movements/{m['id']}").json()
-            self.assertIn("allocation_mismatch", {w["code"] for w in m["warnings"]})
+            self.assertIn("unbalanced", {w["code"] for w in m["warnings"]})
 
             big = c.post("/api/movements", json={"move_date": "2026-11-26", "movement_type": "VESSEL",
                                                    "location": "BOSTCO"}).json()
