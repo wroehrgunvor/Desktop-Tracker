@@ -117,6 +117,10 @@ class Projection:
     eod: dict[date, dict[str, float]]
     prior_book: dict[tuple[date, str], float]
     tank_ids: list[str]
+    # Within a day, in the order its movements are listed: what a tank holds right after each movement,
+    # and the lowest and highest it stands that day (after any of its movements, or at the close).
+    after: dict[tuple[int, str], float] = field(default_factory=dict)  # (movement id, tank)
+    span: dict[tuple[date, str], tuple[float, float]] = field(default_factory=dict)  # (day, tank) -> (lowest, highest)
 
     def balance(self, day: date, tank_id: str) -> float:
         if day in self.eod:
@@ -125,18 +129,28 @@ class Projection:
             return 0.0
         return self.eod[self.end][tank_id]
 
+    def extremes(self, day: date, tank_id: str) -> tuple[float, float]:
+        close = self.balance(day, tank_id)
+        return self.span.get((day, tank_id), (close, close))
+
 
 def project(ds: Dataset, end: date, include_potential=True, skip_gauge_ids=()) -> Projection:
-    """Daily end-of-day balances. A gauge on day D replaces the book balance at EOD of D."""
+    """Daily end-of-day balances. A gauge on day D replaces the book balance at EOD of D.
+    Also the balance after each movement in the course of its day, taking the day's movements in their order."""
     deltas: dict[tuple[date, str], float] = defaultdict(float)
+    moves: dict[date, list[tuple[int, dict[str, float]]]] = defaultdict(list)  # a day's movements, in order: net per tank
     dates: list[date] = []
-    for m in ds.movements.values():
+    for m in ds.movements.values():  # loaded by date, then the order of the rows within the day
         if m["is_potential"] and not include_potential:
             continue
         d = parse_date(m["move_date"])
+        net: dict[str, float] = defaultdict(float)
         for leg in ds.legs.get(m["id"], []):
             deltas[(d, leg["tank_id"])] += effective_bbl(leg)
+            net[leg["tank_id"]] += effective_bbl(leg)
             dates.append(d)
+        if net:
+            moves[d].append((m["id"], net))
     gauges: dict[tuple[date, str], float] = {}
     for g in ds.gauges:
         if g["id"] in skip_gauge_ids:
@@ -151,17 +165,33 @@ def project(ds: Dataset, end: date, include_potential=True, skip_gauge_ids=()) -
     bal = {t: 0.0 for t in tank_ids}
     eod: dict[date, dict[str, float]] = {}
     prior: dict[tuple[date, str], float] = {}
+    after: dict[tuple[int, str], float] = {}
+    span: dict[tuple[date, str], tuple[float, float]] = {}
+
+    def stands(day, t, level):
+        low, high = span.get((day, t), (level, level))
+        span[(day, t)] = (min(low, level), max(high, level))
+
     day = start
     while day <= end:
+        run = dict(bal)  # as the day opens
+        for mid, net in moves.get(day, ()):
+            for t, v in net.items():
+                if t in run:
+                    run[t] += v
+                    after[(mid, t)] = run[t]
+                    stands(day, t, run[t])
         for t in tank_ids:
             book = bal[t] + deltas.get((day, t), 0.0)
             if (day, t) in gauges:
                 prior[(day, t)] = book
                 book = gauges[(day, t)]
             bal[t] = book
+            if (day, t) in span:
+                stands(day, t, book)
         eod[day] = dict(bal)
         day += timedelta(days=1)
-    return Projection(start, end, eod, prior, tank_ids)
+    return Projection(start, end, eod, prior, tank_ids, after, span)
 
 
 def horizon(ds: Dataset, today: date, extra_days=LOOKAHEAD_DAYS) -> date:
@@ -301,25 +331,30 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
         pos = deal_position(ds, mid)
         bostco_physical = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
 
-        # Tank limit breach (projected, i.e. today or later)
+        # Tank limit breach (projected, i.e. today or later): what the tank holds right after this movement, taking
+        # the day's movements in the order they are listed. So a tank that goes over in the course of a day is
+        # flagged on the movement that takes it over, also when a later movement brings it back by the close.
         if day >= today:
             for tank_id in sorted({leg["tank_id"] for leg in legs}):
                 tank = ds.tank_by_id[tank_id]
-                bal = proj.balance(day, tank_id)
+                close = proj.balance(day, tank_id)
+                bal = proj.after.get((mid, tank_id), close)
                 state = limit_state(tank, bal)
+                where = f"{tank_id} at {_fmt(bal)} bbl after this movement on {day:%d-%b}"
+                closing = "" if abs(close - bal) < 0.5 else (
+                    f"; the day closes at {_fmt(close)}" + ("" if limit_state(tank, close) else ", back within limits"))
                 if state == "danger":
                     warns.append({
                         "code": "tank_limit", "severity": "danger", "tank_id": tank_id,
                         "title": f"{tank_id} over safe fill",
-                        "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
-                                  f"{_fmt(bal - tank['gross_safe_fill'])} over Gross Safe Fill {_fmt(tank['gross_safe_fill'])}",
+                        "detail": f"{where}, {_fmt(bal - tank['gross_safe_fill'])} over Gross Safe Fill "
+                                  f"{_fmt(tank['gross_safe_fill'])}{closing}",
                     })
                 elif state == "warning":
                     warns.append({
                         "code": "tank_limit", "severity": "warning", "tank_id": tank_id,
                         "title": f"{tank_id} below min circulation",
-                        "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
-                                  f"{_fmt(tank['min_circ'] - bal)} under Min Circ {_fmt(tank['min_circ'])}",
+                        "detail": f"{where}, {_fmt(tank['min_circ'] - bal)} under Min Circ {_fmt(tank['min_circ'])}{closing}",
                     })
 
         # The two sides do not balance: what is bought or drawn from tanks against what is sold or put into tanks.
@@ -641,18 +676,18 @@ def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
         first: dict[str, str] = {}
         for i in range(0, LOOKAHEAD_DAYS + 1):
             day = today + timedelta(days=i)
-            bal = proj.balance(day, t["id"])
-            state = limit_state(t, bal)
+            low, high = proj.extremes(day, t["id"])  # in the course of the day, not only at its close
+            state = limit_state(t, high) if limit_state(t, high) == "danger" else limit_state(t, low)
             if state:
                 first.setdefault(state, day.isoformat())
             if state == "danger":
-                excess = bal - t["gross_safe_fill"]
+                excess = high - t["gross_safe_fill"]
                 if worst is None or worst["kind"] != "danger" or excess > worst["excess"]:
-                    worst = {"kind": "danger", "date": day.isoformat(), "bbl": bal, "excess": excess}
+                    worst = {"kind": "danger", "date": day.isoformat(), "bbl": high, "excess": excess}
             elif state == "warning" and (worst is None or worst["kind"] == "warning"):
-                short = t["min_circ"] - bal
+                short = t["min_circ"] - low
                 if worst is None or short > worst["excess"]:
-                    worst = {"kind": "warning", "date": day.isoformat(), "bbl": bal, "excess": short}
+                    worst = {"kind": "warning", "date": day.isoformat(), "bbl": low, "excess": short}
         if worst:
             worst["since"] = first[worst["kind"]]  # first day of that breach within the look-ahead
         out.append({

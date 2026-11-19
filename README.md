@@ -135,7 +135,7 @@ exactly what is still missing.
 
 | Flag | Shows when |
 |---|---|
-| Tank limit | A tank on the movement closes that day over gross safe fill or under minimum circulation |
+| Tank limit | Right after the movement, a tank on it stands over gross safe fill or under minimum circulation. The day's rows are taken in the order they are in, so a tank that goes over during a day is flagged on the row that takes it over, even when a later row brings it back by the close. Drag the rows into the order things happen in; the flag follows. The tank's card at the top warns of it too. |
 | `≠ 7,237` (Not balanced) | What comes in (bought, or out of a tank) and what goes out (sold, or into a tank) are more than 5% apart. The number is the barrels in between; hover for both sides. Not shown once the movement is Actualized, since delivered barrels rarely match the nomination. |
 | No tank | A BOSTCO movement at New Deal or Confirmed has no tank leg and does not have both a buy and a sell |
 | To do | A past movement is missing its linkage, an actual volume, or the final inspection report |

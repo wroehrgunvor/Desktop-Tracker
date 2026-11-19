@@ -78,6 +78,8 @@ export function helpModal() {
           h('b', {}, '+ New Movement'), ' or ', h('b', {}, '+ Add row'), ' on a day adds a line; the ', h('b', {}, '›'), ' at the start of a row opens the movement ',
           'for deal legs, incoterm, location, laycan, notes, documents and its checklist. ',
           'To show the order a day\'s operations happen in, drag a row up or down by the ', h('b', {}, '›'), ' at its start; it stays within its day. ',
+          'The tank limits are checked after each row in that order, so a tank that goes over during a day is flagged on the row that takes it over, ',
+          'even when the day closes within limits. ',
           'A movement\'s deal legs are listed buys first; drag a leg up or down in the Deal cell to put them in your own order. ',
           'Quantities in MT are metric tons (KB is thousand barrels): 7,000 mt of LSFO counts as 47,237 bbl, the API table\'s figure at 20 °API ',
           '(HSFO is taken at 11 °API). Type the cargo\'s API on the deal leg to use the table\'s figure for that API instead. ',
