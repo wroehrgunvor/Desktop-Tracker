@@ -35,9 +35,14 @@ export function svg(tag, attrs = {}, ...children) {
 const nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const nf2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+const nfUpTo = new Map(); // other precisions: up to that many decimals, none padded on
+
+/** dp 0: whole number; dp 2: always two decimals; any other dp: up to that many (an SG, an API, bbl per metric ton). */
 export function fmtNum(v, dp = 0) {
   if (v == null || v === '' || Number.isNaN(Number(v))) return '';
-  return (dp === 2 ? nf2 : nf0).format(Number(v));
+  if (dp === 0 || dp === 2) return (dp === 2 ? nf2 : nf0).format(Number(v));
+  if (!nfUpTo.has(dp)) nfUpTo.set(dp, new Intl.NumberFormat('en-US', { maximumFractionDigits: dp }));
+  return nfUpTo.get(dp).format(Number(v));
 }
 
 export function fmtSigned(v, dp = 0) {
@@ -107,6 +112,27 @@ export function shortT4(s, lead = '…') {
     const parts = x.split('-');
     return parts.length > 3 ? `${lead}${parts.slice(-2).join('-')}` : x;
   }).join(' / ');
+}
+
+/** The part of a trade number the desk goes by, with ZS/ZP and the year-month dropped:
+ *  "ZS261133177410" -> "33177410", "ZS260619454.006" -> "19454.006". Any other shape is left as it is. */
+export function shortTrade(s) {
+  const t = String(s || '').trim().toUpperCase();
+  return /^Z[PS]\d{4}(\d[\d.]*)$/.exec(t)?.[1] || t;
+}
+
+/** The linkage numbers in a movement's linkage text ("048845FUO / 048846FUO"), in order, each once. They may be
+ *  typed one per line or with / , ; between them; numbers with only spaces between them are split as well.
+ *  app/constants.py has the same rule. */
+export function linkageList(text) {
+  const out = [];
+  for (const part of String(text || '').toUpperCase().split(/[/,;\n]+/)) {
+    const p = part.trim();
+    for (const one of /^(\d{6}FUO\s+)+\d{6}FUO$/.test(p) ? p.split(/\s+/) : [p]) {
+      if (one && !out.includes(one)) out.push(one);
+    }
+  }
+  return out;
 }
 
 export function sentenceCase(s) {

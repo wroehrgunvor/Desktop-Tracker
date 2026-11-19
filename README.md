@@ -27,14 +27,15 @@ operator can work in it from their own PC.
 The first run of `run_tracker.bat` creates `.venv` and installs the packages. If the project folder moves, run
 `.venv\Scripts\python.exe make_shortcut.py` to remake the shortcuts.
 
-### The four views
+### The five views
 
 | View | Key | What it is for |
 |---|---|---|
 | **Operations Board** | `1` | The schedule: one row per movement, grouped by day, with a column per tank and the closing balance of each day. |
 | **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
-| **Term Deals & Open Docs** | `3` | Term contracts and their liftings, paperwork still to chase, and documents not yet linked to a movement. |
+| **To Do** | `3` | Every open action in the order it is needed, the month's liftings against each term contract, and documents not yet linked to a movement. |
 | **COAs** | `4` | Drop each certificate of analysis here. Shows every tank's latest specs and how recent they are. |
+| **Adjustments** | `5` | A calculator: convert units by API gravity, and work out an API or a viscosity price adjustment. Nothing typed there is saved. |
 
 ### Editing the schedule
 
@@ -46,16 +47,20 @@ It works like the spreadsheet: click a cell and type. There is no Save button.
   (yellow); press **A** or **Ctrl Enter** to make it the actual (green).
 - The **›** at the start of a row opens the movement panel: deal legs, laycan, notes, tank allocation, checklist and
   documents.
+- Drag a row up or down by that **›** to show the order the day's operations happen in. A line shows where it will
+  go, **Esc** cancels, **Ctrl Z** undoes it. A row stays within its day; change its date to move it to another. A
+  new row, a copy, or a row moved in from another day goes after the day's other rows.
 
 | Key | In the schedule |
 |---|---|
 | `↑ ↓ ← →` | Move the cell cursor |
 | `Enter` | Edit the cell; again to save and move down |
 | `Tab` | Save and move across |
-| `Alt Enter` | New line inside Movement |
+| `Alt Enter` | New line inside Movement; the next linkage number inside Linkage |
 | `Delete` | Empty the cell |
 | `A` | Tank cell: planned ↔ actual |
 | `Ctrl Enter` | Tank cell: save as actual |
+| `Ctrl C` | Copy the cell; in Linkage, the number you clicked |
 | `Ctrl Z` | Undo |
 
 | Key | When no cell is selected |
@@ -78,6 +83,15 @@ A **movement** is one row: a vessel, barge, rail delivery, tank transfer or book
 - **Tank legs** are the barrels into (+) or out of (−) each tank. Each holds a planned volume and, once gauged, an
   actual. Balances use the actual where there is one, otherwise the planned.
 - A movement with both a buy and a sell does not need a tank: the product goes straight through.
+- Until a movement has its linkage number, the **Linkage** column shows the **trade number** of each deal leg in
+  grey, in line with the leg in the Deal cell and without ZS/ZP and the year-month: `ZS261133177410` shows as
+  `33177410`, `ZS260619454.006` as `19454.006`. Hover, or click the cell and read the line under the grid, for the
+  full numbers. To copy one, click it and press **Ctrl C**: the full number goes to the clipboard (with two legs,
+  the one you clicked). Type the linkage in the cell as usual and it takes over.
+- A movement can have as many **linkage numbers** as it needs, for example one per grade or one for product in
+  transit. In the Linkage cell type one per line (**Alt Enter** for the next); in the panel each number has its own
+  box, **+ Add linkage** opens another and **✕** takes one away. The board shows them one above the other. A
+  document that names any one of them is matched to the movement.
 
 **Quantities**
 
@@ -85,10 +99,19 @@ A **movement** is one row: a vessel, barge, rail delivery, tank transfer or book
 |---|---|---|
 | `BBL` | Barrels | 1 |
 | `KB` | Thousand barrels | 1,000 |
-| `MT` | Metric tons | 6.35 bbl/mt for HSFO, 6.65 for everything else |
+| `MT` | Metric tons | From the API conversion table: 6.3473 bbl/mt for HSFO (11 °API), 6.7482 for everything else (20 °API) |
 | `CARS` | Rail cars | 550 per car |
 
-So 7,000 MT of LSFO counts as 46,550 bbl. The figure is saved on each deal leg and can be overridden there.
+So 7,000 MT of LSFO counts as 47,237 bbl. The figure is saved on each deal leg and can be overridden there.
+
+On a leg in metric tons, type the cargo's **API** and the barrels per metric ton come from the table at that API
+instead of the default (18.9 °API gives 6.6992). If a tank on the movement has a certificate, its latest API is
+offered as a button beside the leg; it is never filled in by itself. Empty the API box to go back to the default,
+or type your own bbl/mt, which clears the API. Legs entered before the table was added keep the figure they had.
+
+**Price sliders.** Every deal leg has two boxes, **API slider** and **Viscosity slider**. Ticking one puts a purple
+tag beside the leg's quantity on the board (`A`, `V` or `A+V`) and, once the movement's date has passed, a To Do
+line to work the adjustment out.
 
 ### Stages
 
@@ -113,11 +136,43 @@ exactly what is still missing.
 | Flag | Shows when |
 |---|---|
 | Tank limit | A tank on the movement closes that day over gross safe fill or under minimum circulation |
-| `≠ 6,550` (Not balanced) | What comes in (bought, or out of a tank) and what goes out (sold, or into a tank) are more than 5% apart. The number is the barrels in between; hover for both sides. |
+| `≠ 7,237` (Not balanced) | What comes in (bought, or out of a tank) and what goes out (sold, or into a tank) are more than 5% apart. The number is the barrels in between; hover for both sides. Not shown once the movement is Actualized, since delivered barrels rarely match the nomination. |
 | No tank | A BOSTCO movement at New Deal or Confirmed has no tank leg and does not have both a buy and a sell |
 | To do | A past movement is missing its linkage, an actual volume, or the final inspection report |
 
 The **Attention** bar above the grid counts each flag; click one to show only those rows.
+
+### To Do
+
+The **To Do** tab lines up what every movement still needs, one line per action, in the order it is needed:
+Overdue, Today, Tomorrow, This week, Later, and To close out.
+
+| When | What is listed | Needed by |
+|---|---|---|
+| Before the move | Deal leg and quantities, tank, transport, inspector, T4 # (BOSTCO) | The laycan start, or the movement date if no laycan is set |
+| Before the move, from the incoterm | COA to the buyer; terminal nomination on a Platts-window deal; who nominates the vessel, clears the dock and appoints the inspector | The day before laycan for the COA; 72 hours before for a Platts-window nomination |
+| Before the move | A tank over or under its limit, volumes that don't balance | The movement date |
+| After the move | Shore actuals, the inspector's final report, linkage | Shown with the days since it moved |
+| After the move | "Work out the API adjustment" / "Work out the viscosity adjustment", for each deal leg with that slider box ticked | Stays until it is ticked off, or the box is unticked |
+
+- **Us** means it is ours to do; **Waiting** means the counterparty has to act. That comes from the incoterm on the
+  deal leg, so set one. The buttons at the top show only one or the other.
+- Click a line to open its movement. A line goes by itself when its data is in.
+- For what HELM cannot see, such as a COA you have sent, click the **✓** at the start of the line to tick it off.
+  It leaves the list and the counts; **Undo** on the message puts it straight back.
+- **Done** at the top shows the ticked-off lines with who ticked each and when; click a ✓ there to put its line
+  back. A ticked-off line stays off for that movement until it is put back, for both operators.
+- Ticking a line off changes nothing else: a tank-limit or not-balanced flag still shows on the board, and the
+  movement's checklist still shows what is missing.
+- Movements before the "Track open paperwork from" date in Settings are left out.
+
+**Term contracts** sit beside the list. Deal legs with a trade number like `ZS260619454.006` are grouped into a
+contract automatically. Type what the contract commits to each month (in kb, mt, bbl or cars) and each row shows,
+for the month chosen with the arrows, what is lifted, what is scheduled, and what is left. Liftings count at their
+contract quantity; one counts as lifted once it is In Progress or Actualized. Click a contract to list its liftings.
+
+**Documents with no movement** appear under that, only when there are any, with **Auto-Match** to suggest the
+movement each belongs to.
 
 ### Emails and PDFs
 
@@ -138,6 +193,25 @@ the panel later.
 
 Drop a certificate on the **COAs** tab. The tank, sample date and specs are read for you to check. Each tank then
 shows its latest specs, how many days ago it was sampled, and whether product has gone into the tank since.
+
+### Adjustments
+
+Three calculators side by side. What is typed stays in the window until HELM is closed; nothing is saved, backed up
+or sent anywhere.
+
+- **Convert by API** — type an API gravity or a specific gravity (either fills the other) and a quantity in mt, bbl
+  or kb. It gives the specific gravity, pounds per gallon, barrels per metric ton, and the quantity in barrels and
+  metric tons. The figures are the desk's API conversion table, worked out for any API rather than looked up:
+  SG = 141.5 ÷ (131.5 + API); lb/gal = SG × 8.32828; bbl/mt = 2204.62125 ÷ (lb/gal × 42).
+- **API adjustment** — average price, premium, quantity, and the contract and actual API. The price moves with
+  actual SG ÷ contract SG: adjusted price = (average + premium) × that multiple, and the total settlement is the
+  quantity × the adjusted price. Each SG is filled in from its API; type over one to use another figure, and a note
+  shows what the table gives.
+- **Viscosity adjustment** — average price, premium, quantity and the actual viscosity, against a slider in
+  $/bbl per cSt: added below the contract viscosity, deducted above it, at the exact reading. It starts from base
+  60 cSt (below: 0.045 to 45, 0.07 to 30, 0.12 to 20, 0.18 beyond; above: 0.03 to 75, 0.02 to 100, 0.01 beyond).
+  Change the base, the bands and the rates to the deal's own; empty a band's "to" box for one flat rate from
+  there on. **Reset slider** puts the starting one back.
 
 ### Settings
 
@@ -218,19 +292,21 @@ The folder is still called `FuelOilOpsTracker`, the program's earlier name, so t
 |---|---|
 | `tanks` | Each tank's grade, gross and net safe fill, minimum circulation, rates |
 | `movements` | One row of the schedule: date, type, location, stage, transport, T4 #, linkage, inspector, laycan, notes |
-| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, order |
+| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, the API it was taken at, the two slider boxes, order |
 | `tank_legs` | Barrels into or out of a tank on a movement: planned, BOL, actual |
 | `gauges` | Month-end gauge readings and their gain or loss against book |
 | `documents` | Filed emails and PDFs, their type, and the movement they belong to |
 | `coas` | Specs read from a certificate, for a tank and sample date |
 | `list_entries` | Entries added to the drop-down lists in Settings |
+| `term_contracts` | The monthly volume typed for a term contract on the To Do tab |
+| `todo_done` | Lines of the To Do list ticked off by hand: the movement, the line, who and when |
 
-Balances, flags, checklists and reminders are not stored. They are worked out from these tables each time a view
+Balances, flags, checklists, reminders and the To Do list are not stored. They are worked out from these tables each time a view
 loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 7). At start, and after a restore, HELM compares the database with
+The database carries a schema number (currently 10). At start, and after a restore, HELM compares the database with
 what the code expects, takes a copy into `PreUpgrade`, and applies the missing steps in one transaction: all of them
 or none.
 
@@ -242,9 +318,9 @@ or none.
 | `make_shortcut.py` | Makes the HELM shortcuts with the icon and taskbar identity |
 | `importer.py` | One-time import of the Terminal sheet of the old workbook (opened read-only) |
 | `app/api.py` | Every request the screens make |
-| `app/domain.py` | Tank projection, flags, stage checklist, balance check |
+| `app/domain.py` | Tank projection, flags, stage checklist, balance check, the To Do list, term contracts |
 | `app/db.py` | Schema and upgrades |
-| `app/constants.py` | Built-in lists, default conversions, identifier patterns |
+| `app/constants.py` | Built-in lists, default conversions, the API conversion formulas, identifier patterns |
 | `app/lists.py` | The lists that can be added to in Settings |
 | `app/mailread.py`, `app/intake.py` | Reading emails and PDFs, and working out what they would change |
 | `app/coa.py` | Reading certificates of analysis |
@@ -253,6 +329,7 @@ or none.
 | `app/sharing.py` | Sign-in for the second PC, and the feed of recent changes |
 | `app/config.py` | Paths and settings |
 | `static/` | The screens: `index.html`, `css/`, `js/` (one module per view or concern), `img/` (icon) |
+| `static/js/convert.js`, `static/js/adjust.js` | The Adjustments tab: the conversion and adjustment arithmetic, and its screen. Runs in the window only |
 | `tests/` | Unit tests |
 
 ---

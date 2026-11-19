@@ -128,8 +128,8 @@ class TrackerSmokeTest(unittest.TestCase):
                 "side": "SELL", "trade_number": "ZS261199999.004", "counterparty": "Test",
                 "grade": "LSFO", "incoterm": "FOB", "contract_qty": 7000, "contract_unit": "MT",
                 "is_platts_window": True}).json()
-            self.assertEqual(m["deals"][0]["est_bbl_per_unit"], 6.65)
-            self.assertAlmostEqual(m["deals"][0]["bbl_equiv"], 46550.0)
+            self.assertEqual(m["deals"][0]["est_bbl_per_unit"], 6.7482)  # the API table at 20 API
+            self.assertAlmostEqual(m["deals"][0]["bbl_equiv"], 47237.4)
             self.assertEqual(m["deals"][0]["term_stem"], "ZS261199999")
             self.assertEqual(m["deals"][0]["term_lifting_no"], 4)
             codes = {w["code"] for w in m["warnings"]}
@@ -139,7 +139,7 @@ class TrackerSmokeTest(unittest.TestCase):
             self.assertEqual(fob["items"][0]["due"], "2026-11-22")  # 72h pre-laycan for Platts
             m = c.post(f"/api/movements/{m['id']}/provisional-leg", json={}).json()
             self.assertEqual(m["stage"], "Planned")
-            self.assertAlmostEqual(m["tank_legs"][0]["planned_bbl"], -46550.0)
+            self.assertAlmostEqual(m["tank_legs"][0]["planned_bbl"], -47237.4)
             self.assertNotIn("unallocated", {w["code"] for w in m["warnings"]})
 
             # A movement with both a buy and a sell needs no tank, and the buy is listed above the sell
@@ -153,15 +153,15 @@ class TrackerSmokeTest(unittest.TestCase):
                 "side": "BUY", "counterparty": "Seller Co", "contract_qty": 40, "contract_unit": "KB"}).json()
             self.assertEqual([d["side"] for d in b2b["deals"]], ["BUY", "SELL"])
             off = [w for w in b2b["warnings"] if w["code"] == "unbalanced"]
-            self.assertEqual({w["code"] for w in b2b["warnings"]}, {"unbalanced"})  # 40,000 bought, 46,550 sold
+            self.assertEqual({w["code"] for w in b2b["warnings"]}, {"unbalanced"})  # 40,000 bought, 47,237 sold
             self.assertEqual((off[0]["gap_bbl"], off[0]["detail"]),
-                             (6550, "In 40,000 bbl (bought 40,000), out 46,550 bbl (sold 46,550): 6,550 bbl apart (14%)"))
+                             (7237, "In 40,000 bbl (bought 40,000), out 47,237 bbl (sold 47,237): 7,237 bbl apart (15%)"))
             buy_leg = next(d for d in b2b["deals"] if d["side"] == "BUY")
             b2b = c.put(f"/api/deals/{buy_leg['id']}", json={"contract_qty": 47}).json()
-            self.assertEqual(b2b["warnings"], [])  # 47 kb against 7,000 mt: 450 bbl apart, 1%
+            self.assertEqual(b2b["warnings"], [])  # 47 kb against 7,000 mt: 237 bbl apart
             # a tank on the same side as the buy puts it out again; taking the same barrels out of another tank does not
             b2b = c.post(f"/api/movements/{b2b['id']}/tank-legs", json={"tank_id": "30-1", "planned_bbl": -3000}).json()
-            self.assertEqual([w["gap_bbl"] for w in b2b["warnings"] if w["code"] == "unbalanced"], [3450])
+            self.assertEqual([w["gap_bbl"] for w in b2b["warnings"] if w["code"] == "unbalanced"], [2763])
             b2b = c.post(f"/api/movements/{b2b['id']}/tank-legs", json={"tank_id": "30-2", "planned_bbl": 3000}).json()
             self.assertNotIn("unbalanced", {w["code"] for w in b2b["warnings"]})
             for leg in b2b["tank_legs"]:
@@ -202,6 +202,11 @@ class TrackerSmokeTest(unittest.TestCase):
             leg_tank = m["tank_legs"][0]["tank_id"]
             c.post(f"/api/movements/{m['id']}/tank-legs", json={"tank_id": leg_tank, "planned_bbl": -20000})
             m = c.get(f"/api/movements/{m['id']}").json()
+            self.assertIn("unbalanced", {w["code"] for w in m["warnings"]})
+            # once Actualized it is no longer flagged: delivered barrels rarely match the nomination
+            done = c.put(f"/api/movements/{m['id']}", json={"stage": "Actualized"}).json()
+            self.assertNotIn("unbalanced", {w["code"] for w in done["warnings"]})
+            m = c.put(f"/api/movements/{m['id']}", json={"stage": m["stage"]}).json()
             self.assertIn("unbalanced", {w["code"] for w in m["warnings"]})
 
             big = c.post("/api/movements", json={"move_date": "2026-11-26", "movement_type": "VESSEL",

@@ -2,12 +2,12 @@
 // sheet.js draws the cells; this module moves the cursor, opens an editor inside a cell and saves what was typed.
 import { post, put, del } from './api.js';
 import { state, refreshBoard, movementById } from './state.js';
-import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName } from './util.js';
+import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName, linkageList } from './util.js';
 import { confirmDialog } from './modals.js';
 import { isConflict, resolveConflict, withWas } from './share.js';
 
-let ctx = null;      // { host, col(key), navCols(), rowIds(), open(id), close(), changed(), afterEdit() } — from sheet.js
-let sel = null;      // { id, col }: the cell the cursor is on
+let ctx = null;      // { host, col(key), navCols(), rowIds(), open(id), close(), changed(), afterEdit(), copyText(m, col, td, line) } — from sheet.js
+let sel = null;      // { id, col, line }: the cell the cursor is on, and the line in it that was clicked (if it has several)
 let editor = null;   // the open editor, if any
 const undoStack = [];
 const FEEDS_STAGE = new Set(['transport', 'inspector', 't4_number', 'linkage']);
@@ -18,7 +18,21 @@ export function initCells(context) {
   const cellAt = (e) => (e.target.closest('.cell-editor, button') ? null : e.target.closest('td[data-col]'));
   ctx.host.addEventListener('mousedown', (e) => {
     const cell = e.button === 0 && cellAt(e);
-    if (cell) select(Number(cell.parentElement.dataset.id), cell.dataset.col, { scroll: false });
+    if (!cell) return;
+    const on = e.target.closest('.t'); // in a cell with several lines: the line that was clicked
+    select(Number(cell.parentElement.dataset.id), cell.dataset.col, { scroll: false, line: on ? [...cell.querySelectorAll('.t')].indexOf(on) : null });
+  });
+  // Ctrl+C with the cursor on a cell copies what the cell holds, as in the spreadsheet. Text picked out with the
+  // mouse, and anything being typed in a box, is left to the browser.
+  document.addEventListener('copy', (e) => {
+    const at = !editor && state.view === 'board' && current();
+    if (!at || !getSelection().isCollapsed || document.activeElement?.matches('input, textarea, select') || document.querySelector('.modal-backdrop')) return;
+    const text = ctx.copyText(at.m, at.col, at.cell, sel.line);
+    if (!text) return;
+    e.clipboardData.setData('text/plain', text);
+    e.preventDefault();
+    const shown = text.replace(/\n/g, ' · ');
+    toast(`Copied ${shown.length > 70 ? `${shown.slice(0, 70)}…` : shown}`);
   });
   ctx.host.addEventListener('dblclick', (e) => {
     const cell = cellAt(e);
@@ -55,9 +69,9 @@ export function paint() {
   ctx.changed();
 }
 
-export function select(id, col, { scroll = true } = {}) {
+export function select(id, col, { scroll = true, line = null } = {}) {
   const moved = !sel || sel.id !== id;
-  sel = { id, col: col || sel?.col || 'description' };
+  sel = { id, col: col || sel?.col || 'description', line };
   state.selectedId = id;
   paint();
   if (scroll) td(id, sel.col)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -142,7 +156,7 @@ function offerNextStage(detail) {
 }
 
 async function saveField(m, col, raw) {
-  const value = raw.trim();
+  const value = col.list ? linkageList(raw).join(' / ') : raw.trim();
   const old = m[col.key] ?? '';
   if (value === old || (!value && !col.blank && col.kind !== 'text')) return;
   const detail = await guardedPut(`/movements/${m.id}`, { [col.key]: value }, m);
@@ -237,8 +251,9 @@ export function edit(typed) {
       return;
     }
     el = h('input', { type: 'text', class: 'num', value: typed ?? (legs[0] ? String(legs[0].effective_bbl) : '') });
-  } else if (col.multiline) {
-    const text = typed ?? (m[col.key] || '');
+  } else if (col.multiline || col.list) {
+    // a list (the linkage numbers) is typed one per line: Alt+Enter starts the next one
+    const text = typed ?? (col.list ? linkageList(m[col.key]).join('\n') : (m[col.key] || ''));
     el = h('textarea', { rows: text.split('\n').length, value: text });
   } else {
     el = h('input', { type: 'text', value: typed ?? (m[col.key] || '') });

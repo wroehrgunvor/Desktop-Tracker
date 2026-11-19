@@ -21,7 +21,11 @@ log = logging.getLogger("tracker.db")
 # 6: MT quantities are single metric tons again; a schema 5 database has its MT quantities multiplied back by 1,000.
 # 7: locations, inspectors, movement types, grades, incoterms and document types can be added to in Settings
 #    (list_entries); the CHECK constraints that fixed those lists are gone. The API checks the values (app/lists.py).
-SCHEMA_VERSION = 7
+# 8: term_contracts (the monthly volume of a term contract, set on the To Do tab). A new, empty table: no upgrade step.
+# 9: todo_done (lines of the To Do list ticked off by hand). A new, empty table: no upgrade step.
+# 10: deal_legs.api_gravity (the API a metric-ton leg is converted at) and api_slider / visc_slider (the deal has
+#     an API or viscosity price adjustment). Existing legs keep the bbl per metric ton they already have.
+SCHEMA_VERSION = 10
 _active_path: Path | None = None
 
 
@@ -107,7 +111,11 @@ CREATE TABLE IF NOT EXISTS deal_legs (
     term_stem TEXT,
     term_lifting_no INTEGER,
     notes TEXT,
-    sort_order INTEGER  -- position among the movement's legs once dragged into place; NULL = automatic (buys, then sells)
+    sort_order INTEGER,  -- position among the movement's legs once dragged into place; NULL = automatic (buys, then sells)
+    api_gravity REAL,  -- on a metric-ton leg: the API its bbl per metric ton was taken from the table at; NULL = default or typed
+    -- the deal has an API (gravity) price adjustment / a viscosity price adjustment
+    api_slider INTEGER NOT NULL DEFAULT 0,
+    visc_slider INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_deal_legs_movement ON deal_legs (movement_id);
 
@@ -147,6 +155,24 @@ CREATE TABLE IF NOT EXISTS list_entries (
     list TEXT NOT NULL,
     value TEXT NOT NULL,
     PRIMARY KEY (list, value)
+);
+
+-- What a term contract commits to each month. The contract itself is the term_stem its deal legs carry;
+-- the month's liftings are counted against this on the To Do tab.
+CREATE TABLE IF NOT EXISTS term_contracts (
+    term_stem TEXT PRIMARY KEY,
+    monthly_qty REAL NOT NULL,
+    monthly_unit TEXT NOT NULL DEFAULT 'KB' CHECK (monthly_unit IN {_in(UNITS)})
+);
+
+-- Lines of the To Do list that were ticked off by hand (domain.todo says what `line` is). The list itself is not
+-- stored: this only remembers which of a movement's lines to leave off it. Deleting the movement removes them.
+CREATE TABLE IF NOT EXISTS todo_done (
+    movement_id INTEGER NOT NULL REFERENCES movements(id) ON DELETE CASCADE,
+    line TEXT NOT NULL,
+    done_at TEXT NOT NULL,
+    done_by TEXT,
+    PRIMARY KEY (movement_id, line)
 );
 """
 
@@ -193,6 +219,9 @@ OPEN_LIST_COLUMNS = {
     "deal_legs": ("grade", "incoterm"),
     "documents": ("doc_type",),
 }
+# Columns deal_legs gained in schema 10, with the type each is added as.
+ADJUSTMENT_COLUMNS = {"api_gravity": "REAL", "api_slider": "INTEGER NOT NULL DEFAULT 0",
+                      "visc_slider": "INTEGER NOT NULL DEFAULT 0"}
 
 
 def _closed_lists(conn) -> list[str]:
@@ -213,8 +242,11 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("retired_fields")
     if "updated_by" not in columns:
         steps.append("updated_by")
-    if "sort_order" not in {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}:
+    deal_columns = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+    if "sort_order" not in deal_columns:
         steps.append("deal_order")
+    if not set(ADJUSTMENT_COLUMNS) <= deal_columns:
+        steps.append("adjustments")
     if _closed_lists(conn):
         steps.append("open_lists")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
@@ -322,6 +354,11 @@ def _run_upgrade(conn, steps: list[str]) -> None:
             conn.execute("ALTER TABLE movements ADD COLUMN updated_by TEXT")
         if "deal_order" in steps:
             conn.execute("ALTER TABLE deal_legs ADD COLUMN sort_order INTEGER")
+        if "adjustments" in steps:
+            have = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+            for column, kind in ADJUSTMENT_COLUMNS.items():
+                if column not in have:
+                    conn.execute(f"ALTER TABLE deal_legs ADD COLUMN {column} {kind}")
         if "open_lists" in steps:  # after the columns are in place: a rebuilt table has today's columns
             for table in _closed_lists(conn):
                 _rebuild(conn, table)

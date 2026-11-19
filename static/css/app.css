@@ -333,6 +333,11 @@ td.tank.actual { font-weight: 700; }
 .f > label, .form-grid label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .f > label.check-label, .check-label { display: flex; gap: 6px; align-items: center; font-weight: 400; font-size: 13px; color: var(--text); padding: 3px 0; cursor: pointer; }
 .f.hint-text { justify-content: flex-end; font-size: 11.5px; color: var(--muted); padding-bottom: 4px; }
+/* a movement's linkage numbers: a box each, as many as it needs */
+.linkages { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.linkage-row { display: flex; gap: 4px; align-self: stretch; }
+.linkage-row input { flex: 1; min-width: 0; }
+.linkages .linkbtn { font-size: 11.5px; }
 
 .warn-list { display: flex; flex-direction: column; gap: 5px; }
 .warn-item { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-radius: 6px; font-size: 12.5px; border: 1px solid transparent; }
@@ -469,13 +474,68 @@ tr.weekend td.date-cell { color: #6e7785; }
 .gauge-block { border-bottom: 1px solid var(--line-soft); padding: 7px 10px; }
 .gauge-head { display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
 
-/* ---------- terms view ---------- */
-.terms-layout { display: grid; grid-template-columns: 1.25fr 1fr; gap: 6px; flex: 1; min-height: 0; }
-.terms-layout.drop-empty { grid-template-columns: 1fr 270px; }
-.terms-layout > .col { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
-.terms-layout .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
-.terms-layout .panel .scroll { overflow: auto; flex: 1; }
-.terms-layout .panel.fit { flex: 0 1 auto; max-height: 48%; } /* only as tall as its rows, so the list below gets the room */
+/* ---------- To Do view: the list on the left; term contracts and unlinked documents on the right ---------- */
+.todo-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 6px; flex: 1; min-height: 0; }
+.todo-layout > .col { display: flex; flex-direction: column; gap: 6px; min-height: 0; min-width: 0; }
+.todo-layout .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.todo-layout .panel .scroll { overflow: auto; flex: 1; }
+.todo-layout .panel.fit { flex: 0 1 auto; max-height: 62%; } /* only as tall as its rows, so the documents below get the room */
+.todo-filter, .month-step { display: inline-flex; align-items: center; gap: 4px; }
+.todo-filter { margin-left: auto; }
+.month-step b { min-width: 68px; text-align: center; font-size: 12.5px; }
+
+table.todo-grid tr.todo-group td { background: #eef1f5; padding: 3px 8px; border-top: 1px solid #cfd6e0; border-bottom: 1px solid #cfd6e0; cursor: default; }
+table.todo-grid tr.todo-group:hover td { background: #eef1f5; }
+table.todo-grid tr.todo-group .n { margin: 0 8px 0 6px; color: var(--muted); font-variant-numeric: tabular-nums; }
+table.todo-grid tr.g-overdue td { background: var(--danger-soft); color: #7f151a; }
+table.todo-grid tr.g-overdue:hover td { background: var(--danger-soft); }
+table.todo-grid tr.g-today td, table.todo-grid tr.g-today:hover td { background: var(--accent-soft); }
+/* fixed columns, so the list never scrolls sideways: what is needed wraps if it must, the movement is cut short */
+table.todo-grid { table-layout: fixed; }
+table.todo-grid th:nth-child(1) { width: 30px; }
+table.todo-grid th:nth-child(2) { width: 130px; }
+table.todo-grid th:nth-child(3) { width: 72px; }
+table.todo-grid th:nth-child(4) { width: 31%; }
+table.todo-grid th:nth-child(6) { width: 13%; }
+/* the tick at the start of a line: an empty circle to tick it off by hand; filled on a ticked-off line, to put it back */
+table.todo-grid td.tick { padding: 0 0 0 8px; }
+.todo-check {
+  display: block; width: 18px; height: 18px; padding: 0; border-radius: 50%; cursor: pointer;
+  border: 1.5px solid #8592a3; background: #fff; color: #c3cad4; font-size: 11px; font-weight: 700; line-height: 15px; text-align: center;
+}
+.todo-check:hover, .todo-check:focus-visible { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+tr.done .todo-check { border-color: var(--ok); background: var(--ok); color: #fff; }
+tr.done .todo-check:hover, tr.done .todo-check:focus-visible { background: #fff; color: var(--ok); }
+table.todo-grid tr.done td.what .txt { text-decoration: line-through; color: var(--muted); font-weight: 500; }
+table.todo-grid tr.done td.what .status { opacity: .6; text-decoration: line-through; }
+table.todo-grid .done-by { margin-left: 8px; font-size: 11.5px; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.todo-filter .done-pick { margin-left: 8px; }
+table.todo-grid td.what { font-weight: 600; }
+table.todo-grid td.what .status { margin: 0; white-space: normal; }
+table.todo-grid td.pw-cp { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.todo-grid .mv-line { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; }
+table.todo-grid .mv-line > * { flex: none; }
+table.todo-grid .mv-line .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+table.todo-grid .mv-line .tr { flex: 0 30 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* the transport gives way first */
+table.todo-grid .mv-date { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+table.todo-grid tr.tentative .mv-line .t { font-style: italic; }
+.who { display: inline-block; min-width: 52px; text-align: center; border-radius: 3px; padding: 0 6px; font-size: 11.5px; font-weight: 700; line-height: 17px; }
+.who.us { background: #24405f; color: #fff; }
+.who.them { background: #fff; color: #4a5462; border: 1px dashed #9aa5b4; }
+
+table.term-grid td { vertical-align: top; }
+table.term-grid td.term-name b { margin-left: 5px; }
+table.term-grid .term-sub { margin: 1px 0 0 16px; display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--muted); }
+table.term-grid td.term-vol { white-space: nowrap; }
+table.term-grid .term-qty { width: 62px; text-align: right; padding: 1px 5px; font-variant-numeric: tabular-nums; }
+table.term-grid .term-unit { width: 58px; margin-left: 3px; padding: 1px 2px; }
+table.term-grid td.left { font-weight: 700; min-width: 86px; }
+table.term-grid td.left.over { color: var(--danger); }
+.term-bar { display: flex; height: 5px; margin-top: 3px; border-radius: 3px; overflow: hidden; background: #e3e8ee; }
+.term-bar i { display: block; height: 100%; }
+.term-bar .done { background: var(--ok); }
+.term-bar .plan { background: #e0c53a; }
+.lifts table.sub tr.in-month td { font-weight: 600; }
 .age-badge {
   display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px;
   font-size: 11px; font-weight: 600; background: #e6eaef; color: #3f4854; font-variant-numeric: tabular-nums;

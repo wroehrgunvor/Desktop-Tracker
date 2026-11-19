@@ -97,6 +97,7 @@ table.grid.tank-ledger td.tank { border-left: 1px solid var(--line); min-width: 
 table.grid.tank-ledger td.bal { font-weight: 600; min-width: 92px; }
 table.grid.tank-ledger tr.past td.bal:not(.danger):not(.warning) { color: #3a4553; }
 table.grid.tank-ledger tr.day-first td { border-top: 1px solid #cfd6e0; }
+table.grid.tank-ledger td.desc .t { white-space: pre-line; } /* a description on several lines keeps them */
 table.grid.tank-ledger tr.tentative td.desc .t { font-style: italic; }
 table.grid.tank-ledger .type-word { font-style: italic; opacity: .75; }
 table.grid.tank-ledger .stage { min-width: 0; }

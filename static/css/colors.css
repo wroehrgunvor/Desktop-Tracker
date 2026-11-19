@@ -135,8 +135,6 @@ table.grid td.lk-done { background: var(--c-linked) !important; color: var(--c-l
 .inco-CIF { background: var(--c-inco-cif); color: var(--c-inco-cif-ink); }
 .inco-N-A { background: var(--c-inco-na); color: var(--c-inco-na-ink); }
 
-/* "Still missing" items in Paperwork to chase are open blanks too */
-#view-terms .chip { background: var(--c-open); border-color: var(--c-open-line); color: var(--c-open-ink); }
 
 /* movement panel: Planned stays yellow until an Actual is typed in, then Actual shows green */
 table.sub.legs tr:has(input[data-key$=".actual_bbl"]:placeholder-shown) input[data-key$=".planned_bbl"] {

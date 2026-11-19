@@ -6,12 +6,13 @@ import { clearSelection, selection } from './cells.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } from './drawer.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
-import { initTerms, showTerms } from './terms.js';
+import { initTodo, showTodo } from './todo.js';
 import { initCoas, showCoas } from './coas.js';
+import { initAdjust } from './adjust.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'terms', 'coas'];
+const VIEWS = ['board', 'tanks', 'todo', 'coas', 'adjust'];
 
 function setView(view) {
   state.view = view;
@@ -21,7 +22,7 @@ function setView(view) {
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.view === view);
   if (view !== 'board') closeDrawer();
   if (view === 'tanks') showProjection();
-  if (view === 'terms') showTerms();
+  if (view === 'todo') showTodo();
   if (view === 'coas') showCoas();
 }
 
@@ -100,7 +101,7 @@ async function readFiles(files) {
       const waiting = r.results.some((x) => x.status === 'added');
       toast(reviewed
         ? `${rest} other file${rest > 1 ? 's' : ''}: ${summarizeUpload(r.results)}`
-        : `${summarizeUpload(r.results)} — nothing to read into the schedule${waiting ? '; it is under Unassigned documents (tab 3)' : ''}`,
+        : `${summarizeUpload(r.results)} — nothing to read into the schedule${waiting ? '; it is on the To Do tab, under Documents with no movement' : ''}`,
       { kind: reviewed ? '' : 'warn', timeout: 7000 });
     }
   } catch (err) {
@@ -133,8 +134,9 @@ function onKey(e) {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
-  if (e.key === '3') return setView('terms');
+  if (e.key === '3') return setView('todo');
   if (e.key === '4') return setView('coas');
+  if (e.key === '5') return setView('adjust');
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
@@ -156,8 +158,9 @@ async function boot() {
   initBoard();
   initDrawer();
   initProjection();
-  initTerms();
+  initTodo();
   initCoas();
+  initAdjust();
 
   document.getElementById('tabs').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');

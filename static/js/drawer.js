@@ -1,6 +1,6 @@
 import { api, post, put, del, upload } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList } from './util.js';
 import { confirmDialog } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass } from './colorkey.js';
@@ -15,6 +15,7 @@ let saveCount = 0;   // saves sent so far; a reload that started before one of t
 let staleBy = null;  // who changed this movement while the user was typing in it
 let checklistOpen = false;
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
+let linkageBlank = false;   // "+ Add linkage" was clicked: an empty box for the next number is showing
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
 
 export function initDrawer() {
@@ -77,6 +78,7 @@ async function reloadQuietly() {
 }
 
 export async function openDrawer(id) {
+  if (state.drawerId !== id) linkageBlank = false;
   state.drawerId = id;
   const el = drawerEl();
   el.classList.add('open');
@@ -95,6 +97,7 @@ export async function openDrawer(id) {
 }
 
 export function closeDrawer() {
+  linkageBlank = false;
   state.drawerId = null;
   current = null;
   staleBy = null;
@@ -279,7 +282,7 @@ async function duplicate() {
 }
 
 async function remove() {
-  const ok = await confirmDialog(`Delete ${current.move_code}? Its deal and tank legs are removed; linked documents move to the Unassigned Dropzone.`, { okLabel: 'Delete', danger: true });
+  const ok = await confirmDialog(`Delete ${current.move_code}? Its deal and tank legs are removed; linked documents wait on the To Do tab to be linked again.`, { okLabel: 'Delete', danger: true });
   if (!ok) return;
   const id = current.id;
   await del(`/movements/${id}`);
@@ -304,6 +307,41 @@ function renderWarnings() {
       : null)));
 }
 
+/** The movement's linkage numbers, a box each: as many as it needs (one per grade, one for product in transit).
+ *  They are saved together in the movement's linkage text as "A / B / C". */
+function linkageField(m) {
+  const numbers = linkageList(m.linkage);
+  const rows = numbers.length ? [...numbers] : [''];
+  if (linkageBlank && numbers.length) rows.push('');
+  const keyOf = (i) => `m.linkage.${i}`;
+  const typed = () => [...drawerEl().querySelectorAll('.linkage-row input')].map((x) => x.value); // what the boxes hold now
+  const saveAll = (values) => {
+    linkageBlank = false;
+    const text = linkageList(values.join('\n')).join(' / ');
+    if (text === numbers.join(' / ')) { render(); return; } // an empty box taken away again: nothing to save
+    save(`/movements/${m.id}`, { linkage: text });
+  };
+  const addBox = () => {
+    linkageBlank = true;
+    render();
+    drawerEl().querySelector(`[data-key="${keyOf(numbers.length)}"]`)?.focus();
+  };
+  return h('div', { class: 'f' },
+    h('label', {}, numbers.length > 1 ? `Linkage (${numbers.length})` : 'Linkage'),
+    h('div', { class: 'linkages' },
+      rows.map((v, i) => h('div', { class: 'linkage-row' },
+        textInput(keyOf(i), v, () => saveAll(typed()), { cls: 'mono', placeholder: '000000FUO' }),
+        rows.length > 1 ? h('button', {
+          class: 'btn xs', tabindex: -1, title: v ? `Remove linkage ${v} from this movement` : 'Take this empty box away',
+          onclick: () => saveAll(typed().filter((_, j) => j !== i)),
+        }, '✕') : null)),
+      h('button', {
+        class: 'linkbtn small', dataset: { key: 'm.linkage.add' },
+        title: 'Add another linkage number to this movement, for example one per grade or one for product in transit',
+        onclick: addBox,
+      }, '+ Add linkage')));
+}
+
 function renderFields() {
   const m = current;
   const meta = state.meta;
@@ -323,7 +361,7 @@ function renderFields() {
       field('Transport (vessel / barge / cars)', textInput('m.transport', m.transport, saveField('transport'), { placeholder: 'TBN' }), 'span2'),
       field('Inspector', selectInput('m.inspector', meta.inspectors, m.inspector, saveField('inspector'), { blank: true })),
       field('T4 #', textInput('m.t4_number', m.t4_number, saveField('t4_number'), { cls: 'mono', placeholder: 'KME-GUN-FUELOIL-000-XXX' }), 'span2'),
-      field('Linkage', textInput('m.linkage', m.linkage, saveField('linkage'), { cls: 'mono', placeholder: '000000FUO' })),
+      linkageField(m),
       field('Description', areaInput('m.description', m.description, saveField('description'), rowsFor(m.description)), 'span2'),
       field('Notes', areaInput('m.notes', m.notes, saveField('notes'), rowsFor(m.notes)), 'span2'),
     ));
@@ -346,6 +384,14 @@ function renderDeals() {
     const k = (f) => `d.${d.id}.${f}`;
     const isTerm = !!d.term_stem || d.term_lifting_no != null || termOpen.has(d.id);
     const unitWord = { KB: 'kb', MT: 'mt', CARS: 'car' }[d.contract_unit];
+    const isMt = d.contract_unit === 'MT';
+    const offers = m.coa_api || [];
+    const sliderBox = (f, label, what) => h('label', {
+      class: 'check-label',
+      title: `${what}. The board shows a tag on the leg, and once it has moved the To Do tab asks for the adjustment to be worked out (Adjustments tab).`,
+    },
+      h('input', { type: 'checkbox', checked: !!d[f], dataset: { key: k(f) }, onchange: (e) => save(`/deals/${d.id}`, { [f]: e.target.checked }) }),
+      label);
     return h('div', { class: 'leg-card', dataset: { id: d.id } },
       h('div', { class: 'leg-title' },
         m.deals.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to change the order of the legs' }, '⋮⋮') : null,
@@ -365,16 +411,37 @@ function renderDeals() {
         field('Trade #', textInput(k('trade_number'), d.trade_number, saveDeal(d, 'trade_number'), { cls: 'mono', placeholder: 'ZP… / ZS…' })),
         field('Grade', selectInput(k('grade'), meta.grades, d.grade, saveDeal(d, 'grade'), { blank: true })),
         field('Incoterm', selectInput(k('incoterm'), meta.incoterms, d.incoterm, saveDeal(d, 'incoterm'), { blank: true }))),
-      h('div', { class: 'leg-grid g2' },
+      h('div', { class: `leg-grid g2 ${isMt ? 'mt' : ''}` },
         field('Quantity', numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
         field('Unit', selectInput(k('contract_unit'), meta.units, d.contract_unit, saveDeal(d, 'contract_unit'))),
-        h('div', { class: 'f', title: `Used to estimate barrels. Default for this unit and grade: ${d.default_bbl_per_unit}` },
+        isMt ? h('div', { class: 'f', title: 'The API gravity of this cargo. With it, the barrels per metric ton come from the API conversion table instead of the default. Empty it to go back to the default.' },
+          h('label', {}, 'API'),
+          numInput(k('api_gravity'), d.api_gravity, saveDeal(d, 'api_gravity'), { dp: 1, placeholder: '°API' })) : null,
+        h('div', {
+          class: 'f',
+          title: d.api_gravity != null
+            ? `From the API conversion table at ${d.api_gravity} °API. Type a figure here to use your own instead.`
+            : `Used to estimate barrels. Default for this unit and grade: ${d.default_bbl_per_unit}.${isMt ? ' Type the API beside it to take the figure from the conversion table.' : ''}`,
+        },
           h('label', {}, unitWord ? `bbl/${unitWord}` : 'Conv.'),
-          numInput(k('est_bbl_per_unit'), d.est_bbl_per_unit, saveDeal(d, 'est_bbl_per_unit'), { dp: 2 })),
+          numInput(k('est_bbl_per_unit'), d.est_bbl_per_unit, saveDeal(d, 'est_bbl_per_unit'), { dp: isMt ? 4 : 2 })),
         field('Pricing', h('label', { class: 'check-label', title: 'FOB sales in the Platts window need the terminal nomination 72 h before laycan' },
           h('input', { type: 'checkbox', checked: !!d.is_platts_window, dataset: { key: k('platts') }, onchange: (e) => save(`/deals/${d.id}`, { is_platts_window: e.target.checked }) }),
           'Platts')),
         field('Notes', textInput(k('notes'), d.notes, saveDeal(d, 'notes')))),
+      h('div', { class: 'leg-extra' },
+        h('div', { class: 'f' },
+          h('label', {}, 'Price adjustment'),
+          h('div', { class: 'leg-checks' },
+            sliderBox('api_slider', 'API slider', 'This deal has an API (gravity) price adjustment'),
+            sliderBox('visc_slider', 'Viscosity slider', 'This deal has a viscosity price adjustment'))),
+        isMt && offers.length ? h('div', { class: 'f' },
+          h('label', {}, 'API on the tank\'s latest COA'),
+          h('div', { class: 'coa-api' }, offers.map((c) => h('button', {
+            class: `btn xs ${d.api_gravity === c.api ? 'primary' : ''}`,
+            title: `Tank ${c.tank_id}, sampled ${fmtDate(c.sample_date, true)}${c.from === 'SG' ? ' (worked out from its specific gravity)' : ''}. Click to use ${c.api} °API for this leg.`,
+            onclick: () => save(`/deals/${d.id}`, { api_gravity: c.api }),
+          }, `${c.tank_id} · ${c.api}`)))) : null),
       isTerm
         ? h('div', { class: 'leg-grid g3' },
             field('Term contract #', textInput(k('term_stem'), d.term_stem, saveDeal(d, 'term_stem'), { cls: 'mono', placeholder: 'e.g. ZS260619454' })),
@@ -528,7 +595,7 @@ function renderDocuments() {
     h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
-      class: 'btn xs', title: 'Move to Unassigned Dropzone',
+      class: 'btn xs', title: 'Take it off this movement; it then waits on the To Do tab to be linked',
       onclick: async () => { await put(`/documents/${d.id}`, { movement_id: null }); await openDrawer(m.id); refreshBoardSoon(); },
     }, 'Unlink'))));
   return h('div', { class: 'section' },

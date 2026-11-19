@@ -403,7 +403,7 @@ function historyPanel(t, latest) {
       dateCell,
       h('td', { class: 'mono t4' }, stack(m.t4_number)),
       h('td', { class: 'desc' },
-        h('span', { class: 't' }, lines.join(' · ') || m.move_code),
+        h('span', { class: 't' }, lines.join('\n') || m.move_code),
         m.is_potential ? h('span', { class: 'tag' }, 'potential') : null,
         afterCoa ? h('span', { class: 'tag after-coa', title: `Came in after the latest certificate's sample (${fmtDate(latest.sample_date, true)})` }, 'after COA') : null),
       h('td', { class: `transport ${typeClass(m.movement_type)}`, title: sentenceCase(m.movement_type) }, m.transport || h('span', { class: 'type-word' }, sentenceCase(m.movement_type))),

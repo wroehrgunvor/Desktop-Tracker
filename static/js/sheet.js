@@ -2,9 +2,9 @@
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
 import { post } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName } from './util.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade } from './util.js';
 import { slug, openFields, typeClass } from './colorkey.js';
-import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel } from './cells.js';
+import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel, pushUndo } from './cells.js';
 import { wireReorder } from './reorder.js';
 
 let host = null;   // the scrolling area holding the table
@@ -29,7 +29,7 @@ function buildCols() {
     { key: 'transport', label: 'Transport', kind: 'text', cls: 'c-transport' },
     { key: 'location', label: 'Location', kind: 'select', cls: 'c-loc', options: () => meta.locations },
     { key: 't4_number', label: 'T4 #', kind: 'text', cls: 'c-t4' },
-    { key: 'linkage', label: 'Linkage', kind: 'text', cls: 'c-linkage' },
+    { key: 'linkage', label: 'Linkage', kind: 'text', cls: 'c-linkage', list: true }, // as many numbers as needed, one per line
     { key: 'inspector', label: 'Inspector', kind: 'select', cls: 'c-insp', blank: true, options: () => meta.inspectors },
     ...meta.tanks.map((t) => ({ key: `tank:${t.id}`, label: t.id, kind: 'tank', cls: 'c-tank', tank: t.id })),
     { key: 'flags', label: 'To do', kind: 'open', cls: 'c-flags' },
@@ -50,6 +50,7 @@ export function initSheet(panel, callbacks) {
     close: () => hooks.close(),
     changed: renderBar,
     afterEdit: () => { if (pending) renderSheet(last); else renderBar(); },
+    copyText: copyValue,
   });
   // The legs of a deal can be dragged up and down inside their cell.
   wireReorder(host, {
@@ -66,6 +67,26 @@ export function initSheet(panel, callbacks) {
       }
     },
   });
+  // The rows of a day can be dragged up and down by the › at their start, to show the order things happen in.
+  wireReorder(host, {
+    item: 'tr[data-id]',
+    handle: 'td.rowhead',
+    fromButtons: true,
+    group: (tr) => tr.dataset.date,
+    busy: (flag) => { dragging = flag; if (!flag && pending) renderSheet(last); },
+    order: async (ids, tr) => {
+      const date = tr.dataset.date;
+      const before = last.rows.filter((m) => m.move_date === date).map((m) => m.id);
+      const send = (order) => post('/movements/order', { date, order });
+      try {
+        await send(ids.map(Number));
+        pushUndo(`order of ${fmtDay(date)}`, () => send(before));
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+      }
+      await refreshBoard();
+    },
+  });
 }
 
 // ---------------------------------------------------------------- cells
@@ -79,13 +100,22 @@ const tankEdge = (i, n) => `${i === 0 ? 'tank-first' : ''} ${i === n - 1 ? 'tank
 
 function dealText(m, between = '  /  ') {
   return m.deals.map((d) => [d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side), d.counterparty,
-    fmtQty(d.contract_qty, d.contract_unit), d.grade, d.incoterm, d.trade_number].filter(Boolean).join(' ')).join(between);
+    fmtQty(d.contract_qty, d.contract_unit), d.grade, d.incoterm, d.trade_number,
+    d.api_slider && '· API slider', d.visc_slider && '· viscosity slider'].filter(Boolean).join(' ')).join(between);
 }
 
 // Every deal leg gets its own line: side, incoterm, counterparty, then the quantity and the grade's colour in
 // columns of their own at the right, so a buy can be checked against its sell at a glance. The server lists
 // buys before sells unless the legs were dragged into another order (wireReorder in initSheet).
 // The grade's name is in the tooltip and in the line under the grid.
+/** A small tag on a leg whose deal has a price slider: A (API), V (viscosity) or A+V. The column is narrow, so letters. */
+function adjTag(d) {
+  if (!d.api_slider && !d.visc_slider) return null;
+  const names = [d.api_slider && 'API slider', d.visc_slider && 'Viscosity slider'].filter(Boolean);
+  return h('span', { class: 'adj-tag', title: `${names.join(' and ')}: this deal has a price adjustment to work out once it has moved` },
+    [d.api_slider && 'A', d.visc_slider && 'V'].filter(Boolean).join('+'));
+}
+
 function dealCell(col, m) {
   if (!m.deals.length) return cell(col, 'deal', ph('add deal'));
   const multi = m.deals.length > 1;
@@ -93,9 +123,24 @@ function dealCell(col, m) {
     h('span', { class: `side side-${d.side}` }, d.side === 'INTERNAL' ? 'INT' : d.side),
     h('span', { class: d.incoterm ? `inco inco-${slug(d.incoterm)}` : 'inco none' }, d.incoterm || ''),
     h('span', { class: 'cp' }, d.counterparty || (d.side === 'INTERNAL' ? 'Internal' : '—')),
+    adjTag(d),
     h('span', { class: 'qty' }, d.contract_qty != null ? fmtQty(d.contract_qty, d.contract_unit) : ''),
     h('span', { class: d.grade ? `gdot grade-word grade-word-${slug(d.grade)}` : 'gdot' }))),
   dealText(m, '\n') + (multi ? '\nDrag a line up or down to change the order' : ''));
+}
+
+const legWord = (d) => [d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side), d.counterparty].filter(Boolean).join(' ');
+
+/** Until a movement has its linkage number, the Linkage cell shows its deal legs' trade numbers in grey, shortened
+ *  to the part the desk goes by: one per leg, in line with the leg in the Deal cell. The full numbers are in the
+ *  hover text and the line under the grid. The cell is still where the linkage number is typed. */
+function tradeInLinkage(col, m, todo) {
+  const legs = m.deals.map((d) => (d.trade_number || '').trim());
+  if (!legs.some(Boolean)) return cell(col, `mono ${todo ? 'todo' : ''}`, ph('linkage'));
+  const tip = ['No linkage number yet (type it here). Click a trade # and press Ctrl C to copy it in full:',
+    ...m.deals.filter((d) => (d.trade_number || '').trim()).map((d) => `${d.trade_number}  ${legWord(d)}`)].join('\n');
+  return cell(col, `mono tn ${todo ? 'todo' : ''} ${legs.length > 1 ? 'stack' : ''}`,
+    legs.length > 1 ? legs.map((t) => h('div', { class: 't' }, shortTrade(t))) : shortTrade(legs[0]), tip);
 }
 
 const SHORT_MISSING = { 'Final inspection report': 'report', 'Actual bbl': 'actual', Linkage: 'linkage' };
@@ -145,7 +190,7 @@ function moveRow(m, today) {
     switch (col.key) {
       case 'open':
         return h('td', { class: 'rowhead' }, h('button', {
-          title: `Open ${m.move_code} — deal legs, documents, checklist`,
+          title: `Open ${m.move_code} — deal legs, documents, checklist\nDrag up or down to change its place in the day`,
           onclick: (e) => { e.currentTarget.blur(); select(m.id, null, { scroll: false }); hooks.open(m.id); },
         }, '›'));
       case 'move_date': return cell(col, 'date', fmtDate(m.move_date));
@@ -158,20 +203,27 @@ function moveRow(m, today) {
       case 'movement_type': // "Transfer" fits the column
         return cell(col, `fill ${type}`, m.movement_type === 'TANK TRANSFER' ? 'Transfer' : sentenceCase(m.movement_type), sentenceCase(m.movement_type));
       case 'description':
-        return cell(col, 'desc', h('span', { class: 't' }, lines.length ? lines.join(' · ') : ph('describe the movement')),
+        // a description typed on several lines (Alt Enter) shows them one above the other, like the deal legs
+        return cell(col, `desc ${lines.length > 1 ? 'multi' : ''}`,
+          lines.length > 1 ? lines.map((s) => h('div', { class: 't' }, s)) : h('span', { class: 't' }, lines[0] || ph('describe the movement')),
           [lines.join('\n'), m.window_start ? `Window ${fmtWindow(m.window_start, m.window_end)}` : null].filter(Boolean).join('\n'));
       case 'deal': return dealCell(col, m);
       // the sheet colours the transport cell by movement type; yellow still wins while it is to be filled in
       case 'transport': return cell(col, open.transport ? 'todo' : type, m.transport || ph('TBN'), m.transport);
       case 'location': return cell(col, `fill loc-${slug(m.location)}`, m.location, m.location); // a long name of your own is cut short: hover shows it
       case 't4_number': return cell(col, `mono ${open.t4 ? 'todo' : ''}`, m.t4_number ? shortT4(m.t4_number) : ph('T4 #'), m.t4_number);
-      case 'linkage': return cell(col, `mono ${open.linkage ? 'todo' : m.linkage ? 'lk-done' : ''}`, m.linkage || ph('linkage'), m.linkage);
+      case 'linkage': { // several numbers (one per grade, or for product in transit) show one above the other
+        const numbers = linkageList(m.linkage);
+        if (!numbers.length) return tradeInLinkage(col, m, open.linkage);
+        return cell(col, `mono ${open.linkage ? 'todo' : numbers.length ? 'lk-done' : ''} ${numbers.length > 1 ? 'stack' : ''}`,
+          numbers.length > 1 ? numbers.map((n) => h('div', { class: 't' }, n)) : numbers[0] || ph('linkage'), numbers.join('\n'));
+      }
       case 'inspector': return cell(col, m.inspector ? `fill insp-${slug(m.inspector)}` : '', m.inspector || '', m.inspector);
       case 'flags': return flagsCell(col, m);
       default: return tankCell(col, m, tankNo++, nTanks);
     }
   });
-  return h('tr', { class: `${m.move_date < today ? 'past' : ''} ${m.is_potential ? 'tentative' : ''}`, dataset: { id: m.id } }, cells);
+  return h('tr', { class: `${m.move_date < today ? 'past' : ''} ${m.is_potential ? 'tentative' : ''}`, dataset: { id: m.id, date: m.move_date } }, cells);
 }
 
 function dayRow(date, count, touched) {
@@ -264,7 +316,30 @@ function barValue(m, col) {
   if (col.key === 'deal') return dealText(m) || 'no deal legs yet — Enter opens the movement to add them';
   if (col.key === 'flags') return m.warnings.map((w) => w.detail).join(' · ') || 'nothing to do';
   if (col.key === 'move_date') return fmtDay(m.move_date);
+  if (col.key === 'linkage' && !linkageList(m.linkage).length) { // no linkage yet: the trade numbers, in full
+    const trades = m.deals.filter((d) => (d.trade_number || '').trim()).map((d) => `${d.trade_number} (${legWord(d)})`);
+    return trades.length ? `no linkage yet — trade # ${trades.join(', ')}` : 'empty';
+  }
   return (m[col.key] || '').replace(/\n/g, ' ⏎ ') || 'empty';
+}
+
+/** What Ctrl+C takes from a cell: the whole value, not the short form the board shows. In the Linkage cell that is
+ *  the number on the line that was clicked (a trade number in full, while there is no linkage yet), or every number
+ *  in the cell, one per line, when no one line was clicked. */
+function copyValue(m, col, td, line) {
+  if (col.key === 'linkage') {
+    const numbers = linkageList(m.linkage);
+    const list = numbers.length ? numbers : m.deals.map((d) => (d.trade_number || '').trim());
+    return list[line] || [...new Set(list.filter(Boolean))].join('\n');
+  }
+  if (col.kind === 'tank') {
+    const legs = m.tank_legs.filter((l) => l.tank_id === col.tank);
+    return legs.length ? String(Math.round(legs.reduce((s, l) => s + l.effective_bbl, 0) * 100) / 100) : '';
+  }
+  if (col.key === 'deal') return dealText(m, '\n');
+  if (col.key === 'flags') return m.warnings.map((w) => w.detail).join('\n');
+  if (col.kind === 'text') return m[col.key] || '';
+  return td.querySelector('.c').innerText.trim(); // date, stage, type, location, inspector: as shown
 }
 
 function renderBar() {

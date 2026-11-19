@@ -19,7 +19,9 @@ from fastapi.staticfiles import StaticFiles
 
 from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, sharing, vault
 from .backup import BackupEngine
-from .constants import SIDES, STAGES, UNITS, default_bbl_per_unit, parse_term
+from .constants import (
+    API_MAX, API_MIN, SIDES, STAGES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, linkage_list, parse_term,
+)
 
 log = logging.getLogger("tracker.api")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -177,7 +179,7 @@ FIELDS = {
         "description": ("text", None, True),
         "transport": ("text", None, True),
         "t4_number": ("upper", None, True),
-        "linkage": ("upper", None, True),
+        "linkage": ("linkages", None, True),
         "inspector": _enum("inspectors"),
         "notes": ("text", None, True),
         "sort_order": ("int", None, False),
@@ -195,6 +197,9 @@ FIELDS = {
         "term_stem": ("upper", None, True),
         "term_lifting_no": ("int", None, True),
         "notes": ("text", None, True),
+        "api_gravity": ("float", None, True),
+        "api_slider": ("bool", None, False),
+        "visc_slider": ("bool", None, False),
     },
     "tank_legs": {
         "tank_id": ("text", None, False),
@@ -239,6 +244,8 @@ def clean(table: str, data: dict, required=()) -> dict:
                 value = 1 if value in (True, 1, "1", "true", "True", "yes") else 0
             elif kind == "upper":
                 value = str(value).upper()
+            elif kind == "linkages":  # as many numbers as the movement needs, kept as "A / B / C"
+                value = " / ".join(linkage_list(value)) or None
             elif kind == "enum":
                 value = str(value) if values is STAGES or values in lists.KEEPS_CASE else str(value).upper()
                 if not (lists.allowed(values, value) if isinstance(values, str) else value in values):
@@ -305,6 +312,7 @@ FIELD_LABELS = {
     "is_platts_window": "the Platts window flag", "term_stem": "the term contract #",
     "term_lifting_no": "the lifting #", "tank_id": "the tank", "planned_bbl": "the planned volume",
     "bol_bbl": "the BOL volume", "actual_bbl": "the actual volume", "measured_sg": "the SG",
+    "api_gravity": "the API gravity", "api_slider": "the API slider box", "visc_slider": "the viscosity slider box",
 }
 
 
@@ -551,6 +559,32 @@ def board():
     }
 
 
+def _coa_api(conn, tank_ids) -> list[dict]:
+    """The API gravity on each tank's latest certificate, offered when a metric-ton leg is given its API.
+    A certificate that gives a specific gravity but no API has it worked out from that."""
+    def number(value):
+        try:
+            return float(str(value).lstrip("<>").replace(",", ""))
+        except ValueError:
+            return None
+
+    out = []
+    for tank_id in tank_ids:
+        row = conn.execute("SELECT sample_date, specs FROM coas WHERE tank_id = ? "
+                           "ORDER BY sample_date DESC, id DESC LIMIT 1", (tank_id,)).fetchone()
+        if not row:
+            continue
+        specs = {s.get("key"): s.get("value") for s in json.loads(row["specs"] or "[]")}
+        api, source = number(specs.get("api")), "API"
+        if api is None:
+            sg = number(specs.get("sg"))
+            if sg and 0.6 < sg < 1.3:
+                api, source = api_from_sg(sg), "SG"
+        if api is not None and API_MIN <= api <= API_MAX:
+            out.append({"tank_id": tank_id, "api": round(api, 1), "sample_date": row["sample_date"], "from": source})
+    return out
+
+
 def movement_detail(conn, movement_id: int) -> dict:
     _movement_or_404(conn, movement_id)
     t = today()
@@ -564,6 +598,7 @@ def movement_detail(conn, movement_id: int) -> dict:
     out["reminders"] = domain.incoterm_reminders(ds, m)
     out["position"] = domain.deal_position(ds, movement_id)
     out["provisional"] = domain.suggest_provisional_leg(ds, m, proj)
+    out["coa_api"] = _coa_api(conn, list(dict.fromkeys(leg["tank_id"] for leg in ds.legs.get(movement_id, []))))
     day = domain.parse_date(m["move_date"])
     out["tank_context"] = {
         leg["tank_id"]: {
@@ -593,9 +628,39 @@ def create_movement(payload: dict = Body(...)):
         with _writing(conn):
             values["move_code"] = domain.next_move_code(conn, values["move_date"])
             values["updated_by"] = sharing.caller().name
+            values.setdefault("sort_order", _end_of_day(conn, values["move_date"]))
             mid = _insert(conn, "movements", values)
             sharing.caller().touched.add(mid)
         return movement_detail(conn, mid)
+
+
+def _end_of_day(conn, day: str) -> int:
+    """The place after the last movement of a day: where a new row, or one moved in from another day, goes."""
+    return conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM movements WHERE move_date = ?", (day,)).fetchone()[0]
+
+
+@app.post("/api/movements/order")
+def order_movements(payload: dict = Body(...)):
+    """The movements of one day dragged into a new order, to show the order the operations happen in.
+    `order` may hold only some of the day's movements (the board can be filtered): those take the places they
+    had between them, in the new order, and the day's other movements stay where they are."""
+    try:
+        day = date.fromisoformat(str(payload.get("date"))[:10]).isoformat()
+        order = [int(x) for x in payload.get("order") or []]
+    except (TypeError, ValueError):
+        raise HTTPException(422, "'date' and 'order', a list of movement ids, are required") from None
+    with db.session() as conn:
+        with _writing(conn):
+            current = [r["id"] for r in conn.execute(
+                "SELECT id FROM movements WHERE move_date = ? ORDER BY sort_order, id", (day,))]
+            given = set(order)
+            if not order or len(given) != len(order) or not given <= set(current):
+                raise HTTPException(409, "The movements on this day have changed. Look again, then reorder.")
+            moved = iter(order)
+            new = [next(moved) if mid in given else mid for mid in current]
+            for position, mid in enumerate(new, start=1):
+                conn.execute("UPDATE movements SET sort_order = ? WHERE id = ?", (position, mid))
+    return {"date": day, "order": new}
 
 
 @app.put("/api/movements/{movement_id}")
@@ -607,6 +672,8 @@ def update_movement(movement_id: int, payload: dict = Body(...)):
         with _writing(conn):
             row = _movement_or_404(conn, movement_id)
             _guard("movements", row, values, was, row)
+            if values.get("move_date", row["move_date"]) != row["move_date"] and "sort_order" not in values:
+                values["sort_order"] = _end_of_day(conn, values["move_date"])  # moved to another day: after that day's rows
             values.update(_stamp())
             _update(conn, "movements", movement_id, values)
             sharing.caller().touched.add(movement_id)
@@ -638,6 +705,7 @@ def duplicate_movement(movement_id: int):
             copy = {k: src[k] for k in ("move_date", "window_start", "window_end", "is_potential", "movement_type",
                                         "location", "description", "transport", "inspector", "notes")}
             copy["stage"] = "Booked"
+            copy["sort_order"] = _end_of_day(conn, src["move_date"])
             copy["move_code"] = domain.next_move_code(conn, src["move_date"])
             copy["updated_by"] = sharing.caller().name
             new_id = _insert(conn, "movements", copy)
@@ -656,6 +724,7 @@ def duplicate_movement(movement_id: int):
 
 def _deal_defaults(values: dict, existing: dict | None, payload: dict) -> dict:
     merged = {**(existing or {}), **values}
+    typed = values.get("est_bbl_per_unit")  # before a default is filled in below
     if "trade_number" in values and "term_stem" not in payload:
         stem, lifting = parse_term(values["trade_number"])
         values["term_stem"], values["term_lifting_no"] = stem, lifting
@@ -666,6 +735,27 @@ def _deal_defaults(values: dict, existing: dict | None, payload: dict) -> dict:
         # a figure for the old unit means nothing for a new one; a figure typed in by hand survives a change of grade
         if merged.get("contract_unit") != existing.get("contract_unit") or existing.get("est_bbl_per_unit") in (None, old_default):
             values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit"), merged.get("grade"))
+    return _deal_api(values, existing, typed)
+
+
+def _deal_api(values: dict, existing: dict | None, typed) -> dict:
+    """A metric-ton leg given an API takes its bbl per metric ton from the API table instead of the default.
+    `typed` is the bbl per unit this request itself gave, if it gave one."""
+    merged = {**(existing or {}), **values}
+    api = merged.get("api_gravity")
+    if "api_gravity" in values and api is not None and not API_MIN <= api <= API_MAX:
+        raise HTTPException(422, f"The API gravity is between {API_MIN:g} and {API_MAX:g}")
+    if merged.get("contract_unit") != "MT":
+        if api is not None:
+            values["api_gravity"] = None  # an API only converts metric tons
+    elif typed is not None:
+        if api is not None and "api_gravity" not in values:
+            values["api_gravity"] = None  # a figure typed by hand is no longer the table's
+    elif api is not None:
+        if existing is None or {"api_gravity", "contract_unit", "grade", "est_bbl_per_unit"} & set(values):
+            values["est_bbl_per_unit"] = bbl_per_mt(api)
+    elif "api_gravity" in values and existing is not None and existing.get("api_gravity") is not None:
+        values["est_bbl_per_unit"] = default_bbl_per_unit("MT", merged.get("grade"))  # the API was cleared
     return values
 
 
@@ -916,11 +1006,101 @@ def delete_gauge(gauge_id: int):
 
 # --------------------------------------------------------------------------- terms & paperwork
 
+def _todo(conn) -> dict:
+    t = today()
+    ds = domain.load(conn)
+    settings = config.load_settings()
+    warnings, _ = domain.analyze(ds, t, settings)
+    lines = domain.todo(ds, t, warnings, domain.parse_date(settings.get("paperwork_since")) or date.min)
+    return {"today": t.isoformat(), "items": [x for x in lines if not x["done"]],
+            "done": [x for x in lines if x["done"]]}
+
+
+@app.get("/api/todo")
+def todo():
+    """Every open action in the order it is needed (the To Do tab), and the lines ticked off by hand."""
+    with db.session() as conn:
+        return _todo(conn)
+
+
+def _todo_line(payload: dict) -> tuple[int, str]:
+    movement_id, line = payload.get("movement_id"), payload.get("line")
+    if isinstance(movement_id, bool) or not isinstance(movement_id, int) or not isinstance(line, str) or not line:
+        raise HTTPException(422, "Say which line: its movement_id and line")
+    return movement_id, line
+
+
+@app.post("/api/todo/done")
+def todo_done(payload: dict = Body(...)):
+    """Tick a line off the To Do list by hand. It stays off for that movement until it is put back."""
+    movement_id, line = _todo_line(payload)
+    with db.session() as conn:
+        with _writing(conn):
+            _movement_or_404(conn, movement_id)
+            lines = _todo(conn)
+            if not any(x["movement_id"] == movement_id and x["line"] == line for x in lines["items"] + lines["done"]):
+                raise HTTPException(404, "That line is no longer on the To Do list")
+            stamp = _stamp()
+            conn.execute(  # ticked twice: the first tick stands, with who made it and when
+                "INSERT INTO todo_done (movement_id, line, done_at, done_by) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(movement_id, line) DO NOTHING", (movement_id, line, stamp["updated_at"], stamp["updated_by"]))
+        return _todo(conn)
+
+
+@app.post("/api/todo/reopen")
+def todo_reopen(payload: dict = Body(...)):
+    """Put a ticked-off line back on the To Do list."""
+    movement_id, line = _todo_line(payload)
+    with db.session() as conn:
+        with _writing(conn):
+            cur = conn.execute("DELETE FROM todo_done WHERE movement_id = ? AND line = ?", (movement_id, line))
+            if cur.rowcount == 0:
+                raise HTTPException(404, "That line was not ticked off")
+        return _todo(conn)
+
+
 @app.get("/api/terms")
-def terms():
+def terms(month: str | None = None):
+    """Term contracts with their liftings, and for one month (this month unless given as YYYY-MM) lifted vs. volume."""
+    if month is None:
+        month = today().isoformat()[:7]
+    try:
+        date.fromisoformat(f"{month}-01")
+    except ValueError:
+        raise HTTPException(422, f"Not a month: {month!r} (use YYYY-MM)") from None
     with db.session() as conn:
         ds = domain.load(conn)
-    return domain.term_summary(ds)
+    return domain.term_summary(ds, month)
+
+
+@app.put("/api/terms/{term_stem}")
+def set_term_volume(term_stem: str, payload: dict = Body(...)):
+    """Set what a term contract commits to each month; a blank quantity clears it."""
+    stem = term_stem.strip().upper()
+    unit = str(payload.get("monthly_unit") or "KB").upper()
+    if unit not in UNITS:
+        raise HTTPException(422, f"The unit is one of {', '.join(UNITS)}")
+    raw = payload.get("monthly_qty")
+    qty = None
+    if raw not in (None, ""):
+        try:
+            qty = float(str(raw).replace(",", ""))
+        except ValueError:
+            raise HTTPException(422, "The monthly volume is not a number") from None
+        if isinstance(raw, bool) or not 0 < qty < float("inf"):
+            raise HTTPException(422, "The monthly volume must be more than zero")
+    with db.session() as conn:
+        with _writing(conn):
+            if not conn.execute("SELECT 1 FROM deal_legs WHERE term_stem = ?", (stem,)).fetchone():
+                raise HTTPException(404, f"No term contract {stem}")
+            if qty is None:
+                conn.execute("DELETE FROM term_contracts WHERE term_stem = ?", (stem,))
+            else:
+                conn.execute(
+                    "INSERT INTO term_contracts (term_stem, monthly_qty, monthly_unit) VALUES (?, ?, ?) "
+                    "ON CONFLICT(term_stem) DO UPDATE SET monthly_qty = excluded.monthly_qty, "
+                    "monthly_unit = excluded.monthly_unit", (stem, qty, unit))
+    return {"term_stem": stem, "monthly_qty": qty, "monthly_unit": unit if qty is not None else None}
 
 
 @app.get("/api/paperwork")

@@ -5,13 +5,14 @@ full in-memory snapshot loaded per request.
 """
 from __future__ import annotations
 
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from . import lists
 from .constants import (
-    FINAL_REPORT, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
+    FINAL_REPORT, PRE_GAUGE_STAGES, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
 )
 
 MISMATCH_TOL = 0.10
@@ -51,6 +52,8 @@ class Dataset:
     unassigned_docs: list[dict]
     gauges: list[dict]
     added: dict[str, list[str]] = field(default_factory=dict)  # what the desk added to the drop-down lists
+    terms: dict[str, dict] = field(default_factory=dict)  # monthly volume of each term contract, by contract #
+    done: dict[tuple[int, str], dict] = field(default_factory=dict)  # To Do lines ticked off by hand, by (movement, line)
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -83,7 +86,17 @@ def load(conn) -> Dataset:
         m["id"]: m
         for m in rows("SELECT * FROM movements ORDER BY move_date, sort_order, id")
     }
+    try:
+        terms = {t["term_stem"]: t for t in rows("SELECT * FROM term_contracts")}
+    except sqlite3.OperationalError:  # a database from before term contracts had a monthly volume
+        terms = {}
+    try:
+        done = {(r["movement_id"], r["line"]): r for r in rows("SELECT * FROM todo_done")}
+    except sqlite3.OperationalError:  # a database from before To Do lines could be ticked off
+        done = {}
     return Dataset(
+        terms=terms,
+        done=done,
         tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
         movements=movements,
         deals=deals,
@@ -296,21 +309,22 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
                 state = limit_state(tank, bal)
                 if state == "danger":
                     warns.append({
-                        "code": "tank_limit", "severity": "danger",
+                        "code": "tank_limit", "severity": "danger", "tank_id": tank_id,
                         "title": f"{tank_id} over safe fill",
                         "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
                                   f"{_fmt(bal - tank['gross_safe_fill'])} over Gross Safe Fill {_fmt(tank['gross_safe_fill'])}",
                     })
                 elif state == "warning":
                     warns.append({
-                        "code": "tank_limit", "severity": "warning",
+                        "code": "tank_limit", "severity": "warning", "tank_id": tank_id,
                         "title": f"{tank_id} below min circulation",
                         "detail": f"{tank_id} closes {_fmt(bal)} bbl on {day:%d-%b}, "
                                   f"{_fmt(tank['min_circ'] - bal)} under Min Circ {_fmt(tank['min_circ'])}",
                     })
 
         # The two sides do not balance: what is bought or drawn from tanks against what is sold or put into tanks.
-        bal = movement_balance(ds, mid)
+        # Not once the movement is Actualized: what is physically delivered rarely matches what was nominated.
+        bal = movement_balance(ds, mid) if m["stage"] != "Actualized" else None
         if bal and not bal["balanced"]:
             warns.append({
                 "code": "unbalanced", "severity": "warning",
@@ -384,38 +398,39 @@ def stage_checklist(ds: Dataset, m: dict) -> list[dict]:
     transport = (m.get("transport") or "").strip()
     pos = deal_position(ds, mid)
 
+    # label, met, and the key the To Do list knows the item by (TODO_TEXT)
     steps = {
         "Booked": [
-            ("Deal leg(s) logged", bool(deals)),
-            ("Quantities entered", all(d.get("contract_qty") is not None for d in deals) if deals else False),
+            ("Deal leg(s) logged", bool(deals), "deal"),
+            ("Quantities entered", all(d.get("contract_qty") is not None for d in deals) if deals else False, "qty"),
         ],
         "Planned": [
             ("Tank allocation assigned",
-             bool(legs) or not bostco or (pos["has_buy"] and pos["has_sell"])),
+             bool(legs) or not bostco or (pos["has_buy"] and pos["has_sell"]), "tank"),
         ],
         "Nominated": [
-            ("Transport nominated (not TBN)", bool(transport) and transport.upper() != "TBN"),
-            ("Inspector appointed", bool(m.get("inspector"))),
+            ("Transport nominated (not TBN)", bool(transport) and transport.upper() != "TBN", "transport"),
+            ("Inspector appointed", bool(m.get("inspector")), "inspector"),
         ],
         "Gauged": [
             ("Shore actual bbl on every tank leg",
-             all(leg["actual_bbl"] is not None for leg in legs) if legs else not bostco),
+             all(leg["actual_bbl"] is not None for leg in legs) if legs else not bostco, "actuals"),
         ],
         "Actualized": [
-            ("Linkage confirmed", bool((m.get("linkage") or "").strip())),
+            ("Linkage confirmed", bool((m.get("linkage") or "").strip()), "linkage"),
         ],
     }
     if bostco:
-        steps["Nominated"].append(("T4 # assigned", bool((m.get("t4_number") or "").strip())))
+        steps["Nominated"].append(("T4 # assigned", bool((m.get("t4_number") or "").strip()), "t4"))
     if physical:
-        steps["Actualized"].append(("Inspector's final report on file", has_final_report(ds, mid)))
+        steps["Actualized"].append(("Inspector's final report on file", has_final_report(ds, mid), "report"))
 
     current = STAGES.index(m["stage"])
     return [
         {
             "stage": stage,
             "reached": i <= current,
-            "items": [{"label": label, "ok": bool(ok)} for label, ok in steps[stage]],
+            "items": [{"label": label, "ok": bool(ok), "key": key} for label, ok, key in steps[stage]],
         }
         for i, stage in enumerate(STAGES)
     ]
@@ -449,30 +464,136 @@ def incoterm_reminders(ds: Dataset, m: dict) -> list[dict]:
         seen.add(key)
         who = d.get("counterparty") or "counterparty"
         items = []
+
+        def item(text, ok, key, by, due=None):
+            # key: what it is about, as the stage checklist names it; by: ours to do ("us") or the counterparty's ("them")
+            items.append({"text": text, "due": due.isoformat() if due else None, "ok": ok, "key": key, "by": by})
+
+        day_before = laycan - timedelta(days=1) if laycan else None
         if inco == "FOB" and side == "SELL":
             platts = bool(d.get("is_platts_window"))
-            items.append({
-                "text": "Our BOSTCO terminal nomination" + (" (72h pre-laycan, Platts window)" if platts else ""),
-                "due": (laycan - timedelta(days=3)).isoformat() if platts and laycan else None,
-                "ok": has_t4,
-            })
-            items.append({"text": f"COA to {who} (day before laycan)",
-                          "due": (laycan - timedelta(days=1)).isoformat() if laycan else None,
-                          "ok": "COA" in docs})
-            items.append({"text": f"{who} nominates vessel/barge", "due": None, "ok": vessel_named})
+            item("Our BOSTCO terminal nomination" + (" (72h pre-laycan, Platts window)" if platts else ""),
+                 has_t4, "t4", "us", laycan - timedelta(days=3) if platts and laycan else None)
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            item(f"{who} nominates vessel/barge", vessel_named, "transport", "them")
         elif inco == "FOB" and side == "BUY":
-            items.append({"text": f"We nominate vessel/barge to {who}", "due": None, "ok": vessel_named})
-            items.append({"text": f"{who} terminal nomination + COA (day before laycan)",
-                          "due": (laycan - timedelta(days=1)).isoformat() if laycan else None,
-                          "ok": "COA" in docs})
+            item(f"We nominate vessel/barge to {who}", vessel_named, "transport", "us")
+            item(f"{who} terminal nomination + COA (day before laycan)", "COA" in docs, "coa", "them", day_before)
         elif side == "BUY":  # DAP / CIF purchase: seller delivers to us
-            items.append({"text": f"{who} nominates vessel/barge/railcars & ETA", "due": None, "ok": vessel_named})
-            items.append({"text": "We clear dock/track at terminal", "due": None, "ok": has_t4})
-            items.append({"text": "We appoint inspector", "due": None, "ok": has_inspector})
+            item(f"{who} nominates vessel/barge/railcars & ETA", vessel_named, "transport", "them")
+            item("We clear dock/track at terminal", has_t4, "t4", "us")
+            item("We appoint inspector", has_inspector, "inspector", "us")
         else:  # DAP / CIF sale: we deliver
-            items.append({"text": f"We nominate vessel/barge/railcars & ETA to {who}", "due": None, "ok": vessel_named})
-            items.append({"text": f"{who} clears dock/track & appoints inspector", "due": None, "ok": has_inspector})
-        out.append({"incoterm": inco, "side": side, "counterparty": d.get("counterparty"), "items": items})
+            item(f"We nominate vessel/barge/railcars & ETA to {who}", vessel_named, "transport", "us")
+            item(f"{who} clears dock/track & appoints inspector", has_inspector, "inspector", "them")
+        out.append({"incoterm": inco, "side": side, "counterparty": d.get("counterparty"), "deal_id": d["id"],
+                    "items": items})
+    return out
+
+
+# --------------------------------------------------------------------------- the To Do list
+
+TODO_TEXT = {
+    "deal": "Log the deal leg(s)", "qty": "Enter the contract quantities", "tank": "Assign a tank",
+    "transport": "Name the transport (still TBN)", "inspector": "Appoint the inspector", "t4": "Get the T4 #",
+    "actuals": "Enter the shore actuals", "linkage": "Confirm the linkage",
+    "report": "File the inspector's final report",
+}
+PAPERWORK_KEYS = {"Linkage": "linkage", "Actual bbl": "actuals", FINAL_REPORT: "report"}
+# Deal legs ticked as having a price adjustment: the box on the leg, the To Do key, and what the line calls it.
+ADJUSTMENTS = (("api_slider", "api_adj", "API"), ("visc_slider", "visc_adj", "viscosity"))
+ADJUSTMENT_HINT = ("Work it out on the Adjustments tab from the final inspection figures. "
+                   "HELM keeps no prices, so tick this line off once it is settled.")
+TODO_GROUPS = ("overdue", "today", "tomorrow", "week", "later", "closeout")
+
+
+def _todo_group(due: date, today: date) -> str:
+    days = (due - today).days
+    if days < 0:
+        return "overdue"
+    if days <= 1:
+        return "tomorrow" if days else "today"
+    return "week" if days <= 7 else "later"
+
+
+def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date = date.min) -> list[dict]:
+    """Every open action, one line each, in the order it is needed. The list is not stored: a line goes when its
+    data is in. A line can also be ticked off by hand (ds.done); it is then returned with who did so and when
+    under "done", for the caller to leave off the list, and stays that way until it is put back.
+
+    A movement still to come: what the stage checklist wants before the move (deal, tank, transport, inspector, T4 #),
+    with the incoterm saying whose job each is and when (COA the day before laycan, ...), needed by the laycan
+    unless the incoterm rule gives a date; and its tank-limit and not-balanced flags.
+    A movement whose date has passed: what is left to close it out (the paperwork rule), and, for each deal leg
+    ticked as having an API or viscosity slider, working out that adjustment. Nothing about an adjustment is stored,
+    so that line only goes when it is ticked off (or the box on the leg is unticked). Like the paperwork, it is
+    left alone for movements before `since`.
+
+    "line" names a line within its movement, and is what a tick is kept under: the checklist key ("tank", "report",
+    "unbalanced"); for an incoterm's line or an adjustment the key and the deal leg it comes from ("coa:leg12"), so
+    the COA to one counterparty is not the COA to another; for a tank limit the tank and which limit
+    ("tank_limit:30-1:warning").
+    """
+    order = {g: i for i, g in enumerate(TODO_GROUPS)}
+    out = []
+    for m in ds.movements.values():
+        mid = m["id"]
+        day = parse_date(m["move_date"])
+        warns = warnings.get(mid, [])
+        lines: list[tuple] = []  # key, text, whose job, needed by, severity, detail, line
+        flags = [(w["code"], w["title"], "us", day, w["severity"], w["detail"],
+                  f"tank_limit:{w['tank_id']}:{w['severity']}" if w["code"] == "tank_limit" else w["code"])
+                 for w in warns if w["code"] in ("tank_limit", "unbalanced")]
+        if day < today:
+            lines += flags  # only not-balanced: a tank limit is flagged from today on
+            for w in warns:
+                if w["code"] == "paperwork":
+                    lines += [(PAPERWORK_KEYS[x], TODO_TEXT[PAPERWORK_KEYS[x]], "us", day, None, None, PAPERWORK_KEYS[x])
+                              for x in w["missing"]]
+            if day >= since:
+                for d in ds.deals.get(mid, []):
+                    whom = f" with {d['counterparty']}" if d.get("counterparty") else ""
+                    lines += [(key, f"Work out the {name} adjustment{whom}", "us", day, None, ADJUSTMENT_HINT,
+                               f"{key}:leg{d['id']}") for box, key, name in ADJUSTMENTS if d.get(box)]
+        elif m["stage"] != "Actualized":
+            laycan = parse_date(m.get("window_start")) or day
+            bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+            covered = set()  # checklist items the incoterm already words, with whose job they are
+            for reminder in incoterm_reminders(ds, m):
+                for it in reminder["items"]:
+                    if it["key"] == "t4" and not bostco:
+                        continue  # a T4 # is BOSTCO's
+                    covered.add(it["key"])
+                    if not it["ok"]:
+                        lines.append((it["key"], it["text"], it["by"], parse_date(it["due"]) or laycan, None, None,
+                                      f"{it['key']}:leg{reminder['deal_id']}"))
+            unmet = [it["key"] for step in stage_checklist(ds, m) if step["stage"] in PRE_GAUGE_STAGES
+                     for it in step["items"] if not it["ok"]]
+            hint = next((w["detail"] for w in warns if w["code"] == "unallocated"), None)
+            for key in unmet:
+                if key not in covered and not (key == "qty" and "deal" in unmet):
+                    lines.append((key, TODO_TEXT[key], "us", laycan, None, hint if key == "tank" else None, key))
+            lines += flags
+        counterparties = list(dict.fromkeys(
+            d["counterparty"] for d in ds.deals.get(mid, []) if d.get("counterparty") and d["side"] != "INTERNAL"))
+        seen = set()
+        for key, text, by, due, severity, detail, line in lines:
+            if text in seen:
+                continue
+            seen.add(text)
+            mark = ds.done.get((mid, line))
+            out.append({
+                "line": line,
+                "done": {"by": mark["done_by"], "at": mark["done_at"]} if mark else None,
+                "movement_id": mid, "move_code": m["move_code"], "move_date": m["move_date"],
+                "description": (m.get("description") or "").strip().split("\n")[0].strip(),
+                "movement_type": m["movement_type"], "transport": m.get("transport"), "stage": m["stage"],
+                "is_potential": bool(m["is_potential"]), "counterparties": counterparties,
+                "key": key, "text": text, "by": by, "due": due.isoformat(),
+                "group": "closeout" if day < today else _todo_group(due, today),
+                "severity": severity, "detail": detail,
+            })
+    out.sort(key=lambda x: (order[x["group"]], x["due"], x["move_date"], x["movement_id"], x["by"] != "us"))
     return out
 
 
@@ -545,7 +666,12 @@ def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
     return out
 
 
-def term_summary(ds: Dataset) -> list[dict]:
+LIFTED_STAGES = ("Gauged", "Actualized")  # the oil has moved
+
+
+def term_summary(ds: Dataset, month: str | None = None) -> list[dict]:
+    """Term contracts and their liftings; for `month` (YYYY-MM), what was lifted and what is still scheduled
+    against the contract's monthly volume. Liftings count at their contract quantity."""
     groups: dict[str, dict] = {}
     for mid, deals in ds.deals.items():
         m = ds.movements.get(mid)
@@ -571,6 +697,7 @@ def term_summary(ds: Dataset) -> list[dict]:
                 "move_code": m["move_code"],
                 "move_date": m["move_date"],
                 "stage": m["stage"],
+                "grade": d.get("grade"),
                 "bbl_equiv": deal_bbl(d),
                 "description": m.get("description"),
             })
@@ -578,7 +705,21 @@ def term_summary(ds: Dataset) -> list[dict]:
     for g in groups.values():
         lifts = sorted(g["liftings"], key=lambda x: (x["lifting_no"] or 0, x["move_date"]))
         numbers = [x["lifting_no"] for x in lifts if x["lifting_no"] is not None]
+        contract = ds.terms.get(g["term_stem"])
+        in_month = [x for x in lifts if month and x["move_date"][:7] == month]
+        lifted = sum(x["bbl_equiv"] or 0 for x in in_month if x["stage"] in LIFTED_STAGES)
+        scheduled = sum(x["bbl_equiv"] or 0 for x in in_month if x["stage"] not in LIFTED_STAGES)
+        # A monthly volume in MT is converted at the grade of the contract's latest lifting.
+        grade = max(lifts, key=lambda x: x["move_date"])["grade"]
+        monthly_bbl = contract_bbl(contract["monthly_qty"], contract["monthly_unit"], grade) if contract else None
         out.append({
+            "monthly_qty": contract["monthly_qty"] if contract else None,
+            "monthly_unit": contract["monthly_unit"] if contract else None,
+            "month": {
+                "month": month, "liftings": len(in_month), "lifted_bbl": lifted, "scheduled_bbl": scheduled,
+                "monthly_bbl": monthly_bbl,
+                "remaining_bbl": monthly_bbl - lifted - scheduled if monthly_bbl is not None else None,
+            },
             "term_stem": g["term_stem"],
             "side": "/".join(sorted(g["sides"])),
             "counterparty": ", ".join(sorted(g["counterparties"])) or None,
@@ -590,7 +731,9 @@ def term_summary(ds: Dataset) -> list[dict]:
             "missing_numbers": sorted(set(range(1, max(numbers) + 1)) - set(numbers)) if numbers else [],
             "liftings": lifts,
         })
+    # contracts with something in the month first, then the most recently lifted
     out.sort(key=lambda g: g["last_date"], reverse=True)
+    out.sort(key=lambda g: not (g["month"]["liftings"] or g["monthly_qty"]))
     return out
 
 

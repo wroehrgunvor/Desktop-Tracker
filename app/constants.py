@@ -30,6 +30,21 @@ TANK_SEED = [
 ]
 
 LINKAGE_RE = re.compile(r"\d{6}FUO")
+_LINKAGE_RUN = re.compile(r"(?:\d{6}FUO\s+)+\d{6}FUO")
+
+
+def linkage_list(text) -> list[str]:
+    """The linkage numbers in a movement's linkage text, in order, each once. A movement can have as many as it
+    needs (one per grade, one for product in transit); they are kept as "048845FUO / 048846FUO". They may be
+    typed one per line or with / , ; between them, and numbers with only spaces between them are split as well."""
+    out = []
+    for part in re.split(r"[/,;\n]+", str(text or "").upper()):
+        part = part.strip()
+        for one in part.split() if _LINKAGE_RUN.fullmatch(part) else [part]:
+            if one and one not in out:
+                out.append(one)
+    return out
+
 T4_RE = re.compile(r"KM[EI]-[A-Z]+-[A-Z ]+-\d{3}-[A-Z]{3}")
 TRADE_RE = re.compile(r"Z[PS]\d[\d.]*\d|(?<![\dA-Z.])3\d{7}(?!\d)")
 TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
@@ -38,14 +53,41 @@ TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
 SPOT_TRADE_RE = re.compile(r"^(?:Z[PS]\d{4})?(3\d{7})$")
 
 
+# The desk's API gravity conversion table (-14.9 to 90 API in steps of 0.1) is these three formulas, so any API
+# gives the table's figure. static/js/convert.js has the same ones for the Adjustments tab.
+WATER_LB_PER_GAL = 8.32828  # a US gallon of water at 60 F, weighed in air (NBS Circular 410)
+LB_PER_MT = 2204.62125
+GAL_PER_BBL = 42
+API_MIN, API_MAX = -14.9, 90.0  # the range the table covers
+TYPICAL_API = {"HSFO": 11.0}  # the API a metric ton is converted at until a leg is given its own
+TYPICAL_API_OTHER = 20.0
+
+
+def sg_from_api(api):
+    """Specific gravity 60/60 F."""
+    return 141.5 / (131.5 + float(api))
+
+
+def api_from_sg(sg):
+    return 141.5 / float(sg) - 131.5
+
+
+def lb_per_gal(api):
+    return sg_from_api(api) * WATER_LB_PER_GAL
+
+
+def bbl_per_mt(api):
+    """Barrels in a metric ton at an API gravity, to the four decimals a deal leg keeps: 6.7482 at 20 API."""
+    return round(LB_PER_MT / (lb_per_gal(api) * GAL_PER_BBL), 4)
+
+
 def default_bbl_per_unit(unit, grade):
     """Barrels in one KB, one rail car, or one metric ton, until a leg is given its own figure.
 
     An MT quantity is in single metric tons: 7,000 MT (7 kt) of LSFO is about 47 kb.
-    Barrels per metric ton is 6.2898 / density (kg/l at 15 C):
-    * HSFO 6.35 - the Platts, CME and BP figure for residual fuel oil, i.e. the 0.991 maximum density of RMG 380.
-    * Low sulphur 6.65 - Platts prices 0.5% marine fuel at 6.35 as well, but that is its maximum density;
-      material actually delivered averages about 0.95 (6.62), and the EIA's residual fuel oil figure is 6.66.
+    Barrels per metric ton come from the API table at a typical API, until the leg's own API is typed in:
+    * HSFO at 11 API, 6.3473 - in practice the 6.35 that Platts, CME and BP use for residual fuel oil.
+    * Everything else at 20 API, 6.7482 - the contract API of the desk's low sulphur deals.
     A rail car of heavy fuel oil is limited by weight, not volume: about 194,000 lb in a 286,000 lb car, or 550-560 bbl.
     """
     if unit == "KB":
@@ -53,12 +95,12 @@ def default_bbl_per_unit(unit, grade):
     if unit == "CARS":
         return 550.0
     if unit == "MT":
-        return 6.35 if grade == "HSFO" else 6.65
+        return bbl_per_mt(TYPICAL_API.get(grade, TYPICAL_API_OTHER))
     return 1.0
 
 
 def contract_bbl(qty, unit, grade=None, factor=None):
-    """Barrels in a contract quantity: 7,000 MT of LSFO is 7,000 x 6.65 = 46,550 bbl."""
+    """Barrels in a contract quantity: 7,000 MT of LSFO is 7,000 x 6.7482 = 47,237 bbl."""
     return float(qty) * float(factor or default_bbl_per_unit(unit, grade))
 
 

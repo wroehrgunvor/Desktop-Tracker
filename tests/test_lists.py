@@ -320,19 +320,24 @@ class ListsUpgradeTest(TempHome):
     def everything(conn):
         return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t} ORDER BY 1")] for t in TABLES}
 
+    @staticmethod
+    def with_new_columns(rows):
+        """What `everything` gives once deal_legs has the columns it gained since: no API, neither slider box ticked."""
+        return {**rows, "deal_legs": [r + (None, 0, 0) for r in rows["deal_legs"]]}
+
     def test_upgrade_keeps_every_row_and_what_points_at_it(self):
         path = self.make_schema_6("schema6.db")
         conn = db.connect(path)
         before = self.everything(conn)
         self.assertEqual([len(before[t]) for t in TABLES], [3, 3, 3, 2, 1, 1, 6])
-        self.assertEqual(db.pending_upgrades(conn), ["open_lists"])
+        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "open_lists"])
         with self.assertRaises(sqlite3.IntegrityError):                       # the old table refuses a new location
             conn.execute("UPDATE movements SET location = 'NEWPORT TERMINAL' WHERE id = 1")
 
         db.init_db(conn)
         self.assertEqual(db.pending_upgrades(conn), [])
         self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
-        self.assertEqual(self.everything(conn), before)                       # every value of every row, ids included
+        self.assertEqual(self.everything(conn), self.with_new_columns(before))  # every value of every row, ids included
         self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
@@ -403,12 +408,12 @@ class ListsUpgradeTest(TempHome):
         finally:
             db._rebuild = real
         self.assertEqual(self.everything(conn), before)
-        self.assertEqual(db.pending_upgrades(conn), ["open_lists"])
+        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "open_lists"])
         self.assertEqual(db.get_meta(conn, "schema_version"), "6")
         self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)   # switched back on all the same
         self.assertFalse(conn.in_transaction)
         db.upgrade(conn, safety_copy=False)                                      # and the next start does it properly
-        self.assertEqual((db.pending_upgrades(conn), self.everything(conn)), ([], before))
+        self.assertEqual((db.pending_upgrades(conn), self.everything(conn)), ([], self.with_new_columns(before)))
         conn.close()
 
 

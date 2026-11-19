@@ -1,5 +1,5 @@
 // Drag to reorder the items of a short vertical list with the mouse (deal legs on the board and in the
-// movement panel). Nothing moves until the mouse has travelled a few pixels, so a plain click stays a click.
+// movement panel, and the rows of a day on the board). Nothing moves until the mouse has travelled a few pixels, so a plain click stays a click.
 
 /**
  * root: an element that contains the lists (listened on once; the items may be redrawn freely).
@@ -7,13 +7,16 @@
  * handle: selector of the part of an item that starts a drag (default: the whole item).
  * order(ids, itemEl): called with the items' data-id values in their new order, only when it changed.
  * busy(flag): told when a drag starts and ends (so a redraw can wait).
+ * group(itemEl): when given, an item is only reordered among the siblings with the same group (the rows of one day).
+ * fromButtons: a drag may start on a button inside the handle; a plain click still presses the button.
  */
-export function wireReorder(root, { item, handle = item, order, busy = () => {} }) {
+export function wireReorder(root, { item, handle = item, order, busy = () => {}, group = null, fromButtons = false }) {
   root.addEventListener('pointerdown', (e) => {
     const grip = e.button === 0 && e.target.closest(handle);
     const el = grip && grip.closest(item);
-    if (!el || !root.contains(el) || e.target.closest('input, select, textarea, button, a')) return;
-    const items = [...el.parentElement.children].filter((x) => x.matches(item));
+    const onButton = !!e.target.closest('button');
+    if (!el || !root.contains(el) || e.target.closest('input, select, textarea, a') || (onButton && !fromButtons)) return;
+    const items = [...el.parentElement.children].filter((x) => x.matches(item) && (!group || group(x) === group(el)));
     if (items.length < 2) return;
     const from = items.indexOf(el);
     const startY = e.clientY;
@@ -49,6 +52,11 @@ export function wireReorder(root, { item, handle = item, order, busy = () => {} 
       window.removeEventListener('pointercancel', cancel);
       window.removeEventListener('keydown', key, true);
       if (!dragging) return;
+      if (onButton) { // the button the drag started on is not pressed by letting go over it
+        const swallow = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+        window.addEventListener('click', swallow, true);
+        setTimeout(() => window.removeEventListener('click', swallow, true), 0);
+      }
       for (const x of items) x.classList.remove('drop-before', 'drop-after', 'dragging');
       document.body.classList.remove('reordering');
       busy(false);

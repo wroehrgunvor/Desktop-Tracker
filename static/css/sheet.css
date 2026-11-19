@@ -41,6 +41,15 @@ table.grid.sheet tbody tr.tentative td.desc .t { font-style: italic; }
 table.grid.sheet td.date { font-variant-numeric: tabular-nums; color: #3a4553; }
 table.grid.sheet td.desc .c { display: flex; align-items: center; gap: 6px; }
 table.grid.sheet td.desc .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* a description on several lines: one above the other, at the height of the deal legs beside it */
+table.grid.sheet td.desc.multi .c { display: block; height: auto; padding: 3px 0; line-height: normal; }
+table.grid.sheet td.desc.multi .t { height: 19px; line-height: 19px; }
+/* several linkage numbers on a movement: one above the other, the same way */
+table.grid.sheet td.stack .c { height: auto; padding: 3px 0; line-height: normal; }
+table.grid.sheet td.stack .t { height: 19px; line-height: 19px; overflow: hidden; text-overflow: ellipsis; }
+/* no linkage number yet: the deal legs' trade numbers stand in for it, in grey (on a yellow cell, in its ink) */
+table.grid.sheet tbody tr td.cell.tn:not(.todo) .c { color: #5b6675; }
+table.grid.sheet td.cell.tn .c { font-weight: 400; }
 /* One line per deal leg, buys above sells. Side and incoterm keep a fixed width and the quantity sits at the
    right edge, so they line up down the column; a row with several legs is as tall as its legs. */
 table.grid.sheet td.deal .c { height: auto; min-height: 25px; line-height: normal; }
@@ -83,6 +92,10 @@ table.grid.sheet td.deal.multi .leg { cursor: grab; }
 .leg.drop-before, .leg-card.drop-before { box-shadow: 0 -2px 0 var(--accent); }
 .leg.drop-after, .leg-card.drop-after { box-shadow: 0 2px 0 var(--accent); }
 body.reordering, body.reordering * { cursor: grabbing !important; user-select: none !important; }
+/* a row dragged by its › to another place in its day: a line shows where it will go */
+table.grid.sheet tr.dragging td { opacity: .4; }
+table.grid.sheet tr.drop-before td { box-shadow: inset 0 2px 0 var(--accent); }
+table.grid.sheet tr.drop-after td { box-shadow: inset 0 -2px 0 var(--accent); }
 
 /* ---------- the cell cursor and the editor ---------- */
 table.grid.sheet td.cell-sel { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 1; }
@@ -99,6 +112,7 @@ td.tank > .cell-editor { width: 100%; text-align: right; font-variant-numeric: t
 select.cell-editor { width: max(100%, 132px); padding: 0 2px; }
 input[type=date].cell-editor { width: 136px; }
 textarea.cell-editor { width: max(100%, 380px); height: auto; padding: 4px 6px; line-height: 1.35; resize: none; }
+td[data-col="linkage"] > textarea.cell-editor { width: max(100%, 132px); } /* one linkage number per line */
 
 /* ---------- day rows ---------- */
 table.grid.sheet tbody tr.day-row { cursor: default; }

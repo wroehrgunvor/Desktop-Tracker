@@ -1,4 +1,4 @@
-"""Make the "HELM" shortcut (Atlas holding up the world) on the Desktop and in the Start menu.
+"""Make the "HELM" shortcut (Atlas holding up the Centalion shield) on the Desktop and in the Start menu.
 
 Run it again if the project folder is moved:   .venv\\Scripts\\python.exe make_shortcut.py
 

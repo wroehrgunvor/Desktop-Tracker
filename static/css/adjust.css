@@ -1,0 +1,40 @@
+/* Adjustments tab: three calculators side by side. */
+.adj-layout { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; align-items: start; }
+.adj-body { padding: 9px 12px 11px; }
+.adj-row { display: grid; grid-template-columns: minmax(0, 1fr) 190px; align-items: center; gap: 8px; padding: 2px 0; }
+.adj-row > label { font-size: 13px; color: var(--text); }
+.adj-in { display: flex; gap: 6px; align-items: center; }
+.adj-in input { flex: 1 1 0; min-width: 0; width: 0; }
+.adj-in select { flex: none; width: 62px; }
+.adj-in .btn { flex: none; white-space: nowrap; }
+.adj-panel input.bad { border-color: var(--danger); background: var(--danger-soft); }
+.adj-note { font-size: 12px; color: var(--muted); padding: 4px 0 0; }
+.adj-note.warn { color: var(--warn); }
+
+.adj-out { margin-top: 9px; border-top: 1px solid var(--line-soft); padding-top: 7px; }
+.adj-line { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 2px 0; font-size: 13px; }
+.adj-line b { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.adj-line.total { margin-top: 3px; padding: 5px 8px; background: var(--accent-soft); border-radius: 6px; font-size: 14px; font-weight: 600; }
+.adj-line.total + .adj-line.total { margin-top: 3px; }
+.adj-part { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; padding: 1px 0; }
+
+.adj-bands { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; margin-top: 8px; padding: 7px 9px 8px; background: #f8f9fb; border: 1px solid var(--line-soft); border-radius: 6px; }
+.adj-band { display: grid; grid-template-columns: 72px minmax(0, 1fr) 64px; align-items: center; gap: 6px; padding: 2px 0; font-size: 12.5px; }
+.adj-band .from { color: var(--muted); white-space: nowrap; }
+.adj-band .to { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.adj-band input { width: 100%; min-width: 0; padding-top: 2px; padding-bottom: 2px; }
+.adj-band .to input { width: 58px; }
+.adj-foot { padding: 2px 4px; }
+
+@media (max-width: 1500px) {
+  .adj-row { grid-template-columns: minmax(0, 1fr) 160px; }
+  .adj-bands { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Deal legs with a price adjustment: a small tag on the board's deal line, and the boxes in the movement panel. */
+/* the name gives way first (it has the hover text); the tag is only cut when there is no name left to cut */
+.adj-tag { flex: 0 .001 auto; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 3px; padding: 0 3px; border-radius: 3px; font-size: 9.5px; font-weight: 700; line-height: 14px; background: #ede9fe; color: #5b21b6; }
+.leg-grid.g2.mt { grid-template-columns: 84px 66px 58px 78px auto 1fr; }
+.leg-extra { display: flex; gap: 4px 22px; flex-wrap: wrap; align-items: flex-start; margin-top: 5px; }
+.leg-checks { display: flex; gap: 14px; flex-wrap: wrap; }
+.coa-api { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 2px 0; }

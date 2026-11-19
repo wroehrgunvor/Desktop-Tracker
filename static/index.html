@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <title>HELM</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- Atlas holding up the world: window and taskbar icon (the shortcut made by make_shortcut.py uses helm.ico). -->
+  <!-- Atlas holding up the Centalion shield: window and taskbar icon (the shortcut made by make_shortcut.py uses helm.ico). -->
   <link rel="icon" type="image/png" sizes="32x32" href="/static/img/helm-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/img/helm-192.png">
   <link rel="shortcut icon" href="/static/img/helm.ico">
@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/css/coas.css">
   <link rel="stylesheet" href="/static/css/sheet.css">
   <link rel="stylesheet" href="/static/css/tank.css">
+  <link rel="stylesheet" href="/static/css/adjust.css">
   <link rel="stylesheet" href="/static/css/theme.css">
 </head>
 <body>
@@ -22,8 +23,9 @@
     <nav class="tabs" id="tabs">
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
-      <button data-view="terms" title="Term contracts, paperwork to chase and unassigned documents (press 3)">Term Deals &amp; Open Docs <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
+      <button data-view="todo" title="Every open action in the order it is needed, and the month's liftings against each term contract (press 3)">To Do <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
       <button data-view="coas" title="Certificates of analysis: drop new ones, and see each tank's current specs and how recent they are (press 4)">COAs</button>
+      <button data-view="adjust" title="Convert between barrels and metric tons by API gravity, and work out an API or viscosity price adjustment (press 5)">Adjustments</button>
     </nav>
     <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
@@ -39,8 +41,9 @@
   <main>
     <section id="view-board" class="view active"></section>
     <section id="view-tanks" class="view"></section>
-    <section id="view-terms" class="view"></section>
+    <section id="view-todo" class="view"></section>
     <section id="view-coas" class="view"></section>
+    <section id="view-adjust" class="view"></section>
   </main>
 
   <aside id="drawer" class="drawer" aria-hidden="true"></aside>
