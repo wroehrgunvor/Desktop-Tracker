@@ -2398,6 +2398,7 @@ def read_delivery_unit_coa(document_id: int, movement_id: int | None = None):
 def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
     payload = dict(payload)
     raw_specs = payload.pop("specs", None)
+    multi_names = payload.pop("names", None)
     try:
         specs = coa.clean_specs(raw_specs or [])
     except ValueError as exc:
@@ -2407,22 +2408,75 @@ def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
         with _writing(conn):
             m = _movement_or_404(conn, movement_id)
             payload.setdefault("unit_type", "VESSEL" if m["movement_type"] == "VESSEL" else "BARGE")
+            if multi_names and isinstance(multi_names, list):
+                clean_list = [" ".join(str(x).split())[:80] for x in multi_names if str(x or "").strip()]
+            else:
+                clean_list = []
+            if clean_list and "name" not in payload:
+                payload["name"] = clean_list[0]
             values = clean("delivery_units", payload, required=("unit_type", "name"))
             values["name"] = " ".join(values["name"].split())[:80]
             if values.get("lab"):
                 values["lab"] = " ".join(values["lab"].split())[:60]
             _validate_unit_sample_date(values.get("sample_date"))
             prev_joined = _joined_unit_names(conn, movement_id)
-            if "sort_order" not in values or values["sort_order"] is None:
-                values["sort_order"] = conn.execute(
-                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM delivery_units WHERE movement_id = ?",
+            _attach_unit_document(conn, values.get("document_id"), m)
+            specs_str = json.dumps(specs, ensure_ascii=False)
+            stamp = _stamp()
+
+            if len(clean_list) >= 2:
+                # Multi-barge composite COA: update matching hull names on this delivery and create any missing ones
+                existing_by_name = {
+                    r["name"].strip().upper(): r["id"]
+                    for r in conn.execute("SELECT id, name FROM delivery_units WHERE movement_id = ?", (movement_id,))
+                    if r["name"]
+                }
+                per_vol = round(values["volume_bbl"] / len(clean_list), 2) if values.get("volume_bbl") else None
+                next_order = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) FROM delivery_units WHERE movement_id = ?",
                     (movement_id,),
                 ).fetchone()[0]
-            _attach_unit_document(conn, values.get("document_id"), m)
-            values["movement_id"] = movement_id
-            values["specs"] = json.dumps(specs, ensure_ascii=False)
-            values.update(_stamp())
-            _insert(conn, "delivery_units", values)
+                for idx, nm in enumerate(clean_list, start=1):
+                    uid_existing = existing_by_name.get(nm.upper())
+                    if uid_existing:
+                        patch = {
+                            "unit_type": values["unit_type"],
+                            "sample_date": values.get("sample_date"),
+                            "lab": values.get("lab"),
+                            "document_id": values.get("document_id"),
+                            "specs": specs_str,
+                            **stamp,
+                        }
+                        if per_vol is not None:
+                            patch["volume_bbl"] = per_vol
+                        if values.get("notes"):
+                            patch["notes"] = values["notes"]
+                        _update(conn, "delivery_units", uid_existing, patch)
+                    else:
+                        _insert(conn, "delivery_units", {
+                            "movement_id": movement_id,
+                            "unit_type": values["unit_type"],
+                            "name": nm,
+                            "volume_bbl": per_vol,
+                            "sample_date": values.get("sample_date"),
+                            "lab": values.get("lab"),
+                            "document_id": values.get("document_id"),
+                            "notes": values.get("notes"),
+                            "specs": specs_str,
+                            "sort_order": next_order + idx,
+                            **stamp,
+                        })
+            else:
+                if "sort_order" not in values or values["sort_order"] is None:
+                    values["sort_order"] = conn.execute(
+                        "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM delivery_units WHERE movement_id = ?",
+                        (movement_id,),
+                    ).fetchone()[0]
+                values["movement_id"] = movement_id
+                values["specs"] = specs_str
+                values.update(stamp)
+                _insert(conn, "delivery_units", values)
+
             _sync_movement_transport(conn, movement_id, prev_joined)
             _touch(conn, movement_id)
         return movement_detail(conn, movement_id)

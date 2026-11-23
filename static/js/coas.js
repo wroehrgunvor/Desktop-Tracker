@@ -32,8 +32,9 @@ const CORE_SPECS = new Set([
 
 export const SPEC_PRIORITY = [
   'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
-  'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc',
-  'flash', 'pour', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes', 'density', 'h2s', 'tan', 'ccai',
+  'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc', 'potassium', 'copper',
+  'chlorides', 'nitrogen', 'flash', 'pour', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes',
+  'density', 'h2s', 'h2s_vapor', 'tan', 'ccai',
   // legacy aliases
   'visc_50', 'al_si', 'mcr',
 ];
@@ -44,9 +45,10 @@ const SPEC_SHORT = {
   carbon: 'MCR', mcr: 'MCR',
   vanadium: 'V', nickel: 'Ni', sodium: 'Na', iron: 'Fe',
   alsi: 'Al+Si', al_si: 'Al+Si', aluminium: 'Al', silicon: 'Si',
-  calcium: 'Ca', zinc: 'Zn', phosphorus: 'P',
+  calcium: 'Ca', zinc: 'Zn', phosphorus: 'P', potassium: 'K', copper: 'Cu',
+  chlorides: 'Cl', nitrogen: 'N',
   flash: 'Flash', pour: 'Pour', water: 'Water', bsw: 'BS&W', sediment: 'Sed',
-  ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', tan: 'TAN', ccai: 'CCAI',
+  ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', h2s_vapor: 'H2S vap', tan: 'TAN', ccai: 'CCAI',
 };
 
 const USUAL_TANK = ['API gravity', 'Viscosity @ 50°C', 'Sulfur', 'Flash point', 'Pour point', 'Water'];
@@ -1036,6 +1038,28 @@ export async function unitCoaDialog({
       : (editingUnit?.specs?.length ? editingUnit.specs : (readInfo?.specs || []));
     fillSpecs(startingSpecs);
 
+    // Multi-barge composite helper (e.g. "KIRBY 27771 / KIRBY 29701B", "MMLP 327 / MMLP 328")
+    const multiUnitSlot = h('div', { class: 'f span4 hidden' });
+    let splitMultiChk = null;
+    const renderMultiSlot = () => {
+      const names = readInfo?.unit_names || [];
+      if (names.length > 1 && !editingUnit) {
+        splitMultiChk = h('input', { type: 'checkbox', checked: true, style: { width: 'auto', marginRight: '6px' } });
+        multiUnitSlot.classList.remove('hidden');
+        multiUnitSlot.replaceChildren(
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer', color: 'var(--fg)', textTransform: 'none', fontSize: '12px' } },
+            splitMultiChk,
+            h('span', {},
+              h('b', {}, `${names.length}-unit composite COA detected: `),
+              `create / update separate ${carrierSel.value.toLowerCase()} objects (${names.join(', ')}) sharing this certificate `,
+              h('span', { class: 'muted' }, '(uncheck to keep as one combined unit)'))));
+      } else {
+        splitMultiChk = null;
+        multiUnitSlot.classList.add('hidden');
+        multiUnitSlot.replaceChildren();
+      }
+    };
+
     // File bar inside modal (allows attaching/reading a PDF at any time OR keeping manual entry with no file)
     const fileStatusEl = h('div', { class: 'coa-file-line' });
     const leadEl = h('div', {});
@@ -1057,6 +1081,7 @@ export async function unitCoaDialog({
           readInfo = await get(`/delivery-units/read/${res.document_id}${qs}`);
           activeDocId = res.document_id;
           activeFilename = readInfo.document.filename;
+          if (!editingUnit && readInfo.unit_type) carrierSel.value = readInfo.unit_type;
           if (!nameInp.value.trim() && readInfo.unit_name) nameInp.value = readInfo.unit_name;
           if (!volInp.value.trim() && readInfo.volume_bbl != null) volInp.value = String(readInfo.volume_bbl);
           if (readInfo.sample_date) sampleInp.value = readInfo.sample_date;
@@ -1071,6 +1096,7 @@ export async function unitCoaDialog({
     });
 
     const renderFileStatus = () => {
+      renderMultiSlot();
       if (activeDocId) {
         fileStatusEl.replaceChildren(
           h('span', { class: 'chip' }, 'COA File'),
@@ -1105,6 +1131,7 @@ export async function unitCoaDialog({
                   readInfo = await get(`/delivery-units/read/${did}${qs}`);
                   activeDocId = did;
                   activeFilename = readInfo.document.filename;
+                  if (!editingUnit && readInfo.unit_type) carrierSel.value = readInfo.unit_type;
                   if (!nameInp.value.trim() && readInfo.unit_name) nameInp.value = readInfo.unit_name;
                   if (readInfo.sample_date && !editingUnit?.sample_date) sampleInp.value = readInfo.sample_date;
                   if (!labInp.value.trim() && readInfo.lab) labInp.value = readInfo.lab;
@@ -1157,6 +1184,7 @@ export async function unitCoaDialog({
               const uid = Number(e.target.value);
               const found = uList.find((x) => x.id === uid) || null;
               editingUnit = found ? { ...found } : null;
+              renderMultiSlot();
               if (found) {
                 carrierSel.value = found.unit_type;
                 nameInp.value = found.name;
@@ -1213,6 +1241,7 @@ export async function unitCoaDialog({
               h('label', {}, 'Delivery'),
               h('div', { class: 'unit-move-banner' }, movementOptionLabel(movement))),
         existingUnitSlot,
+        multiUnitSlot,
         h('div', { class: 'f' }, h('label', {}, 'Carrier'), carrierSel),
         h('div', { class: 'f span2' }, h('label', {}, 'Vessel / barge name'), nameInp),
         h('div', { class: 'f' }, h('label', {}, 'Parcel volume (bbl)'), volInp),
@@ -1267,8 +1296,13 @@ export async function unitCoaDialog({
         savedMovement = await put(`/delivery-units/${editingUnit.id}`, payload);
         toast(`Updated ${nm} on ${savedMovement.move_code}`);
       } else {
+        if (splitMultiChk?.checked && readInfo?.unit_names?.length > 1) {
+          payload.names = readInfo.unit_names;
+        }
         savedMovement = await post(`/movements/${mid}/units`, payload);
-        toast(`Added ${nm} on ${savedMovement.move_code}`);
+        toast(payload.names
+          ? `Saved ${payload.names.join(', ')} on ${savedMovement.move_code}`
+          : `Added ${nm} on ${savedMovement.move_code}`);
       }
       try {
         await refreshBoard();

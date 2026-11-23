@@ -57,8 +57,13 @@ SPECS = {
     "nickel": ("Nickel", "mg/kg", (0, 3000)),
     "iron": ("Iron", "mg/kg", (0, 3000)),
     "h2s": ("H2S", "ppm", (0, 5000)),
+    "h2s_vapor": ("H2S (vapor)", "ppm", (0, 50000)),
     "tan": ("Acid number", "mg KOH/g", (0, 30)),
     "ccai": ("CCAI", "", (700, 1000)),
+    "potassium": ("Potassium", "mg/kg", (0, 3000)),
+    "copper": ("Copper", "mg/kg", (0, 3000)),
+    "chlorides": ("Chlorides", "mg/kg", (0, 5000)),
+    "nitrogen": ("Nitrogen", "mg/kg", (0, 50000)),
 }
 CATALOG = [{"key": k, "label": label, "unit": unit} for k, (label, unit, _) in SPECS.items()]
 _LABEL_TO_KEY = {label.lower(): k for k, (label, _, _) in SPECS.items()}
@@ -119,11 +124,19 @@ _ALIASES = {
     "p": "phosphorus",
     "ni": "nickel",
     "fe": "iron",
+    "k": "potassium",
+    "cu": "copper",
+    "cl": "chlorides",
+    "organic chlorides": "chlorides",
+    "total chlorides": "chlorides",
+    "h2s vapor": "h2s_vapor",
+    "h2s (vapor)": "h2s_vapor",
     "tan": "tan",
 }
 
 # How each spec is named on a certificate, most specific first (H2S before sulfur, BS&W before water...).
 _NAMES = [
+    ("h2s_vapor", r"hydrogen\s+sul(?:f|ph)ide[^\n]*\bvapo(?:u)?r\b|\bH2S\b[^\n]*\bvapo(?:u)?r\b"),
     ("h2s", r"hydrogen\s+sul(?:f|ph)ide|\bH2S\b"),
     ("bsw", r"\bBS\s*&\s*W\b|sediment\s*(?:and|&)\s*water|water\s*(?:and|&)\s*sediment"),
     ("alsi", r"alumin(?:i)?um\s*(?:\+|plus|and|&)\s*silicon|\bAl\s*\+\s*Si\b"),
@@ -137,7 +150,7 @@ _NAMES = [
     ("sediment", r"\bsediment\b|\bTS[PEA]\b"),
     ("water", r"\bwater\b"),
     ("ash", r"\bash\b"),
-    ("carbon", r"carbon\s+residue|\bMCR\b|\bCCR\b|\bconradson\b|\bmicro\s+carbon\b|\bramsbottom\b"),
+    ("carbon", r"carbon\s+residue|\bMCR\b|\bCCR\b|\bconradson\b|\bmicro\s+(?:method\s+)?carbon\b|\bramsbottom\b"),
     ("asphaltenes", r"\basphaltenes?\b"),
     ("vanadium", r"\bvanadium\b"),
     ("sodium", r"\bsodium\b"),
@@ -148,18 +161,26 @@ _NAMES = [
     ("phosphorus", r"\bphosphorus\b"),
     ("nickel", r"\bnickel\b"),
     ("iron", r"\biron\b"),
+    ("potassium", r"\bpotassium\b"),
+    ("copper", r"\bcopper\b"),
+    ("chlorides", r"\b(?:organic|total)\s+(?:halogens?\s+as\s+)?chlorides?(?:\s+concentration|\s+content)?\b"),
+    ("nitrogen", r"\bnitrogen\b"),
     ("tan", r"\bacid\s+number\b|\bTAN\b"),
-    ("ccai", r"\bCCAI\b"),
+    ("ccai", r"\bCCAI\b|calculated\s+carbon\s+aromaticity\s+index"),
 ]
 _NAME_RES = [(key, re.compile(pattern, re.I)) for key, pattern in _NAMES]
-# Lines that mention a spec word but are about something else (quantity reports talk about free water).
-_NOT_A_SPEC = re.compile(r"free\s+water|water\s*cut|fresh\s*water|sea\s*water|ballast|water\s+measurements|"
-                         r"low\s+sul(?:f|ph)ur\s+fuel|high\s+sul(?:f|ph)ur\s+fuel|sul(?:f|ph)ur\s+cap", re.I)
+# Lines that mention a spec word or start a new sample section rather than a test result row.
+_NOT_A_SPEC = re.compile(
+    r"free\s+water|water\s*cut|fresh\s*water|sea\s*water|ballast|water\s+measurements|"
+    r"low\s+sul(?:f|ph)ur\s+fuel|high\s+sul(?:f|ph)ur\s+fuel|sul(?:f|ph)ur\s+cap|"
+    r"sample\s*(?:n[°o]\.?|id\b|#)|^\s*after\s+load\s*$|after\s+load\s+sample|\brunning\s+after\s+load\b",
+    re.I,
+)
 
 _UNITS = [
     (r"mg\s*KOH\s*/\s*g", "mg KOH/g"),
     (r"mg\s*/\s*kg", "mg/kg"),
-    (r"\bw?ppm\b", "ppm"),
+    (r"\b(?:w?ppm|ppmw|ppm\s*(?:wt|vol|v/v)\.?)\b", "ppm"),
     (r"\bcSt\b|mm[2²]\s*/\s*s", "cSt"),
     (r"kg\s*/\s*m[3³]", "kg/m³"),
     (r"kg\s*/\s*l\b|g\s*/\s*ml|g\s*/\s*cm[3³]", "kg/L"),
@@ -170,29 +191,55 @@ _UNITS = [
 ]
 _UNIT_RES = [(re.compile(pattern, re.I), unit) for pattern, unit in _UNITS]
 
-# The temperature a test was run at ("@ 50 °C", "60/60 F") is neither the result nor its unit.
+# The temperature a test was run at ("@ 50 °C", "@122°F/50°C", "60/60 F") is neither the result nor its unit.
 _TEST_TEMPS = [
-    re.compile(r"(?:@|\bat)\s*\d+(?:\.\d+)?\s*(?:°|deg\.?|degrees)?\s*[CF]\b", re.I),
+    re.compile(
+        r"(?:@|\bat)\s*\d+(?:\.\d+)?\s*(?:°|deg\.?|degrees)?\s*[CF]"
+        r"(?:\s*/\s*\d+(?:\.\d+)?\s*(?:°|deg\.?|degrees)?\s*[CF])?\b",
+        re.I,
+    ),
     re.compile(r"\b\d{1,3}\s*/\s*\d{1,3}\s*(?:°?\s*[CF]\b)?", re.I),
 ]
-# Other numbers on a result line that are not the result: test methods, limits, symbols.
+_BARE_TEMP_NOISE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:°|deg\.?)\s*[CF]\b", re.I)
+_UNIT_TOKEN_PAT = (
+    r"(?:°\s*API|°\s*[CF]|\bcSt\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|%\s*\(?\s*(?:m/m|v/v|wt|vol|mass)\)?|"
+    r"\b(?:wt|vol|mass)\.?\s*%|mg\s*/\s*kg(?:\s*\(ppm\))?|mg\s*KOH\s*/\s*g|\bppm(?:w|\s*(?:wt|vol)\.?)?)"
+)
+# Camin LIMS prints a trailing "0" status column after "<result> <unit> 0" (US) or "<unit> <result> 0" (LatAm).
+_TRAILING_ZERO_US = re.compile(rf"([<>≤≥]?\s*-?\d[\d,]*\.?\d*\s+{_UNIT_TOKEN_PAT})\s+0\s*$", re.I)
+_TRAILING_ZERO_LATAM = re.compile(rf"({_UNIT_TOKEN_PAT}\s+[<>≤≥]?\s*-?\d[\d,]*\.?\d*)\s+0\s*$", re.I)
+
+# Other numbers on a result line that are not the result: test methods, limits, footnote symbols.
 # A limit written "0.50 max" is removed before one written "max 0.50", so that the result which follows
 # "0.50 max" in the next column is not mistaken for a "max <number>" limit.
-_NOISE = _TEST_TEMPS + [
-    re.compile(r"\b(?:ASTM|ISO|IP|EN|UOP|IEC|DIN|GOST|API\s+MPMS)\b[\s\-:]*[A-Z]{0,2}\s*\d+(?:[\-/.:]\d+)*[a-z]?", re.I),
+_NOISE_PRE = _TEST_TEMPS + [
+    re.compile(r"[⁽(]\s*\d+(?:\s*,\s*\d+)*\s*[⁾)]"),  # footnote markers like ⁽⁵⁾, ⁽¹¹⁾, ⁽12⁾
+    re.compile(r"\b(?:ASTM|ISO|IP|EN|UOP|IEC|DIN|GOST|API\s+MPMS)\b[\s\-:]*[A-Z]{0,2}\s*\d+(?:[\-/.:]\d+)*[a-z]?\d*(?:-\d+[a-z0-9]*)?", re.I),
     re.compile(r"\bD\s?-?\d{2,5}(?:[\-/]\d+)?[a-z]?\b"),
-    re.compile(r"\b\d+(?:\.\d+)?\s*(?:°|deg\.?)\s*[CF]\b", re.I),
     re.compile(r"[<>≤≥]?\s*-?\d[\d,]*\.?\d*\s*(?:max|min)(?:imum)?\b\.?", re.I),
     re.compile(r"\b(?:max|min)(?:imum)?\b\.?\s*:?\s*[<>≤≥]?\s*-?\d[\d,]*\.?\d*", re.I),
-    re.compile(r"\([^()\d]*[A-Za-z][^()]{0,10}\)"),   # (T), (S), (Na), (Al+Si), (H2S), (PMCC)
-    re.compile(r"\bH2S\b|mm2\s*/\s*s|kg\s*/\s*m3|g\s*/\s*cm3", re.I),
+]
+_NOISE_POST = [
+    re.compile(r"\([^()\d]*[A-Za-z][^()]{0,12}\)"),   # (T), (S), (Na), (Al+Si), (H2S), (PMCC), (procedure B)
+    re.compile(r"\bH2S\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|g\s*/\s*cm[3³]", re.I),
 ]
 _NUMBER = re.compile(r"(?<![\w.])([<>≤≥]?\s*-?\d[\d,]*\.?\d*)(?![\d/]|\.\d)")
+_TEMP_VALUE_SPECS = {"flash", "pour"}
+_MGKG_SPECS = {
+    "vanadium", "sodium", "alsi", "aluminium", "silicon", "calcium",
+    "zinc", "phosphorus", "nickel", "iron", "potassium", "copper", "chlorides", "nitrogen",
+}
 
 
-def _strip_noise(text: str) -> str:
-    for pattern in _NOISE:
+def _strip_noise(text: str, keep_temps: bool = False) -> str:
+    for pattern in _NOISE_PRE:
         text = pattern.sub(" ", text)
+    text = _TRAILING_ZERO_US.sub(r"\1", text)
+    text = _TRAILING_ZERO_LATAM.sub(r"\1", text)
+    for pattern in _NOISE_POST:
+        text = pattern.sub(" ", text)
+    if not keep_temps:
+        text = _BARE_TEMP_NOISE.sub(" ", text)
     return text
 
 
@@ -205,18 +252,22 @@ def _unit_in(text: str) -> str | None:
     return None
 
 
-def _numbers(text: str, bounds) -> list[str]:
-    """Result-like numbers in a piece of text that are plausible for the spec, as written (keeps < and >)."""
+def _raw_numbers(text: str, keep_temps: bool = False) -> list[tuple[str, float]]:
     out = []
-    for match in _NUMBER.finditer(_strip_noise(text)):
+    for match in _NUMBER.finditer(_strip_noise(text, keep_temps=keep_temps)):
         raw = re.sub(r"\s+", "", match.group(1)).replace("≤", "<").replace("≥", ">").rstrip(",.")
         try:
             number = float(raw.lstrip("<>").replace(",", ""))
         except ValueError:
             continue
-        if bounds[0] <= number <= bounds[1]:
-            out.append(raw.replace(",", "") if re.fullmatch(r"[<>]?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw) else raw)
+        norm = raw.replace(",", "") if re.fullmatch(r"[<>]?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw) else raw
+        out.append((norm, number))
     return out
+
+
+def _numbers(text: str, bounds, keep_temps: bool = False) -> list[str]:
+    """Result-like numbers in a piece of text that are plausible for the spec, as written (keeps < and >)."""
+    return [raw for raw, num in _raw_numbers(text, keep_temps=keep_temps) if bounds[0] <= num <= bounds[1]]
 
 
 def _spec_on(line: str):
@@ -230,6 +281,37 @@ def _spec_on(line: str):
     return None
 
 
+_D7845_HEADER_RE = re.compile(r"\bD[\s\-]?7845\b|Marine\s+Fuel\s+Contaminants", re.I)
+_D7845_ROW_RE = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9,\-+()/ ]{2,48}?)\s+(mg/kg|ppmw?)\s+([<>≤≥]?\s*\d[\d,]*(?:\.\d+)?)\s*$",
+    re.I,
+)
+
+
+def _read_d7845_positives(lines: list[str], existing_keys: set[str]) -> list[dict]:
+    """For ASTM D7845 GC-MS contaminant screens, surface positive compound detections (ignoring <50 non-detects)."""
+    positives = []
+    seen = set(existing_keys)
+    for line in lines:
+        m = _D7845_ROW_RE.match(line)
+        if not m:
+            continue
+        compound, unit, raw_val = m.group(1).strip(), m.group(2), re.sub(r"\s+", "", m.group(3))
+        if raw_val.startswith(("<", "≤")):
+            continue
+        key = "x_" + re.sub(r"[^a-z0-9]+", "_", compound.lower()).strip("_")
+        if not key or key in seen or len(seen) >= MAX_SPECS:
+            continue
+        seen.add(key)
+        positives.append({
+            "key": key,
+            "label": compound,
+            "value": raw_val.replace(",", ""),
+            "unit": "mg/kg" if unit.lower().startswith("mg") else "ppm",
+        })
+    return positives
+
+
 def read_specs(text: str) -> list[dict]:
     """Specs found in a certificate's text. Handles "name ... result" on one line and one cell per line."""
     lines = [line.strip() for line in text.splitlines()]
@@ -241,31 +323,48 @@ def read_specs(text: str) -> list[dict]:
         if not hit:
             continue
         key, name_end = hit
+        if key == "h2s":
+            if not re.search(r"\bIP\s*570\b|\bliquid\b|mg\s*/\s*kg", line, re.I):
+                above_ctx = " ".join(lines[max(0, i - 2):i + 1])
+                below_ctx = " ".join(lines[i:min(len(lines), i + 4)])
+                if re.search(r"\bvapo(?:u)?r\b|\bD\s?-?5705\b", above_ctx, re.I) or re.search(r"\bv/v\b|\bppm\s*vol", below_ctx, re.I):
+                    key = "h2s_vapor"
         if key in found:
             continue
+        keep_temps = key in _TEMP_VALUE_SPECS
         bounds = SPECS[key][2]
         unit = _unit_in(line)
-        values = _numbers(line[name_end:], bounds)
+        if not keep_temps and unit in ("°C", "°F"):
+            unit = None
+        values = _numbers(line[name_end:], bounds, keep_temps=keep_temps)
         value = values[-1] if values else None  # the result is normally the last column
         if value is None:
-            # One cell per line: the result follows, after any method / unit / "typical" cells.
+            # One cell per line: the result follows, after any method / unit / "typical" / "**" cells.
             seen = 0
-            for nxt in lines[i + 1:i + 9]:
+            for nxt in lines[i + 1:i + 12]:
                 if not nxt:
                     continue
                 seen += 1
-                if seen > 5 or _spec_on(nxt):
+                if seen > 7 or _spec_on(nxt) or _NOT_A_SPEC.search(nxt):
                     break
-                unit = unit or _unit_in(nxt)
-                values = _numbers(nxt, bounds)
-                if values and not re.search(r"[A-Za-z]{4,}", _strip_noise(nxt)):
-                    value = values[0]
+                nxt_unit = _unit_in(nxt)
+                if keep_temps or nxt_unit not in ("°C", "°F"):
+                    unit = unit or nxt_unit
+                raw_nums = _raw_numbers(nxt, keep_temps=keep_temps)
+                if raw_nums and not re.search(r"[A-Za-z]{4,}", _strip_noise(nxt, keep_temps=keep_temps)):
+                    in_bounds = [raw for raw, num in raw_nums if bounds[0] <= num <= bounds[1]]
+                    if in_bounds:
+                        value = in_bounds[0]
+                    # Stop either way: if the cell's result was out of bounds (e.g. Sulfur 3123 mg/kg before 0.312 Mass %),
+                    # do not drift past the unit into a trailing '0' status column.
                     break
             if value is not None and unit is None:
                 # the unit cell often comes right after the result
-                after = [x for x in lines[i + 1:i + 9] if x]
-                for nxt in after[:seen + 1]:
-                    unit = unit or _unit_in(nxt)
+                after = [x for x in lines[i + 1:i + 12] if x]
+                for nxt in after[:seen + 2]:
+                    nxt_unit = _unit_in(nxt)
+                    if keep_temps or nxt_unit not in ("°C", "°F"):
+                        unit = unit or nxt_unit
         if value is None:
             continue
         label, default_unit, _ = SPECS[key]
@@ -273,26 +372,43 @@ def read_specs(text: str) -> list[dict]:
             unit = "kg/L" if float(value.lstrip("<>")) < 2 else "kg/m³"
         if key in ("api", "sg", "ccai"):
             unit = default_unit
+        if key in _MGKG_SPECS and unit == "ppm":
+            unit = "mg/kg"
         found[key] = {"key": key, "label": label, "value": value, "unit": unit if unit is not None else default_unit}
-    return [found[k] for k in SPECS if k in found]
+
+    ordered = [found[k] for k in SPECS if k in found]
+    if _D7845_HEADER_RE.search(text):
+        ordered.extend(_read_d7845_positives(lines, set(found.keys())))
+    return ordered
 
 
 # --------------------------------------------------------------------------- date, tank, lab
 
 _MONTHS = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
 _DATE_RES = [
-    ("ymd", re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")),
-    ("dmy_word", re.compile(r"(?<!\d)(\d{1,2})[\s\-/.]{0,3}([A-Za-z]{3,9})\.?[\s\-/.,]{0,3}(\d{4}|\d{2})(?!\d)")),
+    ("ymd", re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")),
+    ("dmy_word", re.compile(r"(?<!\d)(\d{1,2})[\s\-/.]{0,4}([A-Za-z]{3,9})\.?[\s\-/.,]{0,4}(\d{4}|\d{2})(?!\d)")),
     ("mdy_word", re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?!\d)")),
     ("mdy", re.compile(r"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?!\d)")),
 ]
 _DATE_LABELS = [
-    ("sample date", re.compile(r"sampl\w*\s*(?:date|on\b|drawn|taken)|date\s*(?:of\s*)?(?:sampl\w*|drawn|taken)|"
-                               r"drawn\s*on|date\s*drawn", re.I)),
-    ("analysis date", re.compile(r"(?:analy[sz]\w*|test\w*|completed)\s*date|date\s*(?:of\s*)?(?:analy\w*|test\w*)|"
-                                 r"date\s*(?:completed|tested|analy[sz]ed)", re.I)),
-    ("report date", re.compile(r"(?:report|issue\w*|certificate)\s*date|date\s*(?:of\s*)?(?:report|issue)|\bdated?\b", re.I)),
+    ("sample date", re.compile(
+        r"sampl\w*\s*(?:date|on\b|drawn|taken|representing|at\b)|date\s*(?:of\s*)?(?:sampl\w*|drawn|taken)|"
+        r"drawn\s*on|date\s*drawn",
+        re.I,
+    )),
+    ("analysis date", re.compile(
+        r"(?:analy[sz]\w*|test\w*|completed)\s*date|date\s*(?:of\s*)?(?:analy\w*|test\w*)|"
+        r"date\s*(?:completed|tested|analy[sz]ed)",
+        re.I,
+    )),
+    ("report date", re.compile(
+        r"(?:report|issue\w*|certificate)\s*(?:date|generated)|date\s*(?:of\s*)?(?:report|issue)|"
+        r"\bgenerated\s*:|\bdated?\b",
+        re.I,
+    )),
 ]
+_REV_DATE_PREFIX = re.compile(r"(?:rev(?:ision)?\.?\s*\d*|form|iso\b)[^\n]{0,18}$", re.I)
 
 
 def _year(text: str) -> int:
@@ -329,11 +445,28 @@ def find_sample_date(text: str, today: date) -> tuple[date | None, str | None]:
     dates = _dates_in(text, today)
     if not dates:
         return None, None
+    has_any_label = False
     for source, pattern in _DATE_LABELS:
         for label in pattern.finditer(text):
-            near = [d for pos, d in dates if label.end() <= pos <= label.end() + 90]
+            has_any_label = True
+            near = [d for pos, d in dates if label.end() <= pos <= label.end() + 95]
             if near:
                 return near[0], source
+            # Camin Cargo prints "29-OCT-2026\nSampled at\n22:30" (date immediately precedes "Sampled at")
+            if "sampled" in label.group(0).lower():
+                before = [d for pos, d in dates if label.start() - 35 <= pos < label.start()]
+                if before:
+                    return before[-1], source
+    # 2-column form layout fallback (e.g. NMK certificates where all field labels precede all field values)
+    if has_any_label:
+        page1 = [
+            d for pos, d in dates
+            if pos < 3500
+            and not _REV_DATE_PREFIX.search(text[max(0, pos - 25):pos])
+            and today - timedelta(days=366) <= d <= today + timedelta(days=7)
+        ]
+        if page1:
+            return min(page1), "sample date"
     return None, None
 
 
@@ -352,15 +485,27 @@ def find_tank(filename: str, text: str, tank_ids: list[str]) -> str | None:
 
 
 _LABS = [name for name in INSPECTORS if name != "N/A"] + ["SAYBOLT", "BUREAU VERITAS", "COTECNA", "OILTEST"]
+_LAB_DOMAINS = [
+    ("NMKRESOURCES", "NMK"),
+    ("CAMINCARGO", "CAMIN"),
+    ("AMSPECGROUP", "AMSPEC"),
+    ("BUREAUVERITAS", "BUREAU VERITAS"),
+    ("INTERTEK", "INTERTEK"),
+    ("SGS.COM", "SGS"),
+]
 
 
 def find_lab(text: str, sender: str = "") -> str | None:
-    """The lab or inspector that issued it: from the sender's address if it is an email, else the first one named."""
+    """The lab or inspector that issued it: from the sender's address/footer domain first, else the first one named."""
     address = sender.upper()
     for name in _LABS:
         if name.replace(" ", "") in address:
             return name
-    head = text[:6000].upper()
+    upper_all = text[:12000].upper()
+    for dom, lab_name in _LAB_DOMAINS:
+        if dom in upper_all:
+            return lab_name
+    head = upper_all[:6000]
     hits = [(m.start(), name) for name in _LABS for m in [re.search(r"\b" + name.replace(" ", r"\s*") + r"\b", head)] if m]
     return min(hits)[1] if hits else None
 
@@ -380,23 +525,38 @@ def propose(filename: str, text: str, tank_ids: list[str], today: date, sent=Non
     }
 
 
+_BARGE_PREFIXES = (
+    "KIRBY", "MMLP", "WEB", "EMS", "BLESSEY", "INGRAM", "HIGMAN", "GENESIS", "ENTERPRISE",
+    "SAVAGE", "MORAN", "VANE", "CROWLEY", "BUFFALO", "ACBL", "ARTCO", "FMT", "CBC", "GON",
+    "STC", "HTCO", "SCF", "HBL", "MMI", "DX", "CTT", "PTC", "TMI", "GMR",
+)
+_BARGE_PREFIX_SET = set(_BARGE_PREFIXES)
+_BARGE_PREFIX_ALT = "|".join(_BARGE_PREFIXES)
+
+# Matches "Vessel / Object: ...", "Barge: ...", "VESSEL\n:\nWEB - 222 & 224", but NOT "Vessel/Sample Point: 2026-GONZ-..."
 _UNIT_LABEL_RE = re.compile(
-    r"\b(?P<kind>vessel\s*/\s*barge|barge\s*/\s*vessel|barge|vessel|ship)\s*"
-    r"(?:name|id|no\.?|number)?\s*[:\-]\s*(?P<name>[^\n\r;|]{2,50})",
+    r"\b(?P<kind>vessel\s*/\s*object|vessel\s*/\s*barge|barge\s*/\s*vessel|barge|vessel|ship)"
+    r"(?!\s*/\s*sample)"
+    r"\s*(?:name|id|no\.?|number)?\s*:\s*(?P<name>[^\n\r;|]{2,95}(?:\n\s*\(\d{5,8}\))?)",
     re.I,
 )
 _UNIT_STOP_RE = re.compile(
-    r"\s{2,}|\b(?:shore\s*tank|tank\b|terminal\b|product\b|grade\b|sample\b|report\b|date\b|job\b|client\b|location\b).*$",
+    r"\s{2,}|\b(?:sampl\w*|received\s*date|tested\s*date|report\s*date|movement\b|shore\s*tank|tank\b|"
+    r"terminal\b|product\b|grade\b|date\b|job\b|client\b|location\b|drawn\s*by|ref\.?\s*no)\b.*$",
     re.I,
 )
-_KNOWN_CARRIER_RE = re.compile(
-    r"\b("
-    r"(?:KIRBY|BLESSEY|INGRAM|HIGMAN|GENESIS|ENTERPRISE|SAVAGE|MORAN|VANE|OSG|CROWLEY|BUFFALO|ACBL|ARTCO|"
-    r"FMT|WEB|CBC|GON|STC|HTCO|MM|SCF)\s*[\-]?\s*[A-Z0-9]{2,10}"
-    r"|(?:M/?T|M/?V)\.?\s+[A-Z][A-Z0-9 \-]{2,26}"
-    r")\b",
+_OWNER_PREFIX_RE = re.compile(
+    r"^[A-Za-z0-9 .&']+?\b(?:Marine|Transportation|Towing|Shipping|Lines|Services|Corp|LLC|Inc)\.?\s+-\s+",
     re.I,
 )
+# Barge codes MUST contain digits in their hull number (prevents matching city words like "Gonzales, LA" via GON).
+_KNOWN_BARGE_PAIR_RE = re.compile(
+    rf"\b(?P<p1>{_BARGE_PREFIX_ALT})[\s\-]*(?P<n1>\d{{2,6}}[A-Z]?)"
+    rf"(?:\s*(?:/|&|\+|,|\band\b|_)\s*(?:(?P<p2>{_BARGE_PREFIX_ALT})[\s\-]*)?(?P<n2>\d{{2,6}}[A-Z]?))?\b",
+    re.I,
+)
+_VESSEL_MT_RE = re.compile(r"\b(?P<mt>M/?T|M/?V)\.?\s+(?P<vname>[A-Z][A-Z0-9 \-]{2,26}?)(?=\s+(?:MOVEMENT|LOAD|DISCHARGE|SAMPL|AT\b|\d)|$)", re.I)
+_LAB_JOB_ID_RE = re.compile(r"^\d{2,4}-[A-Z0-9]{2,6}-\d{4,}", re.I)
 _VOL_BBL_RE = re.compile(
     r"\b(?:parcel|cargo|barge|vessel|net|gov|gsv|tcv|loaded|discharged|quantity|volume)\b[^\n\r\d]{0,30}"
     r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,7}(?:\.\d+)?)\s*(?:bbls?|barrels?)\b",
@@ -405,15 +565,26 @@ _VOL_BBL_RE = re.compile(
 
 
 def split_transport_names(transport: str | None) -> list[str]:
-    """Distinct carrier names written in a movement's Transport field (e.g. 'KIRBY 28150 / KIRBY 28152')."""
+    """Distinct carrier names written in a movement's Transport field (e.g. 'KIRBY 28150 / KIRBY 28152' or 'WEB 222 & 224')."""
     if not transport:
         return []
-    parts = re.split(r"\s*(?:/|&|,|;|\+|\band\b|\n)\s*", str(transport), flags=re.I)
+    raw_str = " ".join(str(transport).split())
+    parts = re.split(r"\s*(?:/|&|,|;|\+|\band\b)\s*", raw_str, flags=re.I)
     out, seen = [], set()
+    last_prefix = None
     for p in parts:
         clean = " ".join(p.split()).strip(" -·")
         if not clean or clean.upper() in ("TBN", "TBD", "N/A", "NONE", "TBA"):
             continue
+        # Normalize "WEB - 222" -> "WEB 222"; expand shorthand "224" after "WEB 222" -> "WEB 224"
+        m_pref = re.fullmatch(r"([A-Za-z]{2,12})[\s\-]+(\d{2,6}[A-Za-z]?)", clean)
+        if m_pref:
+            last_prefix = m_pref.group(1).upper()
+            clean = f"{last_prefix} {m_pref.group(2).upper()}"
+        elif last_prefix and re.fullmatch(r"\d{2,6}[A-Za-z]?", clean):
+            clean = f"{last_prefix} {clean.upper()}"
+        else:
+            last_prefix = None
         key = clean.upper()
         if key not in seen:
             seen.add(key)
@@ -421,45 +592,110 @@ def split_transport_names(transport: str | None) -> list[str]:
     return out
 
 
-def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str, ...] = ()) -> dict:
-    """Best-effort vessel/barge name, type ('VESSEL' or 'BARGE'), and parcel volume (bbl) from a COA."""
-    head = text[:8000]
-    unit_name = None
-    unit_type = None
+def _clean_labeled_unit(raw: str) -> tuple[list[str], bool]:
+    """Clean a 'Vessel / Object:' or 'VESSEL :' value -> (unit_names_list, had_7digit_imo)."""
+    joined = " ".join(raw.split())
+    had_imo = bool(re.search(r"\(\s*9\d{6}\s*\)", joined))  # 7-digit IMO ship number e.g. (9577070)
+    # Remove parenthetical USCG / IMO numbers like (1233326), (1116749), (9577070)
+    joined = re.sub(r"\(\s*\d{5,8}\s*\)", "", joined)
+    joined = _UNIT_STOP_RE.sub("", joined).strip(" :.-,\t")
+    if not joined or _LAB_JOB_ID_RE.match(joined):
+        return [], False
+    # Split comma/slash/&/+ separated carriers, stripping owner prefixes like "Kirby Inland Marine - "
+    chunks = re.split(r"\s*(?:,|/|&|\+|\band\b)\s*", joined, flags=re.I)
+    cleaned_chunks = []
+    for ch in chunks:
+        ch = _OWNER_PREFIX_RE.sub("", ch).strip(" -")
+        if ch and ch.upper() not in ("N/A", "NONE", "SHORE TANK", "TBN", "SUBMITTED"):
+            cleaned_chunks.append(ch)
+    names = split_transport_names(" / ".join(cleaned_chunks))
+    return names, had_imo
 
-    # 1. Explicit "Barge: ..." or "Vessel: ..." label in the certificate header
+
+def _is_barge_name(name: str) -> bool:
+    up = name.upper().strip()
+    first = re.split(r"[\s\-]+", up)[0]
+    return first in _BARGE_PREFIX_SET or "BARGE" in up
+
+
+def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str, ...] = ()) -> dict:
+    """Best-effort vessel/barge name(s), type ('VESSEL' or 'BARGE'), and parcel volume (bbl) from a COA."""
+    head = text[:8000]
+    unit_names: list[str] = []
+    unit_type: str | None = None
+    had_imo = False
+
+    # 1. Explicit "Vessel / Object:", "Barge:", or "VESSEL :" label in the certificate header
     m = _UNIT_LABEL_RE.search(head)
     if m:
-        raw_kind = m.group("kind").upper()
-        cand = _UNIT_STOP_RE.sub("", m.group("name")).strip(" :.-,\t")
-        if cand and cand.upper() not in ("N/A", "NONE", "SHORE TANK", "TBN"):
-            unit_name = " ".join(cand.split())[:60]
-            if "/" not in raw_kind:
-                unit_type = "VESSEL" if "VESSEL" in raw_kind or "SHIP" in raw_kind else "BARGE"
+        raw_kind = re.sub(r"\s+", " ", m.group("kind").upper())
+        # Check if next line has a wrapped 2nd barge name (e.g. AmSpec wraps long "Vessel / Object:" lines)
+        end_pos = m.end()
+        tail_line = head[end_pos:end_pos + 90].splitlines()
+        raw_val = m.group("name")
+        if len(tail_line) >= 2:
+            nxt = tail_line[1].strip()
+            if nxt and not re.match(r"^[A-Za-z ]+\s*:", nxt) and re.search(r"\(\d{5,8}\)|KIRBY|MMLP|WEB|EMS", nxt, re.I):
+                raw_val = f"{raw_val} {nxt}"
+        unit_names, had_imo = _clean_labeled_unit(raw_val)
+        if unit_names and raw_kind == "BARGE":
+            unit_type = "BARGE"
+
+    # If header also says "MT <NAME>" matching a bare vessel name (e.g. "REFERENCE NO. : ... MT CECH" + "VESSEL : CECH")
+    if len(unit_names) == 1 and not _is_barge_name(unit_names[0]) and not unit_names[0].upper().startswith(("MT ", "M/T ", "MV ", "M/V ")):
+        if re.search(r"\bM/?T\.?\s+" + re.escape(unit_names[0]) + r"\b", head, re.I):
+            unit_names = [f"MT {unit_names[0].upper()}"]
+            unit_type = "VESSEL"
 
     # 2. Known unit names (from the open movement or HELM's history) in filename or text
-    if not unit_name and known_units:
+    if not unit_names and known_units:
         for where in (filename, head):
             up = where.upper()
-            hits = [u for u in known_units if u and len(u) >= 3 and re.search(r"(?<![A-Z0-9])" + re.escape(u.upper()) + r"(?![A-Z0-9])", up)]
-            if len(hits) == 1:
-                unit_name = hits[0]
+            hits = [
+                u for u in known_units
+                if u and len(u) >= 3 and re.search(r"(?<![A-Z0-9])" + re.escape(u.upper()) + r"(?![A-Z0-9])", up)
+            ]
+            if hits:
+                unit_names = list(dict.fromkeys(hits))
                 break
 
-    # 3. Recognisable barge / vessel naming patterns in filename or header
-    if not unit_name:
-        for where in (Path_stem(filename), head):
-            cm = _KNOWN_CARRIER_RE.search(where)
-            if cm:
-                unit_name = " ".join(cm.group(1).split()).upper()
+    # 3. Recognisable barge / multi-barge pair patterns in text composite line or filename (e.g. "MMLP 327 / MMLP 328", "EMS 3031/3032")
+    if not unit_names:
+        # Prefer a "Composite" line in the header if one names barges, else filename, else header
+        comp_lines = "\n".join(ln for ln in head.splitlines() if "composite" in ln.lower())
+        for where in (comp_lines, Path_stem(filename), head):
+            if not where:
+                continue
+            bm = _KNOWN_BARGE_PAIR_RE.search(where)
+            if bm:
+                p1 = bm.group("p1").upper()
+                n1 = bm.group("n1").upper()
+                unit_names = [f"{p1} {n1}"]
+                if bm.group("n2"):
+                    p2 = (bm.group("p2") or p1).upper()
+                    unit_names.append(f"{p2} {bm.group('n2').upper()}")
+                unit_type = "BARGE"
+                break
+            vm = _VESSEL_MT_RE.search(where)
+            if vm:
+                unit_names = [f"MT {' '.join(vm.group('vname').split()).upper()}"]
+                unit_type = "VESSEL"
                 break
 
-    if not unit_type:
-        probe = f"{unit_name or ''} {filename} {head[:2500]}"
-        if re.search(r"\b(?:M/?T|M/?V)\b|\bvessel\b|\bship\b", probe, re.I) and not re.search(r"\bbarge\b", unit_name or "", re.I):
+    # 4. Decide BARGE vs VESSEL accurately (AmSpec & Camin print "Vessel / Object:" / "VESSEL :" even for barges!)
+    if unit_names and all(_is_barge_name(n) for n in unit_names):
+        unit_type = "BARGE"
+    elif not unit_type:
+        if had_imo or any(n.upper().startswith(("MT ", "M/T ", "MV ", "M/V ")) for n in unit_names):
+            unit_type = "VESSEL"
+        elif re.search(r"\bbarge\b|\binland\s+marine\b", head[:2500], re.I):
+            unit_type = "BARGE"
+        elif unit_names and re.search(r"\bvessel\b|\bship\b", f"{filename} {head[:1500]}", re.I):
             unit_type = "VESSEL"
         else:
             unit_type = "BARGE"
+
+    unit_name = " / ".join(unit_names) if unit_names else None
 
     vol_bbl = None
     vm = _VOL_BBL_RE.search(head)
@@ -471,7 +707,12 @@ def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str,
         except ValueError:
             pass
 
-    return {"unit_name": unit_name, "unit_type": unit_type, "volume_bbl": vol_bbl}
+    return {
+        "unit_name": unit_name,
+        "unit_names": unit_names,
+        "unit_type": unit_type,
+        "volume_bbl": vol_bbl,
+    }
 
 
 def Path_stem(filename: str) -> str:
@@ -531,7 +772,11 @@ def api_and_sg(specs: list[dict]) -> tuple[float | None, float | None, str | Non
 
 def metals_breakdown(specs: list[dict]) -> dict:
     """Individual metals, effective Al+Si (without double-counting Al and Si), and total measured metals (ppm)."""
-    by_key = {s.get("key"): spec_number(s.get("value")) for s in (specs or []) if isinstance(s, dict)}
+    by_key = {
+        s.get("key"): spec_number(s.get("value"))
+        for s in (specs or [])
+        if isinstance(s, dict) and not is_censored(s.get("value"))
+    }
     alsi = by_key.get("alsi")
     al = by_key.get("aluminium")
     si = by_key.get("silicon")
@@ -544,6 +789,8 @@ def metals_breakdown(specs: list[dict]) -> dict:
         by_key.get("calcium"),
         by_key.get("zinc"),
         by_key.get("phosphorus"),
+        by_key.get("potassium"),
+        by_key.get("copper"),
         eff_alsi,
     ]
     present = [v for v in parts if v is not None]
@@ -589,11 +836,13 @@ def composite_summary(units: list[dict]) -> dict:
         comp_api = round(api_from_sg(comp_sg), 2)
         comp_sg = round(comp_sg, 4)
 
-    # All numeric specs
+    # All uncensored numeric specs
     buckets: dict[str, list[tuple[float, float | None, str, str]]] = {}
     for u in units:
         w = unit_vol(u)
         for s in (u.get("specs") or []):
+            if is_censored(s.get("value")):
+                continue
             num = spec_number(s.get("value"))
             if num is None:
                 continue
