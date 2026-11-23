@@ -103,6 +103,7 @@ function converterPanel() {
   const unit = h('select', { dataset: { adj: 'conv.unit' }, title: 'The unit the quantity is in' },
     options([['MT', 'mt'], ['BBL', 'bbl'], ['KB', 'kb']], conv.unit));
   unit.addEventListener('change', () => { conv.unit = unit.value; update(); });
+  refreshFns.push(update);
   update();
   return h('div', { class: 'panel adj-panel' },
     h('h3', {}, 'Convert by API', h('span', { class: 'small muted' }, 'the API conversion table, at any gravity')),
@@ -147,6 +148,7 @@ function apiPanel() {
       typedSgNote(contract, 'Contract'), typedSgNote(actual, 'Actual'),
       outsideTable(contract.api), outsideTable(actual.api));
   };
+  refreshFns.push(update);
   update();
   return h('div', { class: 'panel adj-panel' },
     h('h3', {}, 'API adjustment', h('span', { class: 'small muted' }, 'the price moves with actual SG over contract SG')),
@@ -243,6 +245,7 @@ function viscPanel() {
     onclick: () => { Object.assign(visc, asText(startingSlider())); base.value = visc.base; base.classList.remove('bad'); drawBands(); update(); },
   }, 'Reset slider');
   drawBands();
+  refreshFns.push(update);
   update();
   return h('div', { class: 'panel adj-panel' },
     h('h3', {}, 'Viscosity adjustment', h('span', { class: 'small muted' }, 'a slider on average + premium, at the exact reading')),
@@ -259,9 +262,98 @@ function viscPanel() {
 
 // ---------------------------------------------------------------- the tab
 
+let refreshFns = [];
+let bannerEl = null;
+
+function setBoxValue(name, val) {
+  const el = root()?.querySelector(`[data-adj="${name}"]`);
+  if (el) {
+    el.value = val;
+    el.classList.remove('bad');
+  }
+}
+
+/** Pre-populate the converter, API adjustment and viscosity adjustment calculators from a cargo COA / deal leg. */
+export function applyToAdjust(detail = {}) {
+  const { api, sg, visc: viscVal, qtyBbl, qty, unit, label } = detail || {};
+  const hasApi = typeof api === 'number' && Number.isFinite(api);
+  const hasSg = typeof sg === 'number' && Number.isFinite(sg) && sg > 0;
+  const hasVisc = typeof viscVal === 'number' && Number.isFinite(viscVal);
+  const hasQtyBbl = typeof qtyBbl === 'number' && Number.isFinite(qtyBbl) && qtyBbl > 0;
+  const hasQty = typeof qty === 'number' && Number.isFinite(qty) && qty > 0;
+
+  if (hasApi || hasSg) {
+    if (hasApi) {
+      conv.gApi = String(api);
+      conv.gSrc = 'api';
+      conv.gSg = hasSg ? sg.toFixed(4) : sgFromApi(api).toFixed(6);
+      grav.aApi = String(api);
+      grav.aSrc = 'api';
+      grav.aSg = hasSg ? sg.toFixed(4) : sgFromApi(api).toFixed(6);
+    } else {
+      conv.gSg = sg.toFixed(4);
+      conv.gSrc = 'sg';
+      conv.gApi = String(Number(apiFromSg(sg).toFixed(2)));
+      grav.aSg = sg.toFixed(4);
+      grav.aSrc = 'sg';
+      grav.aApi = String(Number(apiFromSg(sg).toFixed(2)));
+    }
+    setBoxValue('conv.api', conv.gApi);
+    setBoxValue('conv.sg', conv.gSg);
+    setBoxValue('api.actual.api', grav.aApi);
+    setBoxValue('api.actual.sg', grav.aSg);
+  }
+
+  if (hasQty && unit && ['MT', 'BBL', 'KB'].includes(unit)) {
+    conv.qty = String(qty);
+    conv.unit = unit;
+    setBoxValue('conv.qty', conv.qty);
+    setBoxValue('conv.unit', conv.unit);
+  } else if (hasQtyBbl) {
+    conv.qty = String(Math.round(qtyBbl * 100) / 100);
+    conv.unit = 'BBL';
+    setBoxValue('conv.qty', conv.qty);
+    setBoxValue('conv.unit', conv.unit);
+  }
+
+  if (hasQtyBbl) {
+    const qStr = String(Math.round(qtyBbl * 100) / 100);
+    grav.qty = qStr;
+    visc.qty = qStr;
+    setBoxValue('api.qty', qStr);
+    setBoxValue('visc.qty', qStr);
+  }
+
+  if (hasVisc) {
+    visc.actual = String(viscVal);
+    setBoxValue('visc.actual', visc.actual);
+  }
+
+  refreshFns.forEach((fn) => fn());
+
+  if (bannerEl && label) {
+    const bits = [];
+    if (hasApi) bits.push(`API ${upTo2.format(api)}°`);
+    if (hasSg) bits.push(`SG ${f4.format(sg)}`);
+    if (hasVisc) bits.push(`Visc ${upTo2.format(viscVal)} cSt`);
+    if (hasQtyBbl) bits.push(`${upTo2.format(qtyBbl)} bbl`);
+    bannerEl.classList.remove('hidden');
+    setChildren(bannerEl,
+      h('span', {}, 'Loaded from ', h('b', {}, label), bits.length ? ` (${bits.join(' · ')})` : '',
+        ' — enter price / contract terms below to work out the settlement.'),
+      h('button', { class: 'btn xs', onclick: () => bannerEl.classList.add('hidden') }, 'Dismiss'));
+  }
+}
+
 export function initAdjust() {
+  refreshFns = [];
+  bannerEl = h('div', { class: 'adj-banner hidden' });
+  const cPanel = converterPanel();
+  const aPanel = apiPanel();
+  const vPanel = viscPanel();
   root().append(
-    h('div', { class: 'adj-layout' }, converterPanel(), apiPanel(), viscPanel()),
+    bannerEl,
+    h('div', { class: 'adj-layout' }, cPanel, aPanel, vPanel),
     h('div', { class: 'adj-foot small muted' }, 'A calculator: nothing typed here is saved, backed up or shared. To mark a deal as having a slider, tick ',
       h('b', {}, 'API slider'), ' or ', h('b', {}, 'Viscosity slider'), ' on its deal leg.'));
 }

@@ -1,22 +1,59 @@
-// Certificates of analysis: drop a COA, check what was read from it, and see each tank's current specs.
-// The server reads the file and proposes tank, date and specs; nothing is saved until the dialog is confirmed.
-import { get, post, del, upload } from './api.js';
+// Certificates of analysis & Cargo Quality Tracker:
+//   1. Shore Tanks — latest certificate per shore tank, freshness (receipts since sample), and tank COA history.
+//   2. Vessels & Barges Quality — per-delivery vessel/barge objects & cargo COA specs (API, Visc, Sulfur, MCR, Metals…),
+//      filterable by counterparty (e.g. Marathon turnaround), grade, side, carrier & dates, with 1-click .xlsx export.
+import { get, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtDate, options, toast } from './util.js';
+import { h, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { openDoc, wireDrop } from './drawer.js';
+import { apiFromSg, sgFromApi } from './convert.js';
 
 const root = () => document.getElementById('view-coas');
 let els = null;
 let data = null;
+let activeMode = 'tanks'; // 'tanks' | 'units'
 
-const CORE_SPECS = new Set(['api', 'density', 'visc_50', 'sulfur', 'flash', 'pour', 'water', 'al_si', 'vanadium', 'h2s', 'ccai']);
-export const SPEC_PRIORITY = ['sulfur', 'api', 'visc_50', 'flash', 'pour', 'water', 'al_si', 'vanadium', 'h2s', 'ccai', 'density', 'sg'];
-const SPEC_SHORT = {
-  sulfur: 'S', api: 'API', visc_50: 'Visc 50°C', visc_100: 'Visc 100°C', density: 'Dens', sg: 'SG',
-  flash: 'Flash', pour: 'Pour', water: 'Water', sediment: 'Sed', vanadium: 'V', al_si: 'Al+Si',
-  sodium: 'Na', h2s: 'H2S', ash: 'Ash', mcr: 'MCR', asphaltenes: 'Asph', tan: 'TAN', ccai: 'CCAI',
+const filters = {
+  q: '',
+  counterparty: '',
+  grade: '',
+  side: '',
+  unitType: '',
+  dateFrom: '',
+  dateTo: '',
+  sortDir: 'desc', // 'desc' | 'asc'
 };
+
+const CORE_SPECS = new Set([
+  'api', 'sg', 'density', 'visc50', 'visc100', 'visc_50', 'sulfur', 'carbon',
+  'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'al_si', 'flash', 'pour', 'water', 'h2s', 'ccai',
+]);
+
+export const SPEC_PRIORITY = [
+  'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
+  'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc',
+  'flash', 'pour', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes', 'density', 'h2s', 'tan', 'ccai',
+  // legacy aliases
+  'visc_50', 'al_si', 'mcr',
+];
+
+const SPEC_SHORT = {
+  sulfur: 'S', api: 'API', sg: 'SG', density: 'Dens',
+  visc50: 'Visc 50°C', visc_50: 'Visc 50°C', visc100: 'Visc 100°C', visc_100: 'Visc 100°C', visc40: 'Visc 40°C', visc: 'Visc',
+  carbon: 'MCR', mcr: 'MCR',
+  vanadium: 'V', nickel: 'Ni', sodium: 'Na', iron: 'Fe',
+  alsi: 'Al+Si', al_si: 'Al+Si', aluminium: 'Al', silicon: 'Si',
+  calcium: 'Ca', zinc: 'Zn', phosphorus: 'P',
+  flash: 'Flash', pour: 'Pour', water: 'Water', bsw: 'BS&W', sediment: 'Sed',
+  ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', tan: 'TAN', ccai: 'CCAI',
+};
+
+const USUAL_TANK = ['API gravity', 'Viscosity @ 50°C', 'Sulfur', 'Flash point', 'Pour point', 'Water'];
+const USUAL_UNIT = [
+  'API gravity', 'Specific gravity', 'Viscosity @ 50°C', 'Sulfur', 'Carbon residue',
+  'Vanadium', 'Nickel', 'Sodium', 'Iron', 'Aluminium + silicon',
+];
 
 export function initCoas() {
   const picker = h('input', {
@@ -24,30 +61,98 @@ export function initCoas() {
     onchange: (e) => { const files = [...e.target.files]; e.target.value = ''; if (files.length) dropped(files); },
   });
   els = {
+    picker,
+    modeBar: h('div', { class: 'coa-mode-bar' }),
+    tankWrap: h('div', { class: 'coa-view-stack' }),
+    unitWrap: h('div', { class: 'coa-view-stack hidden' }),
     zone: h('div', { class: 'dropzone coa-drop', onclick: () => picker.click() },
       h('span', { class: 'coa-drop-text' },
-        h('b', {}, 'Drop a COA anywhere on this tab'),
+        h('b', {}, 'Drop a shore tank COA anywhere on this tab'),
         h('span', { class: 'muted' }, ' — PDF, saved email (.msg / .eml) or spreadsheet · you verify tank, date & specs before saving')),
-      h('button', { class: 'btn xs primary', type: 'button' }, '+ Upload COA…')),
+      h('button', { class: 'btn xs primary', type: 'button' }, '+ Upload Tank COA…')),
     tanks: h('div', { class: 'panel' }),
     waiting: h('div', { class: 'panel hidden' }),
     list: h('div', { class: 'panel' }),
+    unitTop: h('div', { class: 'dropzone coa-drop coa-unit-drop' }),
+    unitFilters: h('div', { class: 'panel coa-filter-panel' }),
+    unitSummary: h('div', { class: 'coa-summary-strip' }),
+    unitTable: h('div', { class: 'panel' }),
   };
-  root().append(els.zone, picker, els.tanks, els.waiting, els.list);
-  // On this tab a dropped file is a certificate, wherever it lands (on the board a dropped email is read into the schedule).
+  els.tankWrap.append(els.zone, els.tanks, els.waiting, els.list);
+  els.unitWrap.append(els.unitTop, els.unitFilters, els.unitSummary, els.unitTable);
+  root().append(els.modeBar, picker, els.tankWrap, els.unitWrap);
+
   wireDrop(root(), dropped);
   on('board', () => { if (state.view === 'coas') showCoas(); });
+}
+
+function setMode(mode) {
+  activeMode = mode;
+  if (!els) return;
+  els.tankWrap.classList.toggle('hidden', mode !== 'tanks');
+  els.unitWrap.classList.toggle('hidden', mode !== 'units');
+  renderModeBar();
+  if (data) {
+    if (mode === 'units') renderUnitsView();
+    else { renderTanks(); renderWaiting(); renderList(); }
+  }
+}
+
+export async function focusCoaTracker(detail = {}) {
+  filters.q = detail.q || '';
+  filters.counterparty = detail.counterparty || '';
+  filters.grade = detail.grade || '';
+  filters.side = detail.side || '';
+  filters.unitType = detail.unitType || '';
+  activeMode = 'units';
+  await showCoas();
 }
 
 export async function showCoas() {
   try {
     data = await get('/coas');
+    // Auto-select Vessels & Barges on very first visit if shore tanks are empty and delivery units exist
+    if (activeMode === 'tanks' && !data.coas.length && (data.delivery_units || []).length) {
+      activeMode = 'units';
+    }
+    els.tankWrap.classList.toggle('hidden', activeMode !== 'tanks');
+    els.unitWrap.classList.toggle('hidden', activeMode !== 'units');
+    renderModeBar();
     renderTanks();
     renderWaiting();
     renderList();
+    renderUnitsView();
   } catch (err) {
     toast(err.message, { kind: 'error' });
   }
+}
+
+function renderModeBar() {
+  if (!els || !data) return;
+  const tankCount = data.coas?.length || 0;
+  const unitCount = data.delivery_units?.length || 0;
+  const waitCount = data.waiting?.length || 0;
+  els.modeBar.replaceChildren(
+    h('div', { class: 'coa-seg' },
+      h('button', {
+        class: `coa-seg-btn ${activeMode === 'units' ? 'active' : ''}`,
+        onclick: () => setMode('units'),
+      }, 'Vessels & Barges Quality', h('span', { class: 'seg-count' }, String(unitCount))),
+      h('button', {
+        class: `coa-seg-btn ${activeMode === 'tanks' ? 'active' : ''}`,
+        onclick: () => setMode('tanks'),
+      }, 'Shore Tanks', h('span', { class: 'seg-count' }, String(tankCount)))),
+    waitCount
+      ? h('button', {
+          class: 'pill warn coa-wait-pill',
+          title: 'COA / COQ files in HELM not yet filed against a tank or vessel/barge',
+          onclick: () => setMode('tanks'),
+        }, `${waitCount} unfiled COA${waitCount > 1 ? 's' : ''}`)
+      : null,
+    h('span', { class: 'spacer' }),
+    activeMode === 'units'
+      ? h('span', { class: 'small muted' }, 'Track API · Viscosity · Sulfur · MCR · Metals across deliveries & export for analysts')
+      : h('span', { class: 'small muted' }, 'Latest certificate per shore tank & receipts since sample date'));
 }
 
 const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
@@ -72,6 +177,8 @@ export function freshness(c) {
     title: [`Into the tank after the sample date (${s.count} movement${s.count > 1 ? 's' : ''}) — the tank is no longer just what was tested:`, ...lines].join('\n'),
   }, `+${fmtNum(s.bbl)} bbl since`);
 }
+
+// ---------------------------------------------------------------- Shore Tanks view
 
 function renderTanks() {
   const order = new Map(data.catalog.map((c, i) => [c.key, i]));
@@ -110,16 +217,16 @@ function renderTanks() {
       h('table', { class: 'coa-matrix' },
         h('thead', {}, h('tr', {}, h('th', { class: 'coa-spec corner' }, 'Property'), head)),
         h('tbody', {}, body)),
-      keys.length ? null : h('div', { class: 'empty' }, 'No certificates filed yet. Drop the first one above.')));
+      keys.length ? null : h('div', { class: 'empty' }, 'No tank certificates filed yet. Drop the first one above.')));
 }
 
-/** COA / COQ files that are in HELM (often on a movement) but whose specs have not been filed against a tank. */
+/** COA / COQ files that are in HELM (often on a movement) but whose specs have not been filed yet. */
 function renderWaiting() {
   const docs = data.waiting;
   els.waiting.classList.toggle('hidden', !docs.length);
   if (!docs.length) return;
   els.waiting.replaceChildren(
-    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been put against a tank')),
+    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been filed against a tank or vessel / barge')),
     h('div', { class: 'coa-waiting' }, docs.map((d) => h('div', { class: 'doc-row' },
       h('span', { class: 'chip' }, d.doc_type),
       h('span', { class: 'fname', title: d.filename }, d.filename),
@@ -127,9 +234,9 @@ function renderWaiting() {
         ? h('button', { class: 'linkbtn small', title: 'Open the movement this file is on', onclick: () => openMovement(d.movement_id) }, `on ${d.move_code}`)
         : h('span', { class: 'small muted' }, 'not on a movement'),
       h('span', { class: 'small muted' }, `added ${fmtDate(d.added_at.slice(0, 10))}`),
-      h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'Add specs'),
+      h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'File to Tank'),
+      h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Vessel / Barge'),
       h('button', { class: 'btn xs', onclick: () => openDoc(d.id) }, 'Open'),
-      // A file on a movement is removed from the movement, not from here.
       d.movement_id ? null : h('button', { class: 'btn xs danger', title: 'Delete this file from the document vault', onclick: () => discard(d) }, '×')))));
 }
 
@@ -143,20 +250,20 @@ async function discard(d) {
   }
 }
 
-function specChips(specs) {
+export function specChips(specs, limit = 6) {
   const rank = (s) => {
     const idx = SPEC_PRIORITY.indexOf(s.key);
     return idx >= 0 ? idx : 100;
   };
-  const sorted = [...specs].sort((a, b) => rank(a) - rank(b));
-  const shown = sorted.slice(0, 6).map((s) => {
+  const sorted = [...(specs || [])].sort((a, b) => rank(a) - rank(b));
+  const shown = sorted.slice(0, limit).map((s) => {
     const lbl = SPEC_SHORT[s.key] || s.label;
     return h('span', { class: 'spec-chip', title: `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}` },
       h('span', { class: 'k' }, lbl), ' ', h('b', {}, s.value), s.unit && s.unit !== '°API' ? ` ${s.unit}` : '');
   });
-  if (sorted.length > 6) {
-    const rest = sorted.slice(6).map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
-    shown.push(h('span', { class: 'spec-chip more', title: rest }, `+${sorted.length - 6}`));
+  if (sorted.length > limit) {
+    const rest = sorted.slice(limit).map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
+    shown.push(h('span', { class: 'spec-chip more', title: rest }, `+${sorted.length - limit}`));
   }
   return shown;
 }
@@ -165,7 +272,7 @@ function renderList() {
   const coas = data.coas;
   const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
   els.list.replaceChildren(
-    h('h3', {}, `All certificates (${coas.length})`, h('span', { class: 'small muted' }, 'newest sample first · click a row to edit')),
+    h('h3', {}, `All shore tank certificates (${coas.length})`, h('span', { class: 'small muted' }, 'newest sample first · click a row to edit')),
     coas.length
       ? h('table', { class: 'grid coa-list' },
           h('thead', {}, h('tr', {}, ['Sampled', 'Tank', 'Lab', 'Key specs', 'File', 'Filed', ''].map((x) => h('th', {}, x)))),
@@ -180,11 +287,11 @@ function renderList() {
             h('td', { class: 'small nowrap' }, fmtDate(c.created_at.slice(0, 10)), c.updated_by ? h('span', { class: 'muted' }, ` · ${c.updated_by}`) : null),
             h('td', { class: 'nowrap' },
               h('button', { class: 'btn xs primary', onclick: stop(() => openDoc(c.document_id)) }, 'Open'), ' ',
-              h('button', { class: 'btn xs danger', title: 'Remove this certificate', onclick: stop(() => remove(c)) }, '×'))))))
+              h('button', { class: 'btn xs danger', title: 'Remove this certificate', onclick: stop(() => removeTankCoa(c)) }, '×'))))))
       : h('div', { class: 'empty' }, 'Nothing here yet.'));
 }
 
-async function remove(c) {
+async function removeTankCoa(c) {
   const what = `${c.tank_id ? `the ${c.tank_id} certificate` : 'the certificate'} sampled ${fmtDate(c.sample_date, true)}`;
   const ok = await confirmDialog(c.movement_id
     ? `Remove ${what} from the COAs tab? The file itself stays on movement ${c.move_code}.`
@@ -192,13 +299,422 @@ async function remove(c) {
   if (!ok) return;
   try {
     await del(`/coas/${c.id}`);
-    await refreshBoard(); // the 'board' listener re-renders this view
+    await refreshBoard();
   } catch (err) {
     toast(err.message, { kind: 'error' });
   }
 }
 
-// ---------------------------------------------------------------- new files
+// ---------------------------------------------------------------- Vessels & Barges Quality Tracker view
+
+function specNum(val) {
+  if (val == null) return null;
+  const s = String(val).trim().replace(/^[<>≤≥\s]+/, '').replace(/,/g, '');
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function filteredUnits() {
+  const all = data?.delivery_units || [];
+  const q = filters.q.trim().toLowerCase();
+  const cp = filters.counterparty.trim().toLowerCase();
+  const gr = filters.grade.trim().toUpperCase();
+  const sd = filters.side.trim().toUpperCase();
+  const ut = filters.unitType.trim().toUpperCase();
+  const dFrom = filters.dateFrom;
+  const dTo = filters.dateTo;
+
+  const out = all.filter((r) => {
+    if (cp && !(r.counterparties || []).some((c) => c.toLowerCase() === cp || c.toLowerCase().includes(cp))
+        && !(r.description || '').toLowerCase().includes(cp)) return false;
+    if (gr && !(r.grades || []).map((x) => x.toUpperCase()).includes(gr)) return false;
+    if (sd && !(r.sides || []).map((x) => x.toUpperCase()).includes(sd)) return false;
+    if (ut && (r.unit_type || '').toUpperCase() !== ut) return false;
+    const eff = r.effective_date || r.move_date || '';
+    if (dFrom && eff < dFrom) return false;
+    if (dTo && eff > dTo) return false;
+    if (q) {
+      const hay = [
+        r.name, r.counterparty, r.move_code, r.trade_number,
+        ...(r.term_stems || []), r.grade, r.location, r.description, r.lab, r.notes,
+      ].filter(Boolean).join(' ').toLowerCase();
+      if (!q.split(/\s+/).every((tok) => hay.includes(tok))) return false;
+    }
+    return true;
+  });
+
+  out.sort((a, b) => {
+    const ka = `${a.effective_date || ''}|${a.move_date || ''}|${String(a.id).padStart(8, '0')}`;
+    const kb = `${b.effective_date || ''}|${b.move_date || ''}|${String(b.id).padStart(8, '0')}`;
+    return filters.sortDir === 'asc' ? ka.localeCompare(kb) : kb.localeCompare(ka);
+  });
+  return out;
+}
+
+function computeClientSummary(rows) {
+  let totalBbl = 0;
+  let withSpecs = 0;
+  const unitVol = (r) => {
+    const v = r.volume_bbl ?? r.effective_volume_bbl;
+    return typeof v === 'number' && v > 0 ? v : null;
+  };
+  for (const r of rows) {
+    if ((r.specs || []).length) withSpecs += 1;
+    const v = unitVol(r);
+    if (v) totalBbl += v;
+  }
+
+  const statOf = (getter) => {
+    const pairs = [];
+    for (const r of rows) {
+      const val = getter(r);
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        pairs.push([val, unitVol(r)]);
+      }
+    }
+    if (!pairs.length) return null;
+    const useVol = pairs.every(([, w]) => w != null);
+    const wSum = pairs.reduce((s, [, w]) => s + (useVol ? w : 1), 0) || 1;
+    const avg = pairs.reduce((s, [v, w]) => s + v * (useVol ? w : 1), 0) / wSum;
+    const vals = pairs.map(([v]) => v);
+    return { avg, min: Math.min(...vals), max: Math.max(...vals), count: pairs.length };
+  };
+
+  // Blend API via SG
+  const sgStat = statOf((r) => r.sg ?? (r.api != null ? sgFromApi(r.api) : null));
+  const apiRaw = statOf((r) => r.api);
+  const apiStat = sgStat && apiRaw
+    ? { avg: apiFromSg(sgStat.avg), min: apiRaw.min, max: apiRaw.max, count: apiRaw.count }
+    : apiRaw;
+
+  const keyVal = (key) => (r) => specNum(r.spec_map?.[key]);
+  return {
+    count: rows.length,
+    withSpecs,
+    totalBbl,
+    api: apiStat,
+    sg: sgStat,
+    visc50: statOf(keyVal('visc50')),
+    visc100: statOf(keyVal('visc100')),
+    sulfur: statOf(keyVal('sulfur')),
+    carbon: statOf(keyVal('carbon')),
+    metalsTotal: statOf((r) => r.metals_total),
+    vanadium: statOf(keyVal('vanadium')),
+    nickel: statOf(keyVal('nickel')),
+    sodium: statOf(keyVal('sodium')),
+    iron: statOf(keyVal('iron')),
+    alsi: statOf((r) => r.alsi_effective),
+  };
+}
+
+async function exportQualitySheet() {
+  const params = new URLSearchParams();
+  if (filters.q.trim()) params.set('q', filters.q.trim());
+  if (filters.counterparty) params.set('counterparty', filters.counterparty);
+  if (filters.grade) params.set('grade', filters.grade);
+  if (filters.side) params.set('side', filters.side);
+  if (filters.unitType) params.set('unit_type', filters.unitType);
+  if (filters.dateFrom) params.set('date_from', filters.dateFrom);
+  if (filters.dateTo) params.set('date_to', filters.dateTo);
+  const qs = params.toString();
+  try {
+    const name = await download(`/delivery-units/export${qs ? `?${qs}` : ''}`, 'Quality_Tracking.xlsx');
+    toast(`Exported ${name}`);
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
+}
+
+function renderUnitsView() {
+  if (!els || !data) return;
+
+  // 1. Top action / drop bar
+  els.unitTop.replaceChildren(
+    h('span', { class: 'coa-drop-text', onclick: () => els.picker.click() },
+      h('b', {}, 'Drop a Vessel / Barge COA anywhere on this tab'),
+      h('span', { class: 'muted' }, ' — PDF, email (.msg / .eml) or spreadsheet · or enter figures manually without a file')),
+    h('div', { class: 'coa-unit-actions' },
+      h('button', { class: 'btn xs', type: 'button', onclick: () => els.picker.click() }, '+ Upload COA…'),
+      h('button', {
+        class: 'btn xs primary', type: 'button',
+        title: 'Add a vessel or barge on a delivery and enter its quality specs manually (or from a file)',
+        onclick: () => unitCoaDialog({}),
+      }, '+ Manual Specs…'),
+      h('button', {
+        class: 'btn xs export-xlsx-btn', type: 'button',
+        title: 'Download an unlocked, analyst-ready Excel Quality Tracking Sheet for the current filter (chronological, with weighted averages & min/max)',
+        onclick: exportQualitySheet,
+      }, '⬇ Export Quality Sheet (.xlsx)')));
+
+  // 2. Filter bar (preserving focus if typing in search box)
+  const all = data.delivery_units || [];
+  const cpSet = new Set();
+  const gradeSet = new Set();
+  for (const r of all) {
+    for (const c of r.counterparties || []) if (c) cpSet.add(c);
+    for (const g of r.grades || []) if (g) gradeSet.add(g);
+  }
+  const cpChoices = [...cpSet].sort((a, b) => a.localeCompare(b)).map((c) => [c, c]);
+  const gradeChoices = [...new Set([...(state.meta?.grades || []), ...gradeSet])].map((g) => [g, g]);
+
+  const hasActiveFilter = Boolean(
+    filters.q || filters.counterparty || filters.grade || filters.side || filters.unitType || filters.dateFrom || filters.dateTo,
+  );
+
+  const searchInput = h('input', {
+    type: 'search',
+    class: 'coa-search',
+    placeholder: 'Search counterparty (e.g. Marathon), barge / vessel, move code, trade #…',
+    value: filters.q,
+    oninput: (e) => { filters.q = e.target.value; renderUnitsResults(); },
+  });
+  const cpSel = h('select', {
+    onchange: (e) => { filters.counterparty = e.target.value; renderUnitsView(); },
+  }, options(cpChoices, filters.counterparty, { blank: true, blankLabel: 'All counterparties' }));
+  const gradeSel = h('select', {
+    onchange: (e) => { filters.grade = e.target.value; renderUnitsView(); },
+  }, options(gradeChoices, filters.grade, { blank: true, blankLabel: 'All grades' }));
+  const sideSel = h('select', {
+    onchange: (e) => { filters.side = e.target.value; renderUnitsView(); },
+  }, options([['BUY', 'Buy'], ['SELL', 'Sell']], filters.side, { blank: true, blankLabel: 'All sides' }));
+  const typeSel = h('select', {
+    onchange: (e) => { filters.unitType = e.target.value; renderUnitsView(); },
+  }, options([['BARGE', 'Barges'], ['VESSEL', 'Vessels']], filters.unitType, { blank: true, blankLabel: 'All carriers' }));
+  const fromInp = h('input', {
+    type: 'date', value: filters.dateFrom, title: 'Sample / delivery date from',
+    onchange: (e) => { filters.dateFrom = e.target.value; renderUnitsView(); },
+  });
+  const toInp = h('input', {
+    type: 'date', value: filters.dateTo, title: 'Sample / delivery date to',
+    onchange: (e) => { filters.dateTo = e.target.value; renderUnitsView(); },
+  });
+  const sortSel = h('select', {
+    title: 'Sort order of deliveries',
+    onchange: (e) => { filters.sortDir = e.target.value; renderUnitsResults(); },
+  }, options([['desc', 'Newest first'], ['asc', 'Chronological (oldest → newest)']], filters.sortDir));
+
+  els.unitFilters.replaceChildren(
+    h('div', { class: 'coa-filter-row' },
+      searchInput,
+      cpSel,
+      gradeSel,
+      sideSel,
+      typeSel,
+      h('span', { class: 'coa-date-range' }, fromInp, h('span', { class: 'muted' }, '–'), toInp),
+      sortSel,
+      hasActiveFilter
+        ? h('button', {
+            class: 'btn xs',
+            onclick: () => {
+              Object.assign(filters, { q: '', counterparty: '', grade: '', side: '', unitType: '', dateFrom: '', dateTo: '' });
+              renderUnitsView();
+            },
+          }, 'Clear')
+        : null));
+
+  renderUnitsResults();
+}
+
+function renderUnitsResults() {
+  const rows = filteredUnits();
+  const sum = computeClientSummary(rows);
+
+  const statCard = (title, st, dp = 2, unit = '', extra = null) => h('div', { class: 'coa-stat-card' },
+    h('div', { class: 'st-lbl' }, title),
+    st
+      ? [
+          h('div', { class: 'st-val' }, fmtNum(st.avg, dp), unit ? h('span', { class: 'st-unit' }, ` ${unit}`) : null),
+          h('div', { class: 'st-sub' },
+            st.count > 1 ? `range ${fmtNum(st.min, dp)} – ${fmtNum(st.max, dp)}` : '1 reading',
+            extra ? ` · ${extra}` : ''),
+        ]
+      : h('div', { class: 'st-empty muted' }, '—'));
+
+  const viscStat = sum.visc50 || sum.visc100;
+  const viscTitle = sum.visc50 ? 'Visc @ 50°C' : (sum.visc100 ? 'Visc @ 100°C' : 'Viscosity');
+  const metalSub = [
+    sum.vanadium ? `V ${fmtNum(sum.vanadium.avg, 0)}` : null,
+    sum.nickel ? `Ni ${fmtNum(sum.nickel.avg, 0)}` : null,
+    sum.sodium ? `Na ${fmtNum(sum.sodium.avg, 0)}` : null,
+    sum.iron ? `Fe ${fmtNum(sum.iron.avg, 0)}` : null,
+    sum.alsi ? `Al+Si ${fmtNum(sum.alsi.avg, 0)}` : null,
+  ].filter(Boolean).join(' · ');
+
+  els.unitSummary.replaceChildren(
+    h('div', { class: 'coa-stat-card primary' },
+      h('div', { class: 'st-lbl' }, filters.counterparty ? `${filters.counterparty} Deliveries` : 'Deliveries Shown'),
+      h('div', { class: 'st-val' }, `${sum.count}`, h('span', { class: 'st-unit' }, sum.count === 1 ? ' unit' : ' units')),
+      h('div', { class: 'st-sub' },
+        sum.totalBbl ? `${fmtNum(sum.totalBbl, 0)} bbl` : 'volume optional',
+        ` · ${sum.withSpecs} with specs`)),
+    statCard('API Gravity', sum.api, 2, '°API', sum.sg ? `SG ${sum.sg.avg.toFixed(4)}` : null),
+    statCard(viscTitle, viscStat, 1, 'cSt'),
+    statCard('Sulfur', sum.sulfur, 3, 'wt%'),
+    statCard('MCR (Carbon Res.)', sum.carbon, 2, 'wt%'),
+    h('div', { class: 'coa-stat-card metals' },
+      h('div', { class: 'st-lbl' }, 'Metals (Σ & Avg)'),
+      sum.metalsTotal
+        ? [
+            h('div', { class: 'st-val' }, fmtNum(sum.metalsTotal.avg, 1), h('span', { class: 'st-unit' }, ' ppm')),
+            h('div', { class: 'st-sub', title: metalSub }, metalSub || `range ${fmtNum(sum.metalsTotal.min, 1)} – ${fmtNum(sum.metalsTotal.max, 1)}`),
+          ]
+        : h('div', { class: 'st-empty muted' }, '—')));
+
+  const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+  const cellVal = (txt, cls = '') => (txt != null && txt !== ''
+    ? h('td', { class: `num ${cls}` }, String(txt))
+    : h('td', { class: 'num muted empty-spec' }, '—'));
+
+  const otherSummary = (r) => {
+    const shownKeys = new Set([
+      'api', 'sg', 'visc50', 'visc100', 'sulfur', 'carbon',
+      'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'aluminium', 'silicon',
+    ]);
+    const rest = (r.specs || []).filter((s) => !shownKeys.has(s.key));
+    if (!rest.length) return h('span', { class: 'muted' }, '—');
+    const tip = rest.map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
+    return h('span', { class: 'coa-other-pills', title: tip },
+      rest.slice(0, 2).map((s) => h('span', { class: 'spec-chip' },
+        h('span', { class: 'k' }, SPEC_SHORT[s.key] || s.label), ' ', h('b', {}, s.value))),
+      rest.length > 2 ? h('span', { class: 'spec-chip more' }, `+${rest.length - 2}`) : null);
+  };
+
+  els.unitTable.replaceChildren(
+    h('div', { class: 'coa-table-head' },
+      h('h3', {},
+        `Cargo Quality Tracking (${rows.length})`,
+        h('span', { class: 'small muted' }, 'click any row to view or edit specs · chronological Excel export includes all columns')),
+      rows.length
+        ? h('button', { class: 'btn xs', onclick: exportQualitySheet }, '⬇ Export filtered (.xlsx)')
+        : null),
+    rows.length
+      ? h('div', { class: 'scroll' },
+          h('table', { class: 'grid coa-quality-table' },
+            h('thead', {}, h('tr', {},
+              h('th', {}, 'Date'),
+              h('th', {}, 'Counterparty / Deal'),
+              h('th', {}, 'Vessel / Barge'),
+              h('th', { class: 'num' }, 'Vol (bbl)'),
+              h('th', { class: 'num grp-grav', title: 'API Gravity (°API)' }, 'API'),
+              h('th', { class: 'num grp-grav', title: 'Specific Gravity 60/60°F' }, 'SG'),
+              h('th', { class: 'num grp-visc', title: 'Kinematic Viscosity @ 50°C (or 100°C when marked), cSt' }, 'Visc (cSt)'),
+              h('th', { class: 'num grp-sulf', title: 'Sulfur, wt%' }, 'Sulfur %'),
+              h('th', { class: 'num grp-mcr', title: 'Micro / Conradson Carbon Residue, wt%' }, 'MCR %'),
+              h('th', { class: 'num grp-met', title: 'Total measured metals (ppm)' }, 'Metals Σ'),
+              h('th', { class: 'num grp-met', title: 'Vanadium, mg/kg (ppm)' }, 'V'),
+              h('th', { class: 'num grp-met', title: 'Nickel, mg/kg (ppm)' }, 'Ni'),
+              h('th', { class: 'num grp-met', title: 'Sodium, mg/kg (ppm)' }, 'Na'),
+              h('th', { class: 'num grp-met', title: 'Iron, mg/kg (ppm)' }, 'Fe'),
+              h('th', { class: 'num grp-met', title: 'Aluminium + Silicon (cat fines), mg/kg (ppm)' }, 'Al+Si'),
+              h('th', {}, 'Other specs'),
+              h('th', {}, 'Lab / File'),
+              h('th', {}))),
+            h('tbody', {}, rows.map((r) => {
+              const sm = r.spec_map || {};
+              const vol = r.volume_bbl ?? r.effective_volume_bbl;
+              const viscTxt = sm.visc50
+                ? sm.visc50
+                : sm.visc100 ? `${sm.visc100} (100°)` : (sm.visc40 ? `${sm.visc40} (40°)` : sm.visc || null);
+              const alsiTxt = sm.alsi ?? (r.alsi_effective != null ? fmtNum(r.alsi_effective, 1) : null);
+              const apiTxt = sm.api ?? (r.api != null ? r.api.toFixed(2) : null);
+              const sgTxt = sm.sg ?? (r.sg != null ? r.sg.toFixed(4) : null);
+              const viscNum = specNum(sm.visc50) ?? specNum(sm.visc100) ?? specNum(sm.visc40) ?? specNum(sm.visc);
+
+              return h('tr', {
+                title: 'Click to view or edit full COA specs for this vessel / barge',
+                onclick: () => unitCoaDialog({ movementId: r.movement_id, unit: r }),
+              },
+                h('td', { class: 'nowrap' },
+                  h('b', {}, fmtDate(r.effective_date, true)),
+                  h('div', {},
+                    h('button', {
+                      class: 'linkbtn small',
+                      title: 'Open this delivery on the Operations Board',
+                      onclick: stop(() => openMovement(r.movement_id)),
+                    }, r.move_code))),
+                h('td', { class: 'coa-cp-cell' },
+                  h('div', { class: 'coa-cp-line' },
+                    r.side ? h('span', { class: `side side-${r.side.split('/')[0]}` }, r.side) : null,
+                    r.counterparty
+                      ? h('button', {
+                          class: 'linkbtn coa-cp-btn',
+                          title: `Filter tracker to ${r.counterparty}`,
+                          onclick: stop(() => { filters.counterparty = r.counterparties?.[0] || r.counterparty; renderUnitsView(); }),
+                        }, r.counterparty)
+                      : h('span', { class: 'muted' }, r.description || '—')),
+                  h('div', { class: 'small muted' },
+                    [r.grade, r.location, r.trade_number].filter(Boolean).join(' · '))),
+                h('td', { class: 'nowrap' },
+                  h('span', { class: `unit-badge unit-${(r.unit_type || 'BARGE').toLowerCase()}` }, r.unit_type),
+                  ' ',
+                  h('b', {}, r.name)),
+                cellVal(vol != null ? fmtNum(vol, 0) : null),
+                cellVal(apiTxt, 'bold-val'),
+                cellVal(sgTxt),
+                cellVal(viscTxt, 'bold-val'),
+                cellVal(sm.sulfur, 'bold-val'),
+                cellVal(sm.carbon, 'bold-val'),
+                cellVal(r.metals_total != null ? fmtNum(r.metals_total, 1) : null, 'metals-col'),
+                cellVal(sm.vanadium),
+                cellVal(sm.nickel),
+                cellVal(sm.sodium),
+                cellVal(sm.iron),
+                cellVal(alsiTxt),
+                h('td', {}, otherSummary(r)),
+                h('td', { class: 'coa-file nowrap' },
+                  r.lab ? h('div', { class: 'small' }, h('b', {}, r.lab)) : null,
+                  r.document_id
+                    ? h('button', {
+                        class: 'linkbtn small',
+                        title: r.filename || 'Open COA file',
+                        onclick: stop(() => openDoc(r.document_id)),
+                      }, 'Open COA')
+                    : h('span', { class: 'small muted' }, 'manual')),
+                h('td', { class: 'nowrap' },
+                  (r.api != null || viscNum != null)
+                    ? h('button', {
+                        class: 'btn xs',
+                        title: 'Send API / SG / Viscosity and volume to Adjustments',
+                        onclick: stop(() => document.dispatchEvent(new CustomEvent('open-adjust', {
+                          detail: {
+                            api: r.api,
+                            sg: r.sg,
+                            visc: viscNum,
+                            qtyBbl: vol,
+                            label: `${r.move_code} · ${r.name}`,
+                          },
+                        }))),
+                      }, 'Adjust →')
+                    : null,
+                  ' ',
+                  h('button', {
+                    class: 'btn xs danger',
+                    title: `Remove ${r.name} from ${r.move_code}`,
+                    onclick: stop(() => removeUnitFromTab(r)),
+                  }, '×')));
+            }))))
+      : h('div', { class: 'empty' },
+          (data.delivery_units || []).length
+            ? 'No vessels or barges match the current filters.'
+            : 'No vessel or barge COAs entered yet. Click "+ Manual Specs…", drop a COA above, or add vessels/barges inside any movement on the Operations Board.'));
+}
+
+async function removeUnitFromTab(r) {
+  const ok = await confirmDialog(
+    `Remove ${r.unit_type.toLowerCase()} ${r.name} from movement ${r.move_code}?${r.document_id ? ' Any attached COA PDF stays on the movement.' : ''}`,
+    { okLabel: 'Remove', danger: true },
+  );
+  if (!ok) return;
+  try {
+    await del(`/delivery-units/${r.id}`);
+    await refreshBoard();
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
+}
+
+// ---------------------------------------------------------------- Dropping files on COAs tab
 
 async function dropped(files) {
   if (document.querySelector('.modal-backdrop')) return;
@@ -217,18 +733,23 @@ async function dropped(files) {
     if (x.status === 'duplicate') {
       toast(`${x.filename} is already in HELM${x.linked_to ? ` (on ${x.linked_to})` : ''} — showing it`, { kind: 'warn', timeout: 7000 });
     }
-    const saved = await coaDialog(x.document_id);
-    if (!saved && x.status === 'added') {
-      toast(`${x.filename} was kept under "Not yet filed" — add its specs later, or delete it there`, { timeout: 9000 });
+    if (activeMode === 'units') {
+      const saved = await unitCoaDialog({ documentId: x.document_id });
+      if (!saved && x.status === 'added') {
+        toast(`${x.filename} was kept under "Not yet filed" — file it later against a barge, vessel or tank`, { timeout: 9000 });
+      }
+    } else {
+      const saved = await coaDialog(x.document_id);
+      if (!saved && x.status === 'added') {
+        toast(`${x.filename} was kept under "Not yet filed" — add its specs later, or delete it there`, { timeout: 9000 });
+      }
     }
   }
 }
 
-// ---------------------------------------------------------------- check and save one certificate
+// ---------------------------------------------------------------- Shore tank COA review dialog
 
-const USUAL = ['API gravity', 'Viscosity @ 50°C', 'Sulfur', 'Flash point', 'Pour point', 'Water'];
-
-/** Opens the review dialog for a document. Resolves true when the certificate was saved. */
+/** Opens the shore-tank review dialog for a document (with 1-click option to file to a Vessel / Barge instead). */
 export async function coaDialog(documentId) {
   let r;
   try {
@@ -237,8 +758,9 @@ export async function coaDialog(documentId) {
     toast(err.message, { kind: 'error' });
     return false;
   }
-  return new Promise((resolve) => {
-    let saved = false;
+  let switchToUnit = false;
+  const saved = await new Promise((resolve) => {
+    let okSaved = false;
     const was = r.existing;
     const start = was || r;
     const byLabel = new Map(r.catalog.map((c) => [c.label.toLowerCase(), c]));
@@ -269,7 +791,7 @@ export async function coaDialog(documentId) {
       rows = [];
       tbody.replaceChildren();
       if (specs.length) specs.forEach(addRow);
-      else USUAL.forEach((label) => addRow({ label, unit: byLabel.get(label.toLowerCase())?.unit }));
+      else USUAL_TANK.forEach((label) => addRow({ label, unit: byLabel.get(label.toLowerCase())?.unit }));
     };
     fill(start.specs);
 
@@ -296,10 +818,17 @@ export async function coaDialog(documentId) {
         : hint('not found in the file — enter it');
     const tankHint = was ? null : hint(r.tank_id ? 'named in the file' : 'not found in the file — choose it');
 
+    let closeModal = null;
     const body = h('div', { class: 'coa-dialog' },
       h('div', { class: 'coa-file-line' },
         h('span', { class: 'fname', title: r.document.filename }, r.document.filename),
-        h('button', { class: 'btn xs primary', title: 'Open the certificate to compare', onclick: () => openDoc(r.document.id) }, 'Open')),
+        h('button', { class: 'btn xs primary', title: 'Open the certificate to compare', onclick: () => openDoc(r.document.id) }, 'Open'),
+        !was ? h('button', {
+          class: 'btn xs',
+          style: { marginLeft: 'auto' },
+          title: 'File this certificate against a delivery\'s Vessel or Barge instead of a shore tank',
+          onclick: () => { switchToUnit = true; closeModal?.(); },
+        }, 'File to Vessel / Barge instead →') : null),
       lead,
       h('div', { class: 'form-grid' },
         h('div', { class: 'f' }, h('label', {}, 'Tank'), tank, tankHint),
@@ -327,10 +856,8 @@ export async function coaDialog(documentId) {
         lab: lab.value, notes: notes.value,
         specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
       });
-      saved = true;
+      okSaved = true;
       toast(tank.value ? `Certificate saved for ${tank.value}` : 'Certificate saved');
-      // The certificate is saved by now. If only the reload fails, close anyway and say so, rather than leave the
-      // dialog open as if the save had failed. (The 'board' listener re-renders the COAs tab when it is showing.)
       try {
         await refreshBoard();
       } catch {
@@ -338,11 +865,426 @@ export async function coaDialog(documentId) {
       }
       return false;
     };
-    openModal({
-      title: was ? 'Certificate of analysis' : 'New certificate of analysis',
+    closeModal = openModal({
+      title: was ? 'Certificate of analysis' : 'New shore tank certificate',
       body, wide: true,
       actions: [{ label: 'Cancel' }, { label: was ? 'Save changes' : 'Save certificate', primary: true, run: save }],
-      onClose: () => resolve(saved),
+      onClose: () => resolve(okSaved),
+    });
+  });
+
+  if (switchToUnit) {
+    const res = await unitCoaDialog({ documentId, movementId: r.document?.movement_id });
+    return Boolean(res);
+  }
+  return saved;
+}
+
+// ---------------------------------------------------------------- Vessel / Barge COA dialog (manual OR file-backed)
+
+function movementOptionLabel(m) {
+  const cp = m.counterparty || (m.deals || []).map((d) => d.counterparty).filter(Boolean).join(' / ');
+  const gr = m.grade || (m.deals || []).map((d) => d.grade).filter(Boolean).join('/');
+  const sd = m.side || (m.deals || []).map((d) => d.side).filter((s) => s && s !== 'INTERNAL').join('/');
+  const tr = m.transport && m.transport.toUpperCase() !== 'TBN' ? m.transport : '';
+  return [
+    m.move_code,
+    fmtDate(m.move_date, true),
+    m.movement_type,
+    [sd, gr, cp].filter(Boolean).join(' '),
+    tr ? `(${tr})` : '',
+  ].filter(Boolean).join(' · ');
+}
+
+/** Create or edit a delivery's Vessel / Barge object and its COA specs (manual entry OR read from a file).
+ *  Resolves to the updated movement detail object when saved, or null when cancelled. */
+export async function unitCoaDialog({
+  movement = null,
+  movementId = null,
+  unit = null,
+  documentId = null,
+  defaultType = null,
+} = {}) {
+  let catalog = data?.catalog || null;
+  let movementsList = data?.movements || null;
+  let readInfo = null;
+  const startDocId = documentId ?? unit?.document_id ?? null;
+  let chosenMoveId = movement?.id ?? movementId ?? unit?.movement_id ?? null;
+
+  try {
+    if (startDocId) {
+      const qs = chosenMoveId ? `?movement_id=${chosenMoveId}` : '';
+      readInfo = await get(`/delivery-units/read/${startDocId}${qs}`);
+      catalog = readInfo.catalog;
+      if (!chosenMoveId && readInfo.movement_id) chosenMoveId = readInfo.movement_id;
+    }
+    if (!catalog || (!movement && !movementsList)) {
+      const coasResp = await get('/coas');
+      data = coasResp;
+      catalog = coasResp.catalog;
+      movementsList = coasResp.movements;
+    }
+    if (!movement && chosenMoveId) {
+      movement = await get(`/movements/${chosenMoveId}`);
+    }
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+    return null;
+  }
+
+  return new Promise((resolve) => {
+    let savedMovement = null;
+    let activeDocId = startDocId;
+    let activeFilename = readInfo?.document?.filename || unit?.filename || null;
+    let editingUnit = unit ? { ...unit } : null;
+
+    // If a file was dropped on a movement that already has a matching unit name, pre-select that unit for update!
+    if (!editingUnit && movement && readInfo?.unit_name) {
+      const match = (movement.delivery_units || []).find(
+        (u) => u.name.trim().toUpperCase() === readInfo.unit_name.trim().toUpperCase(),
+      );
+      if (match) editingUnit = { ...match };
+    }
+
+    const byLabel = new Map(catalog.map((c) => [c.label.toLowerCase(), c]));
+    const initCarrier = editingUnit?.unit_type
+      || readInfo?.unit_type
+      || defaultType
+      || (movement?.movement_type === 'VESSEL' ? 'VESSEL' : 'BARGE');
+    const singleCand = !editingUnit && movement && (movement.transport_unit_candidates || []).length === 1
+      ? movement.transport_unit_candidates[0]
+      : '';
+    const initName = editingUnit?.name || readInfo?.unit_name || singleCand || '';
+    const initVol = editingUnit?.volume_bbl != null
+      ? String(editingUnit.volume_bbl)
+      : (readInfo?.volume_bbl != null ? String(readInfo.volume_bbl) : '');
+    const initSample = editingUnit?.sample_date || readInfo?.sample_date || movement?.move_date || '';
+    const initLab = editingUnit?.lab || readInfo?.lab || (movement?.inspector && movement.inspector !== 'N/A' ? movement.inspector : '') || '';
+    const initNotes = editingUnit?.notes || '';
+
+    // Movement selector (when opened from COAs tab without a fixed movement)
+    const moveChoices = (movementsList || []).map((m) => [String(m.id), movementOptionLabel(m)]);
+    const moveSel = movement
+      ? null
+      : h('select', {}, options(moveChoices, chosenMoveId ? String(chosenMoveId) : '', { blank: true, blankLabel: '— Choose delivery / movement —' }));
+
+    const carrierSel = h('select', {}, options([['BARGE', 'Barge'], ['VESSEL', 'Vessel']], initCarrier));
+    const nameInp = h('input', {
+      type: 'text', value: initName, maxlength: 80, list: 'unit-coa-names',
+      placeholder: 'e.g. KIRBY 28150 or MT NORD',
+    });
+    const volInp = h('input', {
+      type: 'text', class: 'num', value: initVol, placeholder: 'optional, e.g. 45,000',
+    });
+    const sampleInp = h('input', { type: 'date', value: initSample });
+    const labInp = h('input', {
+      type: 'text', value: initLab, maxlength: 60, list: 'coa-labs', placeholder: 'e.g. AMSPEC',
+    });
+    const notesInp = h('textarea', {
+      rows: 2, maxlength: 2000, value: initNotes,
+      placeholder: 'Optional — e.g. composite pre-discharge sample, Marathon turnaround',
+    });
+
+    // Spec table
+    let rows = [];
+    const tbody = h('tbody');
+    const addRow = (s = {}) => {
+      const hintTxt = s.label === 'Carbon residue' || s.key === 'carbon' ? 'Carbon residue (MCR / CCR)' : '';
+      const specInp = h('input', {
+        type: 'text', value: s.label || '', maxlength: 60, list: 'coa-spec-names',
+        placeholder: hintTxt || 'Spec (e.g. API, MCR, V, Ni)',
+      });
+      const valInp = h('input', {
+        type: 'text', class: 'num', value: s.value ?? '', maxlength: 40, placeholder: 'result',
+      });
+      const unitInp = h('input', {
+        type: 'text', value: s.unit || '', maxlength: 20, placeholder: 'unit',
+      });
+      specInp.addEventListener('change', () => {
+        const low = specInp.value.trim().toLowerCase();
+        const aliasMap = { mcr: 'carbon residue', ccr: 'carbon residue', 'al+si': 'aluminium + silicon', v: 'vanadium', ni: 'nickel', na: 'sodium', fe: 'iron' };
+        const known = byLabel.get(low) || byLabel.get(aliasMap[low] || '');
+        if (known && !unitInp.value) unitInp.value = known.unit;
+      });
+      const row = { read: () => ({ label: specInp.value.trim(), value: valInp.value.trim(), unit: unitInp.value.trim() }) };
+      row.tr = h('tr', {},
+        h('td', {}, specInp),
+        h('td', {}, valInp),
+        h('td', {}, unitInp),
+        h('td', {}, h('button', {
+          class: 'btn xs', tabindex: -1, title: 'Remove this row',
+          onclick: () => { row.tr.remove(); rows = rows.filter((x) => x !== row); },
+        }, '×')));
+      rows.push(row);
+      tbody.append(row.tr);
+      return specInp;
+    };
+
+    const fillSpecs = (specs) => {
+      rows = [];
+      tbody.replaceChildren();
+      if (specs && specs.length) {
+        specs.forEach(addRow);
+      } else {
+        USUAL_UNIT.forEach((label) => addRow({ label, unit: byLabel.get(label.toLowerCase())?.unit || '' }));
+      }
+    };
+
+    // Initial specs: if reading a brand-new PDF onto an existing unit (documentId explicitly passed), prefer newly-read specs if present
+    const startingSpecs = (documentId && readInfo?.specs?.length)
+      ? readInfo.specs
+      : (editingUnit?.specs?.length ? editingUnit.specs : (readInfo?.specs || []));
+    fillSpecs(startingSpecs);
+
+    // File bar inside modal (allows attaching/reading a PDF at any time OR keeping manual entry with no file)
+    const fileStatusEl = h('div', { class: 'coa-file-line' });
+    const leadEl = h('div', {});
+    const inlinePicker = h('input', {
+      type: 'file', class: 'hidden', accept: '.pdf,.msg,.eml,.xlsx,.xls,.csv,.txt',
+      onchange: async (e) => {
+        const f = e.target.files?.[0];
+        e.target.value = '';
+        if (!f) return;
+        const targetMid = movement?.id || (moveSel?.value ? Number(moveSel.value) : null);
+        try {
+          const up = await upload([f], {
+            movementId: targetMid,
+            docType: /\bcoq\b|quality/i.test(f.name) ? 'COQ' : 'COA',
+          });
+          const res = up.results?.[0];
+          if (!res) return;
+          const qs = targetMid ? `?movement_id=${targetMid}` : '';
+          readInfo = await get(`/delivery-units/read/${res.document_id}${qs}`);
+          activeDocId = res.document_id;
+          activeFilename = readInfo.document.filename;
+          if (!nameInp.value.trim() && readInfo.unit_name) nameInp.value = readInfo.unit_name;
+          if (!volInp.value.trim() && readInfo.volume_bbl != null) volInp.value = String(readInfo.volume_bbl);
+          if (readInfo.sample_date) sampleInp.value = readInfo.sample_date;
+          if (!labInp.value.trim() && readInfo.lab) labInp.value = readInfo.lab;
+          if (readInfo.specs?.length) fillSpecs(readInfo.specs);
+          renderFileStatus();
+          toast(readInfo.specs?.length ? `${readInfo.specs.length} specs read from ${activeFilename}` : `Attached ${activeFilename}`);
+        } catch (err) {
+          toast(err.message, { kind: 'error' });
+        }
+      },
+    });
+
+    const renderFileStatus = () => {
+      if (activeDocId) {
+        fileStatusEl.replaceChildren(
+          h('span', { class: 'chip' }, 'COA File'),
+          h('span', { class: 'fname', title: activeFilename || '' }, activeFilename || `Document #${activeDocId}`),
+          h('button', { class: 'btn xs primary', type: 'button', onclick: () => openDoc(activeDocId) }, 'Open'),
+          readInfo?.specs?.length
+            ? h('button', {
+                class: 'btn xs', type: 'button',
+                onclick: () => { fillSpecs(readInfo.specs); toast(`${readInfo.specs.length} specs re-loaded from file`); },
+              }, 'Re-read specs')
+            : null,
+          h('button', {
+            class: 'btn xs', type: 'button',
+            onclick: () => inlinePicker.click(),
+          }, 'Replace file…'),
+          h('button', {
+            class: 'linkbtn small', type: 'button',
+            title: 'Keep the specs typed below without linking a file',
+            onclick: () => { activeDocId = null; activeFilename = null; readInfo = null; renderFileStatus(); },
+          }, 'Unlink file'));
+      } else {
+        // Offer picking a document already on the movement OR browsing for a new PDF/email
+        const moveDocs = (movement?.documents || []).filter((d) => ['COA', 'COQ', 'Final inspection report', 'Inspector update'].includes(d.doc_type) || /\.pdf$/i.test(d.filename));
+        const pickExisting = moveDocs.length
+          ? h('select', {
+              style: { maxWidth: '240px' },
+              onchange: async (e) => {
+                const did = Number(e.target.value);
+                if (!did) return;
+                try {
+                  const qs = movement?.id ? `?movement_id=${movement.id}` : '';
+                  readInfo = await get(`/delivery-units/read/${did}${qs}`);
+                  activeDocId = did;
+                  activeFilename = readInfo.document.filename;
+                  if (!nameInp.value.trim() && readInfo.unit_name) nameInp.value = readInfo.unit_name;
+                  if (readInfo.sample_date && !editingUnit?.sample_date) sampleInp.value = readInfo.sample_date;
+                  if (!labInp.value.trim() && readInfo.lab) labInp.value = readInfo.lab;
+                  if (readInfo.specs?.length) fillSpecs(readInfo.specs);
+                  renderFileStatus();
+                } catch (err) {
+                  toast(err.message, { kind: 'error' });
+                }
+              },
+            }, options(moveDocs.map((d) => [String(d.id), d.filename]), '', { blank: true, blankLabel: 'Read file on movement…' }))
+          : null;
+
+        fileStatusEl.replaceChildren(
+          h('span', { class: 'small muted' }, 'Manual entry (no COA file required) — or attach a COA / report to auto-read specs:'),
+          h('span', { class: 'spacer' }),
+          pickExisting,
+          h('button', { class: 'btn xs', type: 'button', onclick: () => inlinePicker.click() }, '+ Read PDF / Email…'));
+      }
+
+      if (readInfo) {
+        if (readInfo.problem) {
+          leadEl.replaceChildren(h('div', { class: 'note warn' }, `${readInfo.problem} Type the figures in below.`));
+        } else if (!readInfo.text_found) {
+          leadEl.replaceChildren(h('div', { class: 'note warn' }, 'Scanned image PDF (no selectable text) — open the file above and type the specs below.'));
+        } else if (readInfo.specs?.length) {
+          leadEl.replaceChildren(h('div', { class: 'note' },
+            h('b', {}, `${readInfo.specs.length} specs read from file. `),
+            'Verify values against the certificate before saving.'));
+        } else {
+          leadEl.replaceChildren();
+        }
+      } else {
+        leadEl.replaceChildren();
+      }
+    };
+    renderFileStatus();
+
+    // Existing units helper when choosing a movement on the COAs tab
+    const existingUnitSlot = h('div', { class: 'f span4 hidden' });
+    const refreshExistingUnits = async (mid) => {
+      if (!mid) { existingUnitSlot.classList.add('hidden'); return; }
+      try {
+        const mv = movement?.id === mid ? movement : await get(`/movements/${mid}`);
+        movement = mv;
+        if (!sampleInp.value) sampleInp.value = mv.move_date || '';
+        const uList = mv.delivery_units || [];
+        if (uList.length && !unit) {
+          const sel = h('select', {
+            onchange: (e) => {
+              const uid = Number(e.target.value);
+              const found = uList.find((x) => x.id === uid) || null;
+              editingUnit = found ? { ...found } : null;
+              if (found) {
+                carrierSel.value = found.unit_type;
+                nameInp.value = found.name;
+                volInp.value = found.volume_bbl != null ? String(found.volume_bbl) : '';
+                if (found.sample_date) sampleInp.value = found.sample_date;
+                if (found.lab) labInp.value = found.lab;
+                notesInp.value = found.notes || '';
+                if (!activeDocId && found.specs?.length) fillSpecs(found.specs);
+              }
+            },
+          }, options(
+            uList.map((u) => [String(u.id), `Update existing ${u.unit_type.toLowerCase()}: ${u.name}`]),
+            editingUnit ? String(editingUnit.id) : '',
+            { blank: true, blankLabel: '+ Add as a new vessel / barge on this delivery' },
+          ));
+          existingUnitSlot.classList.remove('hidden');
+          existingUnitSlot.replaceChildren(h('label', {}, 'Target unit on this delivery'), sel);
+        } else {
+          existingUnitSlot.classList.add('hidden');
+          if (!nameInp.value.trim() && (mv.transport_unit_candidates || []).length === 1) {
+            nameInp.value = mv.transport_unit_candidates[0];
+          }
+        }
+      } catch {
+        existingUnitSlot.classList.add('hidden');
+      }
+    };
+
+    if (moveSel) {
+      moveSel.addEventListener('change', () => {
+        chosenMoveId = moveSel.value ? Number(moveSel.value) : null;
+        editingUnit = null;
+        refreshExistingUnits(chosenMoveId);
+      });
+      if (chosenMoveId) refreshExistingUnits(chosenMoveId);
+    } else if (movement && !unit && (movement.delivery_units || []).length) {
+      refreshExistingUnits(movement.id);
+    }
+
+    const knownNames = new Set([
+      ...(state.board?.unit_names || []),
+      ...(movement?.transport_unit_candidates || []),
+      ...((movement?.delivery_units || []).map((u) => u.name)),
+    ]);
+
+    const body = h('div', { class: 'coa-dialog unit-coa-dialog' },
+      inlinePicker,
+      fileStatusEl,
+      leadEl,
+      h('div', { class: 'form-grid' },
+        moveSel
+          ? h('div', { class: 'f span4' }, h('label', {}, 'Delivery / movement'), moveSel)
+          : h('div', { class: 'f span4' },
+              h('label', {}, 'Delivery'),
+              h('div', { class: 'unit-move-banner' }, movementOptionLabel(movement))),
+        existingUnitSlot,
+        h('div', { class: 'f' }, h('label', {}, 'Carrier'), carrierSel),
+        h('div', { class: 'f span2' }, h('label', {}, 'Vessel / barge name'), nameInp),
+        h('div', { class: 'f' }, h('label', {}, 'Parcel volume (bbl)'), volInp),
+        h('div', { class: 'f' }, h('label', {}, 'Sample date'), sampleInp),
+        h('div', { class: 'f' }, h('label', {}, 'Lab / inspector'), labInp),
+        h('div', { class: 'f span2' }, h('label', {}, 'Notes'), notesInp)),
+      h('table', { class: 'sub coa-specs' },
+        h('thead', {}, h('tr', {},
+          h('th', {}, 'Property / Spec'),
+          h('th', { class: 'num' }, 'Result'),
+          h('th', {}, 'Unit'),
+          h('th', {}))),
+        tbody),
+      h('div', { class: 'coa-add' },
+        h('button', { class: 'btn xs', type: 'button', onclick: () => addRow().focus() }, '+ Add spec'),
+        h('span', { class: 'small muted' }, 'Blank rows are ignored. Supports shorthands (MCR, V, Ni, Na, Fe, Al+Si) and <0.50 limits.')),
+      h('datalist', { id: 'coa-spec-names' }, catalog.map((c) => h('option', { value: c.label }))),
+      h('datalist', { id: 'coa-labs' }, (state.meta?.inspectors || []).filter((x) => x !== 'N/A').map((x) => h('option', { value: x }))),
+      h('datalist', { id: 'unit-coa-names' }, [...knownNames].filter(Boolean).map((n) => h('option', { value: n }))));
+
+    const save = async () => {
+      const mid = movement?.id || (moveSel?.value ? Number(moveSel.value) : null);
+      if (!mid) {
+        toast('Choose the delivery / movement this vessel or barge belongs to', { kind: 'warn' });
+        moveSel?.focus();
+        return true;
+      }
+      const nm = nameInp.value.trim();
+      if (!nm) {
+        toast('Enter the vessel or barge name (e.g. KIRBY 28150)', { kind: 'warn' });
+        nameInp.focus();
+        return true;
+      }
+      const volRaw = volInp.value.trim();
+      const volParsed = volRaw ? parseNumber(volRaw) : null;
+      if (volRaw && Number.isNaN(volParsed)) {
+        toast(`Parcel volume is not a number: ${volRaw}`, { kind: 'error' });
+        volInp.focus();
+        return true;
+      }
+      const payload = {
+        unit_type: carrierSel.value,
+        name: nm,
+        volume_bbl: volParsed,
+        sample_date: sampleInp.value || null,
+        lab: labInp.value.trim() || null,
+        document_id: activeDocId,
+        notes: notesInp.value.trim() || null,
+        specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
+      };
+      if (editingUnit) {
+        savedMovement = await put(`/delivery-units/${editingUnit.id}`, payload);
+        toast(`Updated ${nm} on ${savedMovement.move_code}`);
+      } else {
+        savedMovement = await post(`/movements/${mid}/units`, payload);
+        toast(`Added ${nm} on ${savedMovement.move_code}`);
+      }
+      try {
+        await refreshBoard();
+      } catch { /* catches up automatically */ }
+      return false;
+    };
+
+    openModal({
+      title: editingUnit ? `Edit ${editingUnit.unit_type.toLowerCase()} ${editingUnit.name}` : 'Vessel / Barge & Cargo COA Specs',
+      body,
+      wide: true,
+      actions: [
+        { label: 'Cancel' },
+        { label: editingUnit ? 'Save changes' : 'Save vessel / barge', primary: true, run: save },
+      ],
+      onClose: () => resolve(savedMovement),
     });
   });
 }

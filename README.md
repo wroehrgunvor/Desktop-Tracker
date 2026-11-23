@@ -35,7 +35,7 @@ The first run of `run_tracker.bat` creates `.venv` and installs the packages. If
 | **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
 | **To Do** | `3` | Every open action in the order it is needed, a summary of the month's active term contracts, and documents not yet linked to a movement. |
 | **Term Contracts** | `4` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
-| **COAs** | `5` | Drop each certificate of analysis here. Shows every tank's latest specs and how recent they are. |
+| **COAs** | `5` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
 | **Adjustments** | `6` | A calculator: convert units by API gravity, and work out an API or a viscosity price adjustment. Nothing typed there is saved. |
 
 ### Editing the schedule

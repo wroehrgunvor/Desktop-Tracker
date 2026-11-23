@@ -217,6 +217,16 @@ FIELDS = {
         "doc_type": _enum("doc_types", False),
         "notes": ("text", None, True),
     },
+    "delivery_units": {
+        "unit_type": _enum(("VESSEL", "BARGE"), False),
+        "name": ("text", None, False),
+        "volume_bbl": ("float", None, True),
+        "sample_date": ("date", None, True),
+        "lab": ("text", None, True),
+        "document_id": ("int", None, True),
+        "notes": ("text", None, True),
+        "sort_order": ("int", None, False),
+    },
 }
 
 
@@ -322,7 +332,9 @@ FIELD_LABELS = {
     "term_lifting_no": "the lifting #", "tank_id": "the tank", "planned_bbl": "the planned volume",
     "bol_bbl": "the BOL volume", "actual_bbl": "the actual volume", "measured_sg": "the SG",
     "api_gravity": "the API gravity", "api_slider": "the API slider box", "visc_slider": "the viscosity slider box",
-    "term_month": "the quota month",
+    "term_month": "the quota month", "unit_type": "the carrier type", "name": "the vessel / barge name",
+    "volume_bbl": "the parcel volume", "sample_date": "the sample date", "lab": "the lab",
+    "document_id": "the linked certificate",
 }
 
 
@@ -566,6 +578,15 @@ def board():
         *(r["counterparty"].strip() for r in ds.terms.values() if r.get("counterparty") and r["counterparty"].strip()),
         *(d["counterparty"].strip() for dl in ds.deals.values() for d in dl if d.get("counterparty") and d["counterparty"].strip()),
     }, key=str.lower)
+    unit_names = sorted({
+        *(u["name"].strip() for ul in ds.units.values() for u in ul if u.get("name") and u["name"].strip()),
+        *(
+            n
+            for m in ds.movements.values()
+            if m["movement_type"] in ("VESSEL", "BARGE") and m.get("transport")
+            for n in coa.split_transport_names(m["transport"])
+        ),
+    }, key=str.lower)
     return {
         "today": t.isoformat(),
         "movements": [domain.movement_summary(ds, m, warnings.get(m["id"], [])) for m in ds.movements.values()],
@@ -573,6 +594,7 @@ def board():
         "eod": eod,
         "unassigned_docs": len(ds.unassigned_docs),
         "counterparties": counterparties,
+        "unit_names": unit_names,
         "term_stems": sorted({
             *(s for s, row in ds.terms.items() if not row.get("archived")),
             *(d["term_stem"] for dl in ds.deals.values() for d in dl if d.get("term_stem")),
@@ -626,6 +648,35 @@ def _coa_api(conn, tank_ids) -> list[dict]:
     return out
 
 
+def _unit_detail_view(u: dict, docs_by_id: dict[int, dict]) -> dict:
+    specs = json.loads(u.get("specs") or "[]") if isinstance(u.get("specs"), str) else list(u.get("specs") or [])
+    api_val, sg_val, api_src = coa.api_and_sg(specs)
+    mb = coa.metals_breakdown(specs)
+    by_key = {s.get("key"): s.get("value") for s in specs if isinstance(s, dict)}
+    visc_val = None
+    visc_key = None
+    for vk in ("visc50", "visc100", "visc40", "visc"):
+        num = coa.spec_number(by_key.get(vk))
+        if num is not None:
+            visc_val = num
+            visc_key = vk
+            break
+    doc = docs_by_id.get(u.get("document_id")) if u.get("document_id") else None
+    return {
+        **u,
+        "specs": specs,
+        "filename": doc["filename"] if doc else None,
+        "doc_type": doc["doc_type"] if doc else None,
+        "api": round(api_val, 2) if api_val is not None else None,
+        "sg": round(sg_val, 4) if sg_val is not None else None,
+        "api_source": api_src,
+        "visc": visc_val,
+        "visc_key": visc_key,
+        "alsi_effective": mb["alsi_effective"],
+        "metals_total": mb["metals_total"],
+    }
+
+
 def movement_detail(conn, movement_id: int) -> dict:
     _movement_or_404(conn, movement_id)
     t = today()
@@ -634,6 +685,46 @@ def movement_detail(conn, movement_id: int) -> dict:
     m = ds.movements[movement_id]
     out = domain.movement_summary(ds, m, warnings.get(movement_id, []))
     out["documents"] = ds.docs.get(movement_id, [])
+    docs_by_id = {
+        d["id"]: d
+        for d in [*(x for dl in ds.docs.values() for x in dl), *ds.unassigned_docs]
+    }
+    units = [_unit_detail_view(u, docs_by_id) for u in ds.units.get(movement_id, [])]
+    out["delivery_units"] = units
+    out["unit_composite"] = coa.composite_summary(units) if len(units) >= 2 else None
+
+    unit_offers = []
+    for u in units:
+        if u["api"] is not None and API_MIN <= u["api"] <= API_MAX:
+            unit_offers.append({
+                "unit_id": u["id"],
+                "unit_type": u["unit_type"],
+                "name": u["name"],
+                "label": u["name"],
+                "api": round(u["api"], 1),
+                "sample_date": u.get("sample_date") or m["move_date"],
+                "from": u["api_source"] or "API",
+            })
+    if len(unit_offers) >= 2 and out["unit_composite"] and out["unit_composite"].get("api") is not None:
+        comp_api = out["unit_composite"]["api"]
+        if API_MIN <= comp_api <= API_MAX:
+            unit_offers.append({
+                "unit_id": None,
+                "unit_type": "COMPOSITE",
+                "name": "Composite",
+                "label": f"Composite ({len(unit_offers)})",
+                "api": round(comp_api, 1),
+                "sample_date": m["move_date"],
+                "from": "weighted SG",
+            })
+    out["unit_coa_api"] = unit_offers
+
+    existing_unit_names = {u["name"].strip().upper() for u in units if u.get("name")}
+    out["transport_unit_candidates"] = [
+        n for n in coa.split_transport_names(m.get("transport"))
+        if n.upper() not in existing_unit_names
+    ]
+
     out["checklist"] = domain.stage_checklist(ds, m)
     out["stage_gaps"] = domain.stage_gaps(ds, m)
     out["reminders"] = domain.incoterm_reminders(ds, m)
@@ -1950,6 +2041,9 @@ def update_document(doc_id: int, payload: dict = Body(...)):
             values["rel_path"] = vault.relocate(doc["rel_path"], folder)
         with conn:
             _update(conn, "documents", doc_id, values)
+            if "movement_id" in values and values["movement_id"] != doc["movement_id"] and doc["movement_id"] is not None:
+                conn.execute("UPDATE delivery_units SET document_id = NULL WHERE document_id = ? AND movement_id = ?",
+                             (doc_id, doc["movement_id"]))
             for mid in {doc["movement_id"], values.get("movement_id")} - {None}:
                 _touch(conn, mid)
         return _doc_or_404(conn, doc_id)
@@ -1959,11 +2053,14 @@ def update_document(doc_id: int, payload: dict = Body(...)):
 def delete_document(doc_id: int):
     with db.session() as conn:
         doc = _doc_or_404(conn, doc_id)
+        unit_moves = [r["movement_id"] for r in conn.execute(
+            "SELECT DISTINCT movement_id FROM delivery_units WHERE document_id = ?", (doc_id,))]
         with conn:
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             conn.execute("DELETE FROM coas WHERE document_id = ?", (doc_id,))
-            if doc["movement_id"]:
-                _touch(conn, doc["movement_id"])
+            conn.execute("UPDATE delivery_units SET document_id = NULL WHERE document_id = ?", (doc_id,))
+            for mid in ({doc["movement_id"], *unit_moves} - {None}):
+                _touch(conn, mid)
     vault.remove_file(doc["rel_path"])
     return {"deleted": doc_id}
 
@@ -2042,7 +2139,7 @@ def _coa_view(row: dict, t: date) -> dict:
 
 @app.get("/api/coas")
 def list_coas():
-    """Every filed certificate (newest first), the latest one per tank, and COA files still to be filed."""
+    """Every filed certificate (newest first), the latest one per tank, delivery vessel/barge COAs, and COA files waiting."""
     t = today()
     with db.session() as conn:
         ds = domain.load(conn)
@@ -2051,7 +2148,9 @@ def list_coas():
             "JOIN documents d ON d.id = c.document_id ORDER BY c.sample_date DESC, c.id DESC")]
         waiting = [dict(r) for r in conn.execute(
             f"SELECT id, filename, doc_type, movement_id, added_at FROM documents WHERE doc_type IN {db._in(coa.COA_DOC_TYPES)} "
-            "AND id NOT IN (SELECT document_id FROM coas) ORDER BY added_at DESC, id DESC")]
+            "AND id NOT IN (SELECT document_id FROM coas) "
+            "AND id NOT IN (SELECT document_id FROM delivery_units WHERE document_id IS NOT NULL) "
+            "ORDER BY added_at DESC, id DESC")]
     code = lambda mid: ds.movements[mid]["move_code"] if mid in ds.movements else None  # noqa: E731
     coas, latest, counts = [], {}, {}
     for row in rows:
@@ -2068,6 +2167,30 @@ def list_coas():
         coas.append(view)
     for d in waiting:
         d["move_code"] = code(d["movement_id"])
+
+    unit_records = export_xlsx.domain_unit_records(ds)
+    unit_records.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
+
+    movements_for_coa = []
+    for mid, m in sorted(ds.movements.items(), key=lambda kv: (kv[1]["move_date"], kv[0]), reverse=True):
+        m_deals = ds.deals.get(mid, [])
+        cps = list(dict.fromkeys(d["counterparty"] for d in m_deals if d.get("counterparty")))
+        grades = list(dict.fromkeys(d["grade"] for d in m_deals if d.get("grade")))
+        sides = list(dict.fromkeys(d["side"] for d in m_deals if d.get("side") and d["side"] != "INTERNAL"))
+        movements_for_coa.append({
+            "id": mid,
+            "move_code": m["move_code"],
+            "move_date": m["move_date"],
+            "movement_type": m["movement_type"],
+            "transport": m.get("transport") or "",
+            "location": m["location"],
+            "description": (m.get("description") or "").split("\n")[0],
+            "counterparty": " / ".join(cps),
+            "grade": "/".join(grades),
+            "side": "/".join(sides),
+            "units": [{"id": u["id"], "name": u["name"], "unit_type": u["unit_type"]} for u in ds.units.get(mid, [])],
+        })
+
     return {
         "today": t.isoformat(),
         "catalog": coa.CATALOG,
@@ -2075,6 +2198,8 @@ def list_coas():
                   for tk in ds.tanks],
         "coas": coas,
         "waiting": waiting,
+        "delivery_units": unit_records,
+        "movements": movements_for_coa,
     }
 
 
@@ -2160,6 +2285,393 @@ def delete_coa(coa_id: int):
     if doc and not file_kept:
         vault.remove_file(doc["rel_path"])
     return {"deleted": coa_id, "file_kept": file_kept}
+
+
+# --------------------------------------------------------------------------- per-delivery vessels & barges (delivery_units)
+
+def _unit_or_404(conn, unit_id: int) -> dict:
+    row = conn.execute("SELECT * FROM delivery_units WHERE id = ?", (unit_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, f"Delivery unit {unit_id} not found")
+    return dict(row)
+
+
+def _joined_unit_names(conn, movement_id: int) -> str:
+    rows = conn.execute(
+        "SELECT name FROM delivery_units WHERE movement_id = ? ORDER BY sort_order, id",
+        (movement_id,),
+    ).fetchall()
+    seen: set[str] = set()
+    names: list[str] = []
+    for r in rows:
+        nm = " ".join(str(r["name"] or "").split())
+        if not nm or nm.upper() in ("TBN", "TBD"):
+            continue
+        if nm.upper() not in seen:
+            seen.add(nm.upper())
+            names.append(nm)
+    return " / ".join(names)
+
+
+def _sync_movement_transport(conn, movement_id: int, previous_joined: str) -> None:
+    """Keep movements.transport in step with its vessel/barge units unless a custom transport string was typed."""
+    m = conn.execute("SELECT transport FROM movements WHERE id = ?", (movement_id,)).fetchone()
+    if not m:
+        return
+    cur = " ".join(str(m["transport"] or "").split())
+    new_joined = _joined_unit_names(conn, movement_id)
+    if new_joined:
+        if not cur or cur.upper() in ("TBN", "TBD") or (previous_joined and cur == previous_joined):
+            conn.execute("UPDATE movements SET transport = ? WHERE id = ?", (new_joined, movement_id))
+    elif previous_joined and cur == previous_joined:
+        conn.execute("UPDATE movements SET transport = NULL WHERE id = ?", (movement_id,))
+
+
+def _attach_unit_document(conn, doc_id: int | None, movement: dict) -> None:
+    """Ensure a certificate attached to a vessel/barge exists and belongs to the delivery's movement."""
+    if doc_id is None:
+        return
+    doc = _doc_or_404(conn, doc_id)
+    if doc["movement_id"] is None:
+        changes: dict = {
+            "movement_id": movement["id"],
+            "rel_path": vault.relocate(doc["rel_path"], vault.folder_for(movement)),
+        }
+        if doc["doc_type"] == "Other":
+            changes["doc_type"] = "COA"
+        _update(conn, "documents", doc_id, changes)
+
+
+def _validate_unit_sample_date(sample_date: str | None) -> None:
+    if sample_date and date.fromisoformat(sample_date) > today() + timedelta(days=1):
+        raise HTTPException(422, "The sample date is in the future")
+
+
+@app.get("/api/delivery-units/read/{document_id}")
+def read_delivery_unit_coa(document_id: int, movement_id: int | None = None):
+    """Read a COA/COQ/report file and propose vessel/barge name, volume, sample date, lab and specs."""
+    t = today()
+    with db.session() as conn:
+        doc = _doc_or_404(conn, document_id)
+        eff_mid = movement_id if movement_id is not None else doc["movement_id"]
+        known: list[str] = []
+        move_info = None
+        if eff_mid is not None:
+            mv = conn.execute("SELECT * FROM movements WHERE id = ?", (eff_mid,)).fetchone()
+            if mv:
+                move_info = dict(mv)
+                u_rows = conn.execute(
+                    "SELECT id, name, unit_type FROM delivery_units WHERE movement_id = ? ORDER BY sort_order, id",
+                    (eff_mid,),
+                ).fetchall()
+                known.extend(r["name"] for r in u_rows if r["name"])
+                known.extend(coa.split_transport_names(mv["transport"]))
+        all_known = [r["name"] for r in conn.execute("SELECT DISTINCT name FROM delivery_units WHERE name IS NOT NULL")]
+        for n in all_known:
+            if n not in known:
+                known.append(n)
+        tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
+        existing_units = [dict(r) for r in conn.execute(
+            "SELECT * FROM delivery_units WHERE document_id = ? ORDER BY id", (document_id,))]
+    text, sent, sender, problem = _coa_text(doc)
+    proposed = coa.propose_unit(doc["filename"], text, tank_ids, t, sent=sent, sender=sender, known_units=known)
+    if move_info and not proposed.get("unit_name"):
+        cands = coa.split_transport_names(move_info.get("transport"))
+        if len(cands) == 1:
+            proposed["unit_name"] = cands[0]
+    if move_info and move_info["movement_type"] in ("VESSEL", "BARGE") and not proposed.get("unit_name"):
+        proposed["unit_type"] = move_info["movement_type"]
+    return {
+        "document": {k: doc[k] for k in ("id", "filename", "doc_type", "movement_id")},
+        "movement_id": eff_mid,
+        "existing_units": [
+            {**u, "specs": json.loads(u["specs"] or "[]")}
+            for u in existing_units
+        ],
+        "problem": problem,
+        "catalog": coa.CATALOG,
+        **proposed,
+    }
+
+
+@app.post("/api/movements/{movement_id}/units")
+def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    raw_specs = payload.pop("specs", None)
+    try:
+        specs = coa.clean_specs(raw_specs or [])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    with db.session() as conn:
+        with _writing(conn):
+            m = _movement_or_404(conn, movement_id)
+            payload.setdefault("unit_type", "VESSEL" if m["movement_type"] == "VESSEL" else "BARGE")
+            values = clean("delivery_units", payload, required=("unit_type", "name"))
+            values["name"] = " ".join(values["name"].split())[:80]
+            if values.get("lab"):
+                values["lab"] = " ".join(values["lab"].split())[:60]
+            _validate_unit_sample_date(values.get("sample_date"))
+            prev_joined = _joined_unit_names(conn, movement_id)
+            if "sort_order" not in values or values["sort_order"] is None:
+                values["sort_order"] = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM delivery_units WHERE movement_id = ?",
+                    (movement_id,),
+                ).fetchone()[0]
+            _attach_unit_document(conn, values.get("document_id"), m)
+            values["movement_id"] = movement_id
+            values["specs"] = json.dumps(specs, ensure_ascii=False)
+            values.update(_stamp())
+            _insert(conn, "delivery_units", values)
+            _sync_movement_transport(conn, movement_id, prev_joined)
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+@app.post("/api/movements/{movement_id}/units/from-transport")
+def seed_units_from_transport(movement_id: int):
+    """Create vessel/barge objects from the names already typed in the movement's Transport field."""
+    with db.session() as conn:
+        with _writing(conn):
+            m = _movement_or_404(conn, movement_id)
+            names = coa.split_transport_names(m.get("transport"))
+            if not names:
+                raise HTTPException(422, "Enter a vessel or barge name in Transport first (not TBN)")
+            existing = {
+                r["name"].strip().upper()
+                for r in conn.execute("SELECT name FROM delivery_units WHERE movement_id = ?", (movement_id,))
+                if r["name"]
+            }
+            to_add = [n for n in names if n.upper() not in existing]
+            if not to_add:
+                return movement_detail(conn, movement_id)
+
+            ds = domain.load(conn)
+            tank_bbl = sum(abs(domain.effective_bbl(l)) for l in ds.legs.get(movement_id, []))
+            deal_bbls = [domain.deal_bbl(d) for d in ds.deals.get(movement_id, []) if domain.deal_bbl(d) is not None]
+            total_bbl = tank_bbl if tank_bbl > 0 else (max(deal_bbls) if deal_bbls else None)
+            per_unit_bbl = round(total_bbl / len(to_add), 2) if (not existing and total_bbl and len(to_add) >= 1) else None
+
+            default_type = "VESSEL" if m["movement_type"] == "VESSEL" else "BARGE"
+            next_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM delivery_units WHERE movement_id = ?",
+                (movement_id,),
+            ).fetchone()[0]
+            prev_joined = _joined_unit_names(conn, movement_id)
+            for idx, nm in enumerate(to_add, start=1):
+                unit_type = "VESSEL" if re.search(r"\b(?:M/?T|M/?V)\b", nm, re.I) else default_type
+                _insert(conn, "delivery_units", {
+                    "movement_id": movement_id,
+                    "unit_type": unit_type,
+                    "name": nm[:80],
+                    "volume_bbl": per_unit_bbl,
+                    "specs": "[]",
+                    "sort_order": next_order + idx,
+                    **_stamp(),
+                })
+            _sync_movement_transport(conn, movement_id, prev_joined)
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+@app.put("/api/delivery-units/{unit_id}")
+def update_delivery_unit(unit_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    was = payload.pop("_was", None)
+    has_specs = "specs" in payload
+    raw_specs = payload.pop("specs", None)
+    specs_json = None
+    if has_specs:
+        try:
+            specs_json = json.dumps(coa.clean_specs(raw_specs or []), ensure_ascii=False)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+    values = clean("delivery_units", payload)
+    if "name" in values and values["name"] is not None:
+        values["name"] = " ".join(values["name"].split())[:80]
+    if "lab" in values and values["lab"] is not None:
+        values["lab"] = " ".join(values["lab"].split())[:60]
+    if "sample_date" in values:
+        _validate_unit_sample_date(values["sample_date"])
+
+    with db.session() as conn:
+        with _writing(conn):
+            row = _unit_or_404(conn, unit_id)
+            mid = row["movement_id"]
+            m = _movement_or_404(conn, mid)
+            _guard("delivery_units", row, values, was, m)
+            prev_joined = _joined_unit_names(conn, mid)
+            if "document_id" in values and values["document_id"] is not None:
+                _attach_unit_document(conn, values["document_id"], m)
+            if specs_json is not None:
+                values["specs"] = specs_json
+            values.update(_stamp())
+            _update(conn, "delivery_units", unit_id, values)
+            _sync_movement_transport(conn, mid, prev_joined)
+            _touch(conn, mid)
+        return movement_detail(conn, mid)
+
+
+@app.delete("/api/delivery-units/{unit_id}")
+def delete_delivery_unit(unit_id: int):
+    with db.session() as conn:
+        with _writing(conn):
+            row = _unit_or_404(conn, unit_id)
+            mid = row["movement_id"]
+            prev_joined = _joined_unit_names(conn, mid)
+            conn.execute("DELETE FROM delivery_units WHERE id = ?", (unit_id,))
+            _sync_movement_transport(conn, mid, prev_joined)
+            _touch(conn, mid)
+        return movement_detail(conn, mid)
+
+
+@app.post("/api/movements/{movement_id}/units/order")
+def order_delivery_units(movement_id: int, payload: dict = Body(...)):
+    try:
+        order = [int(x) for x in payload.get("order") or []]
+    except (TypeError, ValueError):
+        raise HTTPException(422, "'order', a list of unit ids, is required") from None
+    with db.session() as conn:
+        with _writing(conn):
+            _movement_or_404(conn, movement_id)
+            current = [r["id"] for r in conn.execute(
+                "SELECT id FROM delivery_units WHERE movement_id = ? ORDER BY sort_order, id", (movement_id,))]
+            if set(order) != set(current) or len(order) != len(current):
+                raise HTTPException(409, "The units on this movement have changed. Look again, then reorder.")
+            prev_joined = _joined_unit_names(conn, movement_id)
+            for position, uid in enumerate(order, start=1):
+                conn.execute("UPDATE delivery_units SET sort_order = ? WHERE id = ?", (position, uid))
+            _sync_movement_transport(conn, movement_id, prev_joined)
+            _touch(conn, movement_id)
+        return movement_detail(conn, movement_id)
+
+
+def _filter_unit_records(
+    records: list[dict],
+    q: str = "",
+    counterparty: str = "",
+    grade: str = "",
+    side: str = "",
+    unit_type: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    only_with_specs: bool = False,
+) -> tuple[list[dict], str]:
+    q_norm = q.strip().lower()
+    cp_norm = counterparty.strip().lower()
+    grade_norm = grade.strip().upper()
+    side_norm = side.strip().upper()
+    type_norm = unit_type.strip().upper()
+    d_from = date_from.strip()[:10]
+    d_to = date_to.strip()[:10]
+
+    out = []
+    for r in records:
+        if only_with_specs and not r.get("specs"):
+            continue
+        if cp_norm and not any(cp_norm in c.lower() for c in r.get("counterparties", [])) and cp_norm not in (r.get("description") or "").lower():
+            continue
+        if grade_norm and grade_norm not in [g.upper() for g in r.get("grades", [])]:
+            continue
+        if side_norm and side_norm not in [s.upper() for s in r.get("sides", [])]:
+            continue
+        if type_norm and r.get("unit_type", "").upper() != type_norm:
+            continue
+        eff = r.get("effective_date") or r.get("move_date") or ""
+        if d_from and eff < d_from:
+            continue
+        if d_to and eff > d_to:
+            continue
+        if q_norm:
+            hay = " ".join([
+                r.get("name") or "",
+                r.get("counterparty") or "",
+                r.get("move_code") or "",
+                r.get("trade_number") or "",
+                " ".join(r.get("term_stems") or []),
+                r.get("grade") or "",
+                r.get("location") or "",
+                r.get("description") or "",
+                r.get("lab") or "",
+                r.get("notes") or "",
+            ]).lower()
+            if not all(tok in hay for tok in q_norm.split()):
+                continue
+        out.append(r)
+
+    parts = []
+    if counterparty.strip():
+        parts.append(f"Counterparty: {counterparty.strip()}")
+    if grade_norm:
+        parts.append(f"Grade: {grade_norm}")
+    if side_norm:
+        parts.append(f"Side: {side_norm}")
+    if type_norm:
+        parts.append(f"Carrier: {type_norm}")
+    if d_from or d_to:
+        parts.append(f"Dates: {d_from or 'start'} to {d_to or 'latest'}")
+    if q.strip():
+        parts.append(f"Search: '{q.strip()}'")
+    return out, " · ".join(parts)
+
+
+@app.get("/api/delivery-units")
+def query_delivery_units(
+    q: str = "",
+    counterparty: str = "",
+    grade: str = "",
+    side: str = "",
+    unit_type: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    only_with_specs: bool = False,
+):
+    with db.session() as conn:
+        ds = domain.load(conn)
+    records = export_xlsx.domain_unit_records(ds)
+    filtered, label = _filter_unit_records(
+        records, q=q, counterparty=counterparty, grade=grade, side=side,
+        unit_type=unit_type, date_from=date_from, date_to=date_to, only_with_specs=only_with_specs,
+    )
+    filtered.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
+    return {
+        "units": filtered,
+        "summary": coa.composite_summary(filtered),
+        "filter_label": label,
+    }
+
+
+@app.get("/api/delivery-units/export")
+def export_delivery_units_xlsx(
+    q: str = "",
+    counterparty: str = "",
+    grade: str = "",
+    side: str = "",
+    unit_type: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    only_with_specs: bool = False,
+):
+    """Download an unlocked, analyst-ready Excel Cargo Quality Tracking Sheet for the matching vessels/barges."""
+    t = today()
+    with db.session() as conn:
+        ds = domain.load(conn)
+    records = export_xlsx.domain_unit_records(ds)
+    filtered, label = _filter_unit_records(
+        records, q=q, counterparty=counterparty, grade=grade, side=side,
+        unit_type=unit_type, date_from=date_from, date_to=date_to, only_with_specs=only_with_specs,
+    )
+    summary = coa.composite_summary(filtered)
+    xlsx_bytes = export_xlsx.build_quality_tracking_workbook(filtered, summary, filter_label=label)
+
+    slug_src = counterparty.strip() or q.strip() or grade.strip() or "All_Deliveries"
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", slug_src).strip("_")[:32] or "Deliveries"
+    filename = f"Quality_Tracking_{slug}_{t.isoformat()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # --------------------------------------------------------------------------- reading emails

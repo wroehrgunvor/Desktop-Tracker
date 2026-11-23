@@ -1,16 +1,18 @@
 """Read-only team snapshot: <CloudRoot>/Fuel Oil Schedule - Latest.xlsx (written atomically)."""
 from __future__ import annotations
 
+from io import BytesIO
+import json
 import os
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from . import config, db, domain
+from . import coa, config, db, domain
 from .constants import STAGE_LABELS
 
 EXPORT_NAME = "Fuel Oil Schedule - Latest.xlsx"
@@ -205,6 +207,10 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         for c in (3, 4, 5):
             ws.cell(r, c).number_format = NUM
 
+    # Vessel & Barge COAs
+    unit_records = domain_unit_records(ds)
+    _append_vessel_barge_sheet(wb, unit_records)
+
     # Documents
     ws = _sheet(wb, "Documents", ["Move Code", "Type", "Filename", "Path (relative to cloud root)", "Added"],
                 [13, 22, 40, 70, 18])
@@ -252,3 +258,351 @@ def write_snapshot(path: Path | None = None) -> Path:
             time.sleep(0.25 * (attempt + 1))
     config.update_state(last_export_at=datetime.now().isoformat(timespec="seconds"), last_export_error=None)
     return path
+
+
+# --------------------------------------------------------------------------- Cargo / Barge Quality Tracking Sheet
+
+QUALITY_SPEC_COLS = [
+    # (spec_key, header, width, number_format, group)
+    ("api", "API (°API)", 11, "0.00", "grav"),
+    ("sg", "SG (60/60°F)", 12, "0.0000", "grav"),
+    ("visc50", "Visc 50°C (cSt)", 14, "#,##0.0", "visc"),
+    ("visc100", "Visc 100°C (cSt)", 14, "#,##0.0", "visc"),
+    ("visc40", "Visc 40°C (cSt)", 13, "#,##0.0", "visc"),
+    ("sulfur", "Sulfur (wt%)", 12, "0.000", "sulf"),
+    ("carbon", "MCR (wt%)", 11, "0.00", "mcr"),
+    ("_metals_total", "Metals Total (ppm)", 16, "#,##0.0", "metals"),
+    ("vanadium", "V (ppm)", 10, "#,##0.0", "metals"),
+    ("nickel", "Ni (ppm)", 10, "#,##0.0", "metals"),
+    ("sodium", "Na (ppm)", 10, "#,##0.0", "metals"),
+    ("iron", "Fe (ppm)", 10, "#,##0.0", "metals"),
+    ("_alsi_eff", "Al+Si (ppm)", 12, "#,##0.0", "metals"),
+    ("aluminium", "Al (ppm)", 10, "#,##0.0", "metals"),
+    ("silicon", "Si (ppm)", 10, "#,##0.0", "metals"),
+    ("calcium", "Ca (ppm)", 10, "#,##0.0", "metals"),
+    ("zinc", "Zn (ppm)", 10, "#,##0.0", "metals"),
+    ("phosphorus", "P (ppm)", 10, "#,##0.0", "metals"),
+    ("ash", "Ash (wt%)", 11, "0.000", "other"),
+    ("asphaltenes", "Asphaltenes (wt%)", 15, "0.00", "other"),
+    ("sediment", "Sediment (wt%)", 13, "0.000", "other"),
+    ("water", "Water (vol%)", 12, "0.00", "other"),
+    ("bsw", "BS&W (vol%)", 12, "0.00", "other"),
+    ("flash", "Flash Point", 12, "0.0", "other"),
+    ("pour", "Pour Point", 11, "0.0", "other"),
+    ("density", "Density @ 15°C", 14, "#,##0.0", "other"),
+    ("h2s", "H2S (ppm)", 11, "0.00", "other"),
+    ("tan", "TAN (mg KOH/g)", 13, "0.00", "other"),
+    ("ccai", "CCAI", 10, "0.0", "other"),
+]
+
+
+def _cell_spec_val(raw):
+    """Numeric float when uncensored so Excel can chart/average it directly; preserved string when < or >."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if coa.is_censored(text):
+        return text
+    num = coa.spec_number(text)
+    return num if num is not None else text
+
+
+def domain_unit_records(ds: domain.Dataset) -> list[dict]:
+    """Flatten all delivery_units across movements with movement & commercial deal metadata."""
+    docs_by_id = {}
+    for d_list in ds.docs.values():
+        for d in d_list:
+            docs_by_id[d["id"]] = d
+    for d in ds.unassigned_docs:
+        docs_by_id[d["id"]] = d
+
+    records = []
+    for mid, m in ds.movements.items():
+        u_list = ds.units.get(mid, [])
+        if not u_list:
+            continue
+        m_deals = ds.deals.get(mid, [])
+        m_legs = ds.legs.get(mid, [])
+        tank_bbl = sum(abs(domain.effective_bbl(l)) for l in m_legs)
+        deal_bbls = [domain.deal_bbl(d) for d in m_deals if domain.deal_bbl(d) is not None]
+        fallback_bbl = tank_bbl if tank_bbl > 0 else (max(deal_bbls) if deal_bbls else None)
+
+        cps = list(dict.fromkeys(d["counterparty"] for d in m_deals if d.get("counterparty")))
+        sides = list(dict.fromkeys(d["side"] for d in m_deals if d.get("side") and d["side"] != "INTERNAL"))
+        if not sides and m_deals:
+            sides = [m_deals[0]["side"]]
+        grades = list(dict.fromkeys(d["grade"] for d in m_deals if d.get("grade")))
+        trades = list(dict.fromkeys(d["trade_number"] for d in m_deals if d.get("trade_number")))
+        stems = list(dict.fromkeys(d["term_stem"] for d in m_deals if d.get("term_stem")))
+
+        for u in u_list:
+            specs = json.loads(u.get("specs") or "[]") if isinstance(u.get("specs"), str) else list(u.get("specs") or [])
+            api_val, sg_val, api_src = coa.api_and_sg(specs)
+            mb = coa.metals_breakdown(specs)
+            doc = docs_by_id.get(u.get("document_id")) if u.get("document_id") else None
+            eff_vol = u["volume_bbl"] if u.get("volume_bbl") is not None else (
+                round(fallback_bbl / len(u_list), 2) if fallback_bbl is not None and len(u_list) == 1 else None
+            )
+            spec_map = {s["key"]: s["value"] for s in specs if isinstance(s, dict) and s.get("key")}
+            records.append({
+                "id": u["id"],
+                "movement_id": mid,
+                "move_code": m["move_code"],
+                "move_date": m["move_date"],
+                "stage": m["stage"],
+                "is_potential": bool(m["is_potential"]),
+                "movement_type": m["movement_type"],
+                "location": m["location"],
+                "description": m.get("description") or "",
+                "unit_type": u["unit_type"],
+                "name": u["name"],
+                "volume_bbl": u.get("volume_bbl"),
+                "effective_volume_bbl": eff_vol,
+                "sample_date": u.get("sample_date"),
+                "effective_date": u.get("sample_date") or m["move_date"],
+                "lab": u.get("lab"),
+                "document_id": u.get("document_id"),
+                "filename": doc["filename"] if doc else None,
+                "doc_type": doc["doc_type"] if doc else None,
+                "notes": u.get("notes"),
+                "sort_order": u.get("sort_order", 0),
+                "specs": specs,
+                "spec_map": spec_map,
+                "api": round(api_val, 2) if api_val is not None else None,
+                "sg": round(sg_val, 4) if sg_val is not None else None,
+                "api_source": api_src,
+                "alsi_effective": mb["alsi_effective"],
+                "metals_total": mb["metals_total"],
+                "counterparties": cps,
+                "counterparty": " / ".join(cps) if cps else "",
+                "sides": sides,
+                "side": "/".join(sides) if sides else "",
+                "grades": grades,
+                "grade": "/".join(grades) if grades else "",
+                "trade_numbers": trades,
+                "trade_number": " / ".join(trades) if trades else "",
+                "term_stems": stems,
+                "updated_at": u.get("updated_at"),
+                "updated_by": u.get("updated_by"),
+            })
+    return records
+
+
+def _unit_spec_cell(rec: dict, key: str):
+    if key == "api":
+        raw = rec["spec_map"].get("api")
+        return _cell_spec_val(raw) if raw is not None else rec.get("api")
+    if key == "sg":
+        raw = rec["spec_map"].get("sg")
+        return _cell_spec_val(raw) if raw is not None else rec.get("sg")
+    if key == "_alsi_eff":
+        raw = rec["spec_map"].get("alsi")
+        return _cell_spec_val(raw) if raw is not None else rec.get("alsi_effective")
+    if key == "_metals_total":
+        return rec.get("metals_total")
+    return _cell_spec_val(rec["spec_map"].get(key))
+
+
+def _append_vessel_barge_sheet(wb: Workbook, records: list[dict]) -> None:
+    fixed_headers = [
+        ("Move Date", 11), ("Sample Date", 11), ("Move Code", 13), ("Side", 8), ("Counterparty", 20),
+        ("Grade", 11), ("Carrier", 9), ("Vessel / Barge", 20), ("Volume (bbl)", 13),
+    ]
+    core_keys = [c for c in QUALITY_SPEC_COLS if c[0] in (
+        "api", "sg", "visc50", "visc100", "sulfur", "carbon", "_metals_total",
+        "vanadium", "nickel", "sodium", "iron", "_alsi_eff", "calcium", "zinc",
+        "ash", "asphaltenes", "sediment", "water", "flash", "pour", "h2s", "ccai",
+    )]
+    tail_headers = [("Location", 12), ("Trade #", 18), ("Lab", 12), ("COA File", 28), ("Notes", 34)]
+    headers = [h for h, _ in fixed_headers] + [h for _, h, _, _, _ in core_keys] + [h for h, _ in tail_headers]
+    widths = [w for _, w in fixed_headers] + [w for _, _, w, _, _ in core_keys] + [w for _, w in tail_headers]
+    ws = _sheet(wb, "Vessel & Barge COAs", headers, widths)
+    ordered = sorted(records, key=lambda r: (r["effective_date"], r["move_date"], r["movement_id"], r["sort_order"], r["id"]))
+    for rec in ordered:
+        vol = rec["volume_bbl"] if rec["volume_bbl"] is not None else rec["effective_volume_bbl"]
+        row = [
+            domain.parse_date(rec["move_date"]),
+            domain.parse_date(rec["sample_date"]) if rec.get("sample_date") else None,
+            rec["move_code"], rec["side"], rec["counterparty"], rec["grade"],
+            rec["unit_type"], rec["name"], vol,
+            *[_unit_spec_cell(rec, k) for k, _, _, _, _ in core_keys],
+            rec["location"], rec["trade_number"], rec.get("lab"), rec.get("filename"), rec.get("notes"),
+        ]
+        ws.append(row)
+        r_idx = ws.max_row
+        ws.cell(r_idx, 1).number_format = "dd-mmm-yy"
+        ws.cell(r_idx, 2).number_format = "dd-mmm-yy"
+        ws.cell(r_idx, 9).number_format = "#,##0"
+        for i, (_, _, _, fmt, _) in enumerate(core_keys):
+            cell = ws.cell(r_idx, 10 + i)
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = fmt
+    if ws.max_row >= 2:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
+
+
+def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_label: str = "") -> bytes:
+    """Standalone, unlocked Excel Quality Tracking Sheet for analysts (chronological, numeric, with summary stats)."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Quality Tracker"
+
+    # Include any custom specs present in these records alongside standard QUALITY_SPEC_COLS
+    known_keys = {k for k, _, _, _, _ in QUALITY_SPEC_COLS} | {"alsi"}
+    extra_specs: list[tuple[str, str]] = []
+    seen_extra: set[str] = set()
+    for rec in records:
+        for s in rec.get("specs") or []:
+            k = s.get("key")
+            if k and k not in known_keys and k not in seen_extra:
+                seen_extra.add(k)
+                u_str = f" ({s['unit']})" if s.get("unit") else ""
+                lbl = f"{s.get('label') or k}{u_str}"
+                extra_specs.append((k, lbl))
+
+    spec_cols = list(QUALITY_SPEC_COLS) + [(k, lbl, 14, "0.00", "custom") for k, lbl in extra_specs]
+    lead_cols = [
+        ("Move Date", 12), ("Sample Date", 12), ("Counterparty", 20), ("Vessel / Barge", 20),
+        ("Carrier", 9), ("Side", 8), ("Grade", 11), ("Volume (bbl)", 13),
+    ]
+    tail_cols = [
+        ("Location", 12), ("Trade #", 18), ("Move Code", 13), ("Stage", 11),
+        ("Lab", 12), ("COA File", 28), ("Notes", 36),
+    ]
+    headers = [h for h, _ in lead_cols] + [h for _, h, _, _, _ in spec_cols] + [h for h, _ in tail_cols]
+    widths = [w for _, w in lead_cols] + [w for _, _, w, _, _ in spec_cols] + [w for _, w in tail_cols]
+
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+
+    # Title banner (Rows 1-2)
+    title_fill = PatternFill("solid", fgColor="1E293B")
+    sub_fill = PatternFill("solid", fgColor="F1F5F9")
+    ws["A1"] = f"Cargo Quality Tracking Sheet{f' — {filter_label}' if filter_label else ''}"
+    ws["A1"].font = Font(bold=True, size=13, color="FFFFFF")
+    for c in range(1, min(len(headers) + 1, 18)):
+        ws.cell(1, c).fill = title_fill
+    vol_str = f"{summary.get('total_bbl', 0):,.0f} bbl" if summary.get("total_bbl") else "—"
+    ws["A2"] = (
+        f"Deliveries: {summary.get('count', len(records))}  |  With specs: {summary.get('with_specs', 0)}  |  "
+        f"Total volume: {vol_str}  |  Exported {datetime.now():%Y-%m-%d %H:%M} from HELM"
+    )
+    ws["A2"].font = Font(italic=True, size=10, color="334155")
+    for c in range(1, min(len(headers) + 1, 18)):
+        ws.cell(2, c).fill = sub_fill
+
+    # Summary block (Rows 4-6: Weighted/Mean Avg, Min, Max)
+    stats = summary.get("stats") or {}
+    metals_stat = summary.get("metals_total")
+    alsi_vals = [r["alsi_effective"] for r in records if r.get("alsi_effective") is not None]
+    sum_fill = PatternFill("solid", fgColor="EEF2FF")
+    thin_bottom = Border(bottom=Side(style="thin", color="CBD5E1"))
+
+    def stat_for(key: str, field: str):
+        if key == "_metals_total":
+            return metals_stat.get(field) if metals_stat else None
+        if key == "_alsi_eff":
+            st = stats.get("alsi")
+            if st:
+                return st.get(field)
+            if not alsi_vals:
+                return None
+            if field == "avg":
+                return round(sum(alsi_vals) / len(alsi_vals), 1)
+            return round(min(alsi_vals) if field == "min" else max(alsi_vals), 1)
+        st = stats.get(key)
+        return st.get(field) if st else None
+
+    for offset, (row_label, stat_key) in enumerate((
+        ("Weighted / Mean Avg", "avg"),
+        ("Minimum", "min"),
+        ("Maximum", "max"),
+    )):
+        r_num = 4 + offset
+        ws.cell(r_num, 3, row_label).font = Font(bold=(offset == 0), italic=(offset > 0), color="1E293B")
+        if offset == 0 and summary.get("total_bbl"):
+            c_vol = ws.cell(r_num, 8, summary["total_bbl"])
+            c_vol.number_format = "#,##0"
+            c_vol.font = Font(bold=True)
+        for i, (k, _, _, fmt, _) in enumerate(spec_cols):
+            val = stat_for(k, stat_key)
+            cell = ws.cell(r_num, len(lead_cols) + 1 + i, val)
+            if isinstance(val, (int, float)):
+                cell.number_format = fmt
+            if offset == 0:
+                cell.font = Font(bold=True)
+        for c in range(1, len(headers) + 1):
+            ws.cell(r_num, c).fill = sum_fill
+            if offset == 2:
+                ws.cell(r_num, c).border = thin_bottom
+
+    # Header row at Row 8 (distinct subtle group tints for API/SG, Visc, Sulfur, MCR, Metals)
+    group_fills = {
+        "lead": PatternFill("solid", fgColor="E2E8F0"),
+        "grav": PatternFill("solid", fgColor="DBEAFE"),
+        "visc": PatternFill("solid", fgColor="E0F2FE"),
+        "sulf": PatternFill("solid", fgColor="FEF3C7"),
+        "mcr": PatternFill("solid", fgColor="FCE7F3"),
+        "metals": PatternFill("solid", fgColor="EDE9FE"),
+        "other": PatternFill("solid", fgColor="F1F5F9"),
+        "custom": PatternFill("solid", fgColor="F1F5F9"),
+        "tail": PatternFill("solid", fgColor="E2E8F0"),
+    }
+    header_row = 8
+    header_border = Border(top=Side(style="medium", color="64748B"), bottom=Side(style="medium", color="64748B"))
+    for idx, text in enumerate(headers, start=1):
+        cell = ws.cell(header_row, idx, text)
+        cell.font = Font(bold=True, color="0F172A")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.border = header_border
+        if idx <= len(lead_cols):
+            grp = "lead"
+        elif idx <= len(lead_cols) + len(spec_cols):
+            grp = spec_cols[idx - len(lead_cols) - 1][4]
+        else:
+            grp = "tail"
+        cell.fill = group_fills.get(grp, group_fills["other"])
+    ws.row_dimensions[header_row].height = 26
+    ws.freeze_panes = "E9"
+
+    # Data rows (chronological oldest -> newest so turnaround charts plot naturally over time)
+    ordered = sorted(records, key=lambda r: (r["effective_date"], r["move_date"], r["movement_id"], r["sort_order"], r["id"]))
+    for rec in ordered:
+        vol = rec["volume_bbl"] if rec["volume_bbl"] is not None else rec["effective_volume_bbl"]
+        row_vals = [
+            domain.parse_date(rec["move_date"]),
+            domain.parse_date(rec["sample_date"]) if rec.get("sample_date") else None,
+            rec["counterparty"],
+            rec["name"],
+            rec["unit_type"],
+            rec["side"],
+            rec["grade"],
+            vol,
+            *[_unit_spec_cell(rec, k) for k, _, _, _, _ in spec_cols],
+            rec["location"],
+            rec["trade_number"],
+            rec["move_code"],
+            STAGE_LABELS.get(rec["stage"], rec["stage"]),
+            rec.get("lab"),
+            rec.get("filename"),
+            rec.get("notes"),
+        ]
+        ws.append(row_vals)
+        r_idx = ws.max_row
+        ws.cell(r_idx, 1).number_format = "dd-mmm-yy"
+        ws.cell(r_idx, 2).number_format = "dd-mmm-yy"
+        ws.cell(r_idx, 8).number_format = "#,##0"
+        for i, (_, _, _, fmt, _) in enumerate(spec_cols):
+            c = ws.cell(r_idx, len(lead_cols) + 1 + i)
+            if isinstance(c.value, (int, float)):
+                c.number_format = fmt
+
+    last_row = max(ws.max_row, header_row)
+    ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_row}"
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+

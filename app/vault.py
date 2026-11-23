@@ -4,15 +4,19 @@ from __future__ import annotations
 import email
 import email.policy
 import hashlib
+import logging
 import os
 import re
 import shutil
 import subprocess
+import time
 import warnings
 from pathlib import Path
 
 from . import config
 from .constants import FINAL_REPORT, INSPECTOR_UPDATE, LINKAGE_RE, T4_RE, TRADE_RE
+
+log = logging.getLogger("tracker.vault")
 
 UNASSIGNED = "_Unassigned"
 INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -102,17 +106,26 @@ def place_file(src: Path, rel_folder: str, filename: str) -> str:
 
 
 def relocate(rel_path: str, rel_folder: str) -> str:
+    root = cloud_root().resolve()
     current = abs_path(rel_path)
-    if current.parent == (cloud_root() / rel_folder).resolve():
+    folder = (root / rel_folder).resolve()
+    if current.parent == folder or not current.exists():
         return rel_path
-    if not current.exists():
-        return rel_path
-    folder = cloud_root() / rel_folder
     folder.mkdir(parents=True, exist_ok=True)
     target = unique_target(folder, current.name)
-    shutil.move(str(current), str(target))
-    _remove_empty_parents(current.parent)
-    return target.relative_to(cloud_root()).as_posix()
+    for attempt in range(3):
+        try:
+            # Use atomic os.replace rather than shutil.move: on Windows, when a PDF/email is open in
+            # Acrobat/Outlook or scanned by OneDrive, shutil.move falls back to copying a duplicate file
+            # into `target` and then failing on os.unlink(src) with WinError 32.
+            os.replace(current, target)
+            _remove_empty_parents(current.parent)
+            return target.relative_to(root).as_posix()
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.08 * (attempt + 1))
+    log.info("Document %s is open in another process; keeping at current vault path", rel_path)
+    return rel_path
 
 
 def remove_file(rel_path: str) -> None:
@@ -120,9 +133,17 @@ def remove_file(rel_path: str) -> None:
         p = abs_path(rel_path)
     except ValueError:
         return
-    if p.exists():
-        p.unlink()
-        _remove_empty_parents(p.parent)
+    if not p.exists():
+        return
+    for attempt in range(3):
+        try:
+            p.unlink()
+            _remove_empty_parents(p.parent)
+            return
+        except PermissionError:
+            if attempt < 2:
+                time.sleep(0.08 * (attempt + 1))
+    log.warning("Could not delete %s from disk (file is open in another process)", rel_path)
 
 
 def _remove_empty_parents(folder: Path) -> None:

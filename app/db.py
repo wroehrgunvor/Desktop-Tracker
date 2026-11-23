@@ -28,7 +28,9 @@ log = logging.getLogger("tracker.db")
 # 11: term_contracts gains side, counterparty, grade, incoterm, nullable monthly_qty, tolerance_pct, start_month,
 #     end_month, archived and notes; term_months stores per-month volume overrides; deal_legs gains term_month
 #     (which month's quota a lifting counts toward when it differs from move_date).
-SCHEMA_VERSION = 11
+# 12: delivery_units (per-delivery vessel and barge objects with optional COA document link and cargo quality specs).
+#     Additive empty table: created automatically on startup with no table-rebuild step.
+SCHEMA_VERSION = 12
 _active_path: Path | None = None
 
 
@@ -153,6 +155,27 @@ CREATE TABLE IF NOT EXISTS coas (
     updated_by TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_coas_tank ON coas (tank_id, sample_date);
+
+-- Per-delivery vessel and barge objects, carrying parcel volume and cargo quality specs (from a COA/COQ file or typed).
+-- document_id is nullable (specs may be entered manually before/without a PDF) and not UNIQUE (one combined inspector
+-- report can cover a 2-barge tow). Deleting a document nulls document_id while preserving verified specs.
+CREATE TABLE IF NOT EXISTS delivery_units (
+    id INTEGER PRIMARY KEY,
+    movement_id INTEGER NOT NULL REFERENCES movements(id) ON DELETE CASCADE,
+    unit_type TEXT NOT NULL DEFAULT 'BARGE' CHECK (unit_type IN ('VESSEL', 'BARGE')),
+    name TEXT NOT NULL,
+    volume_bbl REAL,
+    sample_date TEXT,
+    lab TEXT,
+    document_id INTEGER,
+    specs TEXT NOT NULL DEFAULT '[]',
+    notes TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_delivery_units_movement ON delivery_units (movement_id, sort_order, id);
 
 -- What the desk added in Settings to the drop-down lists (app/lists.py). The built-in entries are in constants.py.
 CREATE TABLE IF NOT EXISTS list_entries (

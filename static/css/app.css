@@ -353,6 +353,32 @@ td.tank.actual { font-weight: 700; }
 
 .leg-card { border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px 7px; margin-bottom: 6px; background: #fbfcfd; }
 .leg-card:last-of-type { margin-bottom: 0; }
+
+/* Per-delivery Vessel & Barge COA cards inside the Movement panel */
+.unit-card { border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px 7px; margin-bottom: 6px; background: #fbfcfd; transition: border-color .1s, background .1s; }
+.unit-card:last-of-type { margin-bottom: 0; }
+.unit-card.over { border-color: var(--accent); background: var(--accent-soft); }
+.unit-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.unit-head .spacer { flex: 1 1 auto; }
+.unit-badge {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px;
+  font-size: 10.5px; font-weight: 700; letter-spacing: .3px; text-transform: uppercase;
+}
+.unit-badge.unit-barge { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
+.unit-badge.unit-vessel { background: #ede9fe; color: #5b21b6; border: 1px solid #ddd6fe; }
+.unit-name { font-size: 13.5px; color: var(--text); }
+.unit-vol { font-size: 12.5px; font-weight: 600; color: #334155; font-variant-numeric: tabular-nums; }
+.unit-specs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; cursor: pointer; }
+.unit-empty { margin-top: 4px; }
+.unit-notes { margin-top: 4px; font-style: italic; }
+.spec-chip.metals-sum { background: #f5f3ff; border-color: #ddd6fe; color: #4c1d95; }
+.unit-composite {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px;
+  margin-top: 7px; padding: 6px 9px; border-radius: 6px;
+  background: #f0f9ff; border: 1px solid #bae6fd; font-size: 12.5px;
+}
+.unit-comp-title { font-weight: 700; color: #0c4a6e; margin-right: 2px; }
+.unit-drop-empty { text-align: left; }
 .leg-title { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 .leg-summary { font-weight: 700; font-size: 13.5px; flex: 1; }
 .leg-bbl { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 12.5px; margin-right: 4px; }

@@ -6,6 +6,7 @@ import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass, incotermTip } from './colorkey.js';
 import { isConflict, resolveConflict, withWas, isRemote, openDocumentHere } from './share.js';
 import { wireReorder } from './reorder.js';
+import { unitCoaDialog, specChips } from './coas.js';
 
 const drawerEl = () => document.getElementById('drawer');
 let current = null;
@@ -112,9 +113,10 @@ export function isDrawerOpen() {
 
 /** The record a PUT edits, as this window last saw it (sent along so HELM can spot a clash). */
 function editedRecord(path) {
-  const [, kind, id] = /^\/(movements|deals|tank-legs)\/(\d+)$/.exec(path) || [];
+  const [, kind, id] = /^\/(movements|deals|tank-legs|delivery-units)\/(\d+)$/.exec(path) || [];
   if (!kind || !current) return null;
   if (kind === 'movements') return current.id === Number(id) ? current : null;
+  if (kind === 'delivery-units') return (current.delivery_units || []).find((x) => x.id === Number(id)) || null;
   return (kind === 'deals' ? current.deals : current.tank_legs).find((x) => x.id === Number(id)) || null;
 }
 
@@ -198,6 +200,7 @@ function render() {
   el.replaceChildren(...[renderHead(), staleBy ? staleNote() : null, h('div', { class: 'drawer-body' },
     renderWarnings(),
     renderFields(),
+    renderDeliveryUnits(),
     renderDeals(),
     renderTankLegs(),
     renderChecklist(),
@@ -376,6 +379,216 @@ function dealSentence(d) {
   return [verb, what, who, inco].filter(Boolean).join(' ');
 }
 
+function movementQtyBbl(m, deal = null) {
+  const actualLegs = (m.tank_legs || []).filter((l) => l.actual_bbl != null);
+  if (actualLegs.length) return Math.abs(actualLegs.reduce((s, l) => s + l.actual_bbl, 0));
+  if (deal?.bbl_equiv != null && deal.bbl_equiv > 0) return deal.bbl_equiv;
+  const effTotal = Math.abs((m.tank_legs || []).reduce((s, l) => s + l.effective_bbl, 0));
+  return effTotal > 0 ? effTotal : null;
+}
+
+function sendUnitToAdjust(m, source, deal = null) {
+  const qtyBbl = source.volume_bbl ?? source.total_bbl ?? movementQtyBbl(m, deal);
+  document.dispatchEvent(new CustomEvent('open-adjust', {
+    detail: {
+      api: source.api,
+      sg: source.sg,
+      visc: source.visc ?? source.visc50 ?? null,
+      qtyBbl,
+      qty: deal?.contract_qty ?? null,
+      unit: deal?.contract_unit ?? null,
+      label: `${m.move_code} · ${source.name || 'Composite'}`,
+    },
+  }));
+}
+
+async function uploadCoaForUnit(m, files, targetUnit = null) {
+  if (!files.length) return;
+  for (const f of files) {
+    try {
+      const r = await upload([f], {
+        movementId: m.id,
+        docType: /\bcoq\b|quality/i.test(f.name) ? 'COQ' : 'COA',
+      });
+      const res = r.results[0];
+      if (!res) continue;
+      if (state.drawerId === m.id) await openDrawer(m.id);
+      refreshBoardSoon();
+      const updated = await unitCoaDialog({
+        movement: current || m,
+        unit: targetUnit,
+        documentId: res.document_id,
+      });
+      if (updated && state.drawerId === m.id) {
+        current = updated;
+        render();
+      }
+    } catch (err) {
+      toast(`${f.name}: ${err.message}`, { kind: 'error' });
+    }
+  }
+}
+
+function renderDeliveryUnits() {
+  const m = current;
+  const units = m.delivery_units || [];
+  const cands = m.transport_unit_candidates || [];
+  const isMarine = m.movement_type === 'VESSEL' || m.movement_type === 'BARGE';
+  const defaultCarrier = m.movement_type === 'VESSEL' ? 'VESSEL' : 'BARGE';
+  const addLabel = defaultCarrier === 'VESSEL' ? '+ Add vessel' : '+ Add barge';
+  const primaryCp = (m.deals || []).find((d) => d.counterparty)?.counterparty || '';
+
+  const sectionPicker = h('input', {
+    type: 'file', multiple: true, class: 'hidden', accept: '.pdf,.msg,.eml,.xlsx,.xls,.csv,.txt',
+    onchange: (e) => { const files = [...e.target.files]; e.target.value = ''; uploadCoaForUnit(m, files, null); },
+  });
+
+  const openEditor = async (unit = null, extra = {}) => {
+    const updated = await unitCoaDialog({ movement: m, unit, ...extra });
+    if (updated && state.drawerId === m.id) {
+      current = updated;
+      render();
+    }
+  };
+
+  const cards = units.map((u) => {
+    const unitPicker = h('input', {
+      type: 'file', class: 'hidden', accept: '.pdf,.msg,.eml,.xlsx,.xls,.csv,.txt',
+      onchange: (e) => { const files = [...e.target.files]; e.target.value = ''; uploadCoaForUnit(m, files, u); },
+    });
+    const hasSpecs = (u.specs || []).length > 0;
+    const card = h('div', { class: 'unit-card', dataset: { id: u.id } },
+      unitPicker,
+      h('div', { class: 'unit-head' },
+        units.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to reorder vessels / barges' }, '⋮⋮') : null,
+        h('span', { class: `unit-badge unit-${u.unit_type.toLowerCase()}` }, u.unit_type),
+        h('b', { class: 'unit-name' }, u.name),
+        u.volume_bbl != null ? h('span', { class: 'unit-vol num' }, `${fmtNum(u.volume_bbl)} bbl`) : null,
+        u.sample_date ? h('span', { class: 'small muted' }, `sampled ${fmtDate(u.sample_date)}`) : null,
+        u.lab ? h('span', { class: 'small muted' }, `· ${u.lab}`) : null,
+        h('span', { class: 'spacer' }),
+        h('button', {
+          class: `btn xs ${hasSpecs ? '' : 'primary'}`,
+          title: 'Enter or edit API, viscosity, sulfur, MCR, metals and other specs',
+          onclick: () => openEditor(u),
+        }, hasSpecs ? 'Edit specs' : '+ Enter specs'),
+        u.document_id
+          ? h('button', {
+              class: 'btn xs',
+              title: `Open ${u.filename || 'linked COA'}`,
+              onclick: () => openDoc(u.document_id),
+            }, 'Open COA')
+          : h('button', {
+              class: 'btn xs',
+              title: 'Attach & read a COA / COQ PDF or email onto this vessel / barge',
+              onclick: () => unitPicker.click(),
+            }, 'Read PDF…'),
+        (u.api != null || u.visc != null)
+          ? h('button', {
+              class: 'btn xs',
+              title: 'Send API / SG / Viscosity and volume to the Adjustments calculator',
+              onclick: () => sendUnitToAdjust(m, u, m.deals?.[0] || null),
+            }, 'Adjust →')
+          : null,
+        h('button', {
+          class: 'btn xs danger',
+          title: `Remove ${u.name} from this movement`,
+          onclick: async () => {
+            if (await confirmDialog(`Remove ${u.unit_type.toLowerCase()} ${u.name}${hasSpecs ? ' and its entered COA specs' : ''}?`, { okLabel: 'Remove', danger: true })) {
+              save(`/delivery-units/${u.id}`, undefined, 'DELETE');
+            }
+          },
+        }, '✕')),
+      hasSpecs
+        ? h('div', { class: 'unit-specs', title: 'Click to view or edit full COA specs', onclick: () => openEditor(u) },
+            specChips(u.specs, 8),
+            u.metals_total != null
+              ? h('span', { class: 'spec-chip metals-sum', title: 'Sum of measured metals (V, Ni, Na, Fe, Al+Si, Ca, Zn, P) in mg/kg (ppm)' },
+                  h('span', { class: 'k' }, 'Metals Σ'), ' ', h('b', {}, fmtNum(u.metals_total, 1)), ' ppm')
+              : null)
+        : h('div', { class: 'unit-empty small muted' },
+            'No specs recorded yet — click ', h('b', {}, '+ Enter specs'), ' to type figures, or drop a COA PDF onto this card.'),
+      u.notes ? h('div', { class: 'unit-notes small muted' }, u.notes) : null);
+    wireDrop(card, (files) => uploadCoaForUnit(m, files, u));
+    return card;
+  });
+
+  const comp = m.unit_composite;
+  const compBar = (units.length >= 2 && comp && comp.with_specs >= 1)
+    ? h('div', { class: 'unit-composite' },
+        h('span', { class: 'unit-comp-title' },
+          `Composite (${comp.with_specs}/${comp.count}${comp.total_bbl ? ` · ${fmtNum(comp.total_bbl)} bbl` : ''}):`),
+        comp.api != null ? h('span', { class: 'spec-chip' }, h('span', { class: 'k' }, 'API'), ' ', h('b', {}, comp.api.toFixed(2))) : null,
+        comp.sg != null ? h('span', { class: 'spec-chip' }, h('span', { class: 'k' }, 'SG'), ' ', h('b', {}, comp.sg.toFixed(4))) : null,
+        comp.visc50 != null ? h('span', { class: 'spec-chip' }, h('span', { class: 'k' }, 'Visc 50°C'), ' ', h('b', {}, fmtNum(comp.visc50, 1)), ' cSt') : null,
+        comp.sulfur != null ? h('span', { class: 'spec-chip' }, h('span', { class: 'k' }, 'S'), ' ', h('b', {}, comp.sulfur.toFixed(3)), ' wt%') : null,
+        comp.carbon != null ? h('span', { class: 'spec-chip' }, h('span', { class: 'k' }, 'MCR'), ' ', h('b', {}, comp.carbon.toFixed(2)), ' wt%') : null,
+        comp.metals_total ? h('span', { class: 'spec-chip metals-sum' }, h('span', { class: 'k' }, 'Metals Σ'), ' ', h('b', {}, fmtNum(comp.metals_total.avg, 1)), ' ppm') : null,
+        (comp.api != null || comp.visc50 != null)
+          ? h('button', {
+              class: 'btn xs',
+              style: { marginLeft: 'auto' },
+              title: 'Send composite API / SG / Viscosity and total volume to Adjustments',
+              onclick: () => sendUnitToAdjust(m, { ...comp, name: `Composite (${comp.with_specs})` }, m.deals?.[0] || null),
+            }, 'Adjust composite →')
+          : null)
+    : null;
+
+  let emptyEl = null;
+  if (!units.length) {
+    if (isMarine) {
+      emptyEl = h('div', { class: 'dropzone compact unit-drop-empty', onclick: () => sectionPicker.click() },
+        h('span', {},
+          h('b', {}, 'Drop a COA / COQ file here'),
+          ` to add a ${defaultCarrier.toLowerCase()} & read its specs — or use `,
+          h('b', {}, addLabel),
+          ' above to enter specs manually',
+          cands.length ? ` (or seed ${cands.join(' / ')} from Transport)` : '',
+          '.'));
+      wireDrop(emptyEl, (files) => uploadCoaForUnit(m, files, null));
+    } else {
+      emptyEl = h('div', { class: 'muted small' }, 'Add a vessel or barge object above if you need to track parcel COA quality on this movement.');
+    }
+  }
+
+  const content = h('div', { class: 'content' }, sectionPicker, units.length ? cards : emptyEl, compBar);
+  if (units.length > 1) {
+    wireReorder(content, {
+      item: '.unit-card',
+      handle: '.leg-grip',
+      order: (ids) => save(`/movements/${m.id}/units/order`, { order: ids.map(Number) }, 'POST'),
+    });
+  }
+
+  return h('div', { class: 'section' },
+    h('header', {},
+      `Vessels & barges (${units.length})`,
+      units.length ? h('span', { class: 'small muted' }, 'cargo COA specs · synced with Transport') : null,
+      h('div', { class: 'right' },
+        cands.length
+          ? h('button', {
+              class: 'btn xs primary',
+              title: `Create ${cands.length > 1 ? 'units' : 'a unit'} from the Transport field (${cands.join(', ')})`,
+              onclick: () => save(`/movements/${m.id}/units/from-transport`, {}, 'POST'),
+            }, `+ From Transport (${cands.join(', ')})`)
+          : null,
+        primaryCp
+          ? h('button', {
+              class: 'linkbtn small',
+              title: `Open the Cargo Quality Tracker filtered to ${primaryCp}`,
+              onclick: () => document.dispatchEvent(new CustomEvent('open-coa-tracker', { detail: { counterparty: primaryCp } })),
+            }, `${primaryCp} quality log →`)
+          : null,
+        units.length
+          ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new vessel or barge', onclick: () => sectionPicker.click() }, 'Read COA file…')
+          : null,
+        h('button', {
+          class: `btn xs ${!units.length && !cands.length && isMarine ? 'primary' : ''}`,
+          onclick: () => openEditor(null, { defaultType: defaultCarrier }),
+        }, addLabel))),
+    content);
+}
+
 function renderDeals() {
   const m = current;
   const meta = state.meta;
@@ -386,6 +599,10 @@ function renderDeals() {
     const unitWord = { KB: 'kb', MT: 'mt', CARS: 'car' }[d.contract_unit];
     const isMt = d.contract_unit === 'MT';
     const offers = m.coa_api || [];
+    const unitOffers = m.unit_coa_api || [];
+    const adjSource = (m.unit_composite && (m.unit_composite.api != null || m.unit_composite.visc50 != null))
+      ? { ...m.unit_composite, name: `Composite (${m.unit_composite.with_specs})` }
+      : (m.delivery_units || []).find((u) => u.api != null || u.visc != null) || null;
     const sliderBox = (f, label, what) => h('label', {
       class: 'check-label',
       title: `${what}. The board shows a tag on the leg, and once it has moved the To Do tab asks for the adjustment to be worked out (Adjustments tab).`,
@@ -440,7 +657,21 @@ function renderDeals() {
           h('label', {}, 'Price adjustment'),
           h('div', { class: 'leg-checks' },
             sliderBox('api_slider', 'API slider', 'This deal has an API (gravity) price adjustment'),
-            sliderBox('visc_slider', 'Viscosity slider', 'This deal has a viscosity price adjustment'))),
+            sliderBox('visc_slider', 'Viscosity slider', 'This deal has a viscosity price adjustment'),
+            (d.api_slider || d.visc_slider) && adjSource
+              ? h('button', {
+                  class: 'btn xs',
+                  title: `Open the Adjustments calculator pre-filled with ${adjSource.name}'s COA figures`,
+                  onclick: () => sendUnitToAdjust(m, adjSource, d),
+                }, 'Work out slider →')
+              : null)),
+        isMt && unitOffers.length ? h('div', { class: 'f' },
+          h('label', {}, 'API on vessel / barge COA'),
+          h('div', { class: 'coa-api' }, unitOffers.map((c) => h('button', {
+            class: `btn xs ${d.api_gravity === c.api ? 'primary' : ''}`,
+            title: `${c.label}, sampled ${fmtDate(c.sample_date, true)}${c.from !== 'API' ? ` (${c.from})` : ''}. Click to use ${c.api} °API for this leg.`,
+            onclick: () => save(`/deals/${d.id}`, { api_gravity: c.api }),
+          }, `${c.label} · ${c.api}`)))) : null,
         isMt && offers.length ? h('div', { class: 'f' },
           h('label', {}, 'API on the tank\'s latest COA'),
           h('div', { class: 'coa-api' }, offers.map((c) => h('button', {
@@ -661,7 +892,32 @@ function renderDocuments() {
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
       class: 'btn xs', title: 'Take it off this movement; it then waits on the To Do tab to be linked',
-      onclick: async () => { await put(`/documents/${d.id}`, { movement_id: null }); await openDrawer(m.id); refreshBoardSoon(); },
+      onclick: async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          await put(`/documents/${d.id}`, { movement_id: null });
+          await openDrawer(m.id);
+          refreshBoardSoon();
+          toast(`Unlinked ${d.filename}`, {
+            action: {
+              label: 'Undo',
+              run: async () => {
+                try {
+                  await put(`/documents/${d.id}`, { movement_id: m.id });
+                  if (state.drawerId === m.id) await openDrawer(m.id);
+                  refreshBoardSoon();
+                } catch (err) {
+                  toast(err.message, { kind: 'error' });
+                }
+              },
+            },
+          });
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, { kind: 'error' });
+        }
+      },
     }, 'Unlink'))));
   return h('div', { class: 'section' },
     h('header', {}, `Documents (${m.documents.length})`,

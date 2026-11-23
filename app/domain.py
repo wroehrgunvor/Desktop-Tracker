@@ -57,6 +57,7 @@ class Dataset:
     terms: dict[str, dict] = field(default_factory=dict)  # term contracts, by contract # (term_stem)
     term_months: dict[tuple[str, str], dict] = field(default_factory=dict)  # per-month overrides, by (term_stem, YYYY-MM)
     done: dict[tuple[int, str], dict] = field(default_factory=dict)  # To Do lines ticked off by hand, by (movement, line)
+    units: dict[int, list[dict]] = field(default_factory=dict)  # per-delivery vessels & barges, by movement_id
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -71,15 +72,22 @@ def load(conn) -> Dataset:
     def rows(sql):
         return [dict(r) for r in conn.execute(sql)]
 
-    deals, legs, docs = defaultdict(list), defaultdict(list), defaultdict(list)
+    deals, legs, docs, units = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list)
     # Legs dragged into place keep that order; the rest follow automatically, buys before sells.
     for d in rows(f"SELECT * FROM deal_legs ORDER BY sort_order IS NULL, sort_order, {DEAL_AUTO_ORDER}"):
         deals[d["movement_id"]].append(d)
     for t in rows("SELECT * FROM tank_legs ORDER BY id"):
         legs[t["movement_id"]].append(t)
+    try:
+        unit_rows = rows("SELECT * FROM delivery_units ORDER BY sort_order, id")
+    except sqlite3.OperationalError:
+        unit_rows = []
+    for u in unit_rows:
+        units[u["movement_id"]].append(u)
     unassigned = []
-    # A certificate filed on the COAs tab belongs to a tank, so it is not waiting to be linked to a movement.
+    # A certificate filed on the COAs tab or against a delivery vessel/barge is already filed, not waiting.
     filed_coas = {r["document_id"] for r in rows("SELECT document_id FROM coas")}
+    filed_coas.update(u["document_id"] for u in unit_rows if u.get("document_id") is not None)
     for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
         if d["movement_id"] is not None:
             docs[d["movement_id"]].append(d)
@@ -105,6 +113,7 @@ def load(conn) -> Dataset:
         terms=terms,
         term_months=term_months,
         done=done,
+        units=units,
         tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
         movements=movements,
         deals=deals,
@@ -782,6 +791,9 @@ def movement_summary(ds: Dataset, m: dict, warnings: list[dict]) -> dict:
     docs = ds.docs.get(m["id"], [])
     s["doc_count"] = len(docs)
     s["doc_types"] = sorted({d["doc_type"] for d in docs})
+    units = ds.units.get(m["id"], [])
+    s["unit_count"] = len(units)
+    s["unit_coa_count"] = sum(1 for u in units if u.get("specs") and u["specs"] != "[]")
     s["warnings"] = warnings
     return s
 

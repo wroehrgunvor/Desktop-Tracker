@@ -227,11 +227,25 @@ class TrackerSmokeTest(unittest.TestCase):
             r = c.post("/api/documents/upload", data={"movement_id": str(m["id"])},
                        files=[("files", ("COQ 200-3.pdf", pdf, "application/pdf"))]).json()
             self.assertEqual(r["results"][0]["status"], "added")
+            coq_id = r["results"][0]["document_id"]
             rel = r["results"][0]["rel_path"]
+            coq_path = Path(os.environ["FOT_CLOUD_ROOT"]) / rel
             self.assertFalse(Path(rel).is_absolute())
-            self.assertTrue((Path(os.environ["FOT_CLOUD_ROOT"]) / rel).exists())
+            self.assertTrue(coq_path.exists())
             r = c.post("/api/documents/upload", files=[("files", ("copy.pdf", pdf, "application/pdf"))]).json()
             self.assertEqual(r["results"][0]["status"], "duplicate")
+
+            # Unlinking a report while it is open in a PDF viewer / locked by OneDrive on Windows still succeeds
+            # without creating stray duplicate copies in _Unassigned.
+            with open(coq_path, "rb"):
+                unlinked = c.put(f"/api/documents/{coq_id}", json={"movement_id": None})
+                self.assertEqual(unlinked.status_code, 200, unlinked.text)
+                self.assertIsNone(unlinked.json()["movement_id"])
+            unassigned_files = list((Path(os.environ["FOT_CLOUD_ROOT"]) / "Documents" / "_Unassigned").glob("COQ 200-3*"))
+            self.assertLessEqual(len(unassigned_files), 1)
+            relinked = c.put(f"/api/documents/{coq_id}", json={"movement_id": m["id"]})
+            self.assertEqual(relinked.status_code, 200, relinked.text)
+            self.assertEqual(relinked.json()["movement_id"], m["id"])
 
             eml = (b"Subject: BOL for KME-GUN-FUELOIL-114-PTO\r\nContent-Type: text/plain\r\n\r\n"
                    b"Please find attached, linkage 048845FUO\r\n")

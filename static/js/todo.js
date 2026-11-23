@@ -339,7 +339,9 @@ function renderDocs() {
     return h('div', { class: 'match-card' },
       h('div', { class: 'doc-row', style: { borderTop: 0 } },
         h('select', {
-          onchange: async (e) => { await put(`/documents/${d.id}`, { doc_type: e.target.value }); },
+          onchange: async (e) => {
+            try { await put(`/documents/${d.id}`, { doc_type: e.target.value }); } catch (err) { toast(err.message, { kind: 'error' }); }
+          },
         }, options(state.meta.doc_types, d.doc_type)),
         h('span', { class: 'fname', title: d.rel_path }, d.filename),
         canRead(d.filename)
@@ -350,7 +352,7 @@ function renderDocs() {
           class: 'btn xs danger', title: 'Delete file from vault',
           onclick: async () => {
             if (!(await confirmDialog(`Delete ${d.filename} from the document vault?`, { okLabel: 'Delete', danger: true }))) return;
-            await del(`/documents/${d.id}`); await refreshAll();
+            try { await del(`/documents/${d.id}`); await refreshAll(); } catch (err) { toast(err.message, { kind: 'error' }); }
           },
         }, '×')),
       h('div', { class: 'doc-row', style: { borderTop: 0 } },

@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
-from .constants import INSPECTORS
+from .constants import API_MAX, API_MIN, INSPECTORS, api_from_sg, sg_from_api
 from .domain import effective_bbl, parse_date
 
 MAX_SPECS = 60
@@ -62,6 +62,65 @@ SPECS = {
 }
 CATALOG = [{"key": k, "label": label, "unit": unit} for k, (label, unit, _) in SPECS.items()]
 _LABEL_TO_KEY = {label.lower(): k for k, (label, _, _) in SPECS.items()}
+_ALIASES = {
+    "api": "api",
+    "api grav": "api",
+    "sg": "sg",
+    "sp gr": "sg",
+    "sp. gr.": "sg",
+    "specific gravity 60/60": "sg",
+    "dens": "density",
+    "visc 50": "visc50",
+    "visc 50c": "visc50",
+    "visc 50°c": "visc50",
+    "visc @ 50c": "visc50",
+    "visc @ 50°c": "visc50",
+    "viscosity 50c": "visc50",
+    "viscosity 50°c": "visc50",
+    "viscosity @ 50c": "visc50",
+    "visc 40": "visc40",
+    "visc 40c": "visc40",
+    "visc 40°c": "visc40",
+    "visc @ 40c": "visc40",
+    "visc 100": "visc100",
+    "visc 100c": "visc100",
+    "visc 100°c": "visc100",
+    "visc @ 100c": "visc100",
+    "visc @ 100°c": "visc100",
+    "viscosity 100c": "visc100",
+    "viscosity 100°c": "visc100",
+    "s": "sulfur",
+    "sulphur": "sulfur",
+    "flash": "flash",
+    "pour": "pour",
+    "bs&w": "bsw",
+    "bsw": "bsw",
+    "sed": "sediment",
+    "mcr": "carbon",
+    "ccr": "carbon",
+    "micro carbon": "carbon",
+    "micro carbon residue": "carbon",
+    "conradson carbon": "carbon",
+    "conradson carbon residue": "carbon",
+    "carbon residue (mcr)": "carbon",
+    "asph": "asphaltenes",
+    "asphaltene": "asphaltenes",
+    "v": "vanadium",
+    "na": "sodium",
+    "al+si": "alsi",
+    "al + si": "alsi",
+    "cat fines": "alsi",
+    "aluminum + silicon": "alsi",
+    "al": "aluminium",
+    "aluminum": "aluminium",
+    "si": "silicon",
+    "ca": "calcium",
+    "zn": "zinc",
+    "p": "phosphorus",
+    "ni": "nickel",
+    "fe": "iron",
+    "tan": "tan",
+}
 
 # How each spec is named on a certificate, most specific first (H2S before sulfur, BS&W before water...).
 _NAMES = [
@@ -78,7 +137,7 @@ _NAMES = [
     ("sediment", r"\bsediment\b|\bTS[PEA]\b"),
     ("water", r"\bwater\b"),
     ("ash", r"\bash\b"),
-    ("carbon", r"carbon\s+residue|\bMCR\b|\bCCR\b|\bconradson\b"),
+    ("carbon", r"carbon\s+residue|\bMCR\b|\bCCR\b|\bconradson\b|\bmicro\s+carbon\b|\bramsbottom\b"),
     ("asphaltenes", r"\basphaltenes?\b"),
     ("vanadium", r"\bvanadium\b"),
     ("sodium", r"\bsodium\b"),
@@ -321,6 +380,299 @@ def propose(filename: str, text: str, tank_ids: list[str], today: date, sent=Non
     }
 
 
+_UNIT_LABEL_RE = re.compile(
+    r"\b(?P<kind>vessel\s*/\s*barge|barge\s*/\s*vessel|barge|vessel|ship)\s*"
+    r"(?:name|id|no\.?|number)?\s*[:\-]\s*(?P<name>[^\n\r;|]{2,50})",
+    re.I,
+)
+_UNIT_STOP_RE = re.compile(
+    r"\s{2,}|\b(?:shore\s*tank|tank\b|terminal\b|product\b|grade\b|sample\b|report\b|date\b|job\b|client\b|location\b).*$",
+    re.I,
+)
+_KNOWN_CARRIER_RE = re.compile(
+    r"\b("
+    r"(?:KIRBY|BLESSEY|INGRAM|HIGMAN|GENESIS|ENTERPRISE|SAVAGE|MORAN|VANE|OSG|CROWLEY|BUFFALO|ACBL|ARTCO|"
+    r"FMT|WEB|CBC|GON|STC|HTCO|MM|SCF)\s*[\-]?\s*[A-Z0-9]{2,10}"
+    r"|(?:M/?T|M/?V)\.?\s+[A-Z][A-Z0-9 \-]{2,26}"
+    r")\b",
+    re.I,
+)
+_VOL_BBL_RE = re.compile(
+    r"\b(?:parcel|cargo|barge|vessel|net|gov|gsv|tcv|loaded|discharged|quantity|volume)\b[^\n\r\d]{0,30}"
+    r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{4,7}(?:\.\d+)?)\s*(?:bbls?|barrels?)\b",
+    re.I,
+)
+
+
+def split_transport_names(transport: str | None) -> list[str]:
+    """Distinct carrier names written in a movement's Transport field (e.g. 'KIRBY 28150 / KIRBY 28152')."""
+    if not transport:
+        return []
+    parts = re.split(r"\s*(?:/|&|,|;|\+|\band\b|\n)\s*", str(transport), flags=re.I)
+    out, seen = [], set()
+    for p in parts:
+        clean = " ".join(p.split()).strip(" -·")
+        if not clean or clean.upper() in ("TBN", "TBD", "N/A", "NONE", "TBA"):
+            continue
+        key = clean.upper()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
+def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str, ...] = ()) -> dict:
+    """Best-effort vessel/barge name, type ('VESSEL' or 'BARGE'), and parcel volume (bbl) from a COA."""
+    head = text[:8000]
+    unit_name = None
+    unit_type = None
+
+    # 1. Explicit "Barge: ..." or "Vessel: ..." label in the certificate header
+    m = _UNIT_LABEL_RE.search(head)
+    if m:
+        raw_kind = m.group("kind").upper()
+        cand = _UNIT_STOP_RE.sub("", m.group("name")).strip(" :.-,\t")
+        if cand and cand.upper() not in ("N/A", "NONE", "SHORE TANK", "TBN"):
+            unit_name = " ".join(cand.split())[:60]
+            if "/" not in raw_kind:
+                unit_type = "VESSEL" if "VESSEL" in raw_kind or "SHIP" in raw_kind else "BARGE"
+
+    # 2. Known unit names (from the open movement or HELM's history) in filename or text
+    if not unit_name and known_units:
+        for where in (filename, head):
+            up = where.upper()
+            hits = [u for u in known_units if u and len(u) >= 3 and re.search(r"(?<![A-Z0-9])" + re.escape(u.upper()) + r"(?![A-Z0-9])", up)]
+            if len(hits) == 1:
+                unit_name = hits[0]
+                break
+
+    # 3. Recognisable barge / vessel naming patterns in filename or header
+    if not unit_name:
+        for where in (Path_stem(filename), head):
+            cm = _KNOWN_CARRIER_RE.search(where)
+            if cm:
+                unit_name = " ".join(cm.group(1).split()).upper()
+                break
+
+    if not unit_type:
+        probe = f"{unit_name or ''} {filename} {head[:2500]}"
+        if re.search(r"\b(?:M/?T|M/?V)\b|\bvessel\b|\bship\b", probe, re.I) and not re.search(r"\bbarge\b", unit_name or "", re.I):
+            unit_type = "VESSEL"
+        else:
+            unit_type = "BARGE"
+
+    vol_bbl = None
+    vm = _VOL_BBL_RE.search(head)
+    if vm:
+        try:
+            v = float(vm.group(1).replace(",", ""))
+            if 100 <= v <= 2_500_000:
+                vol_bbl = round(v, 2)
+        except ValueError:
+            pass
+
+    return {"unit_name": unit_name, "unit_type": unit_type, "volume_bbl": vol_bbl}
+
+
+def Path_stem(filename: str) -> str:
+    base = (filename or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    dot = base.rfind(".")
+    return re.sub(r"[_\-]+", " ", base[:dot] if dot > 0 else base)
+
+
+def propose_unit(filename: str, text: str, tank_ids: list[str], today: date,
+                 sent=None, sender: str = "", known_units: list[str] | tuple[str, ...] = ()) -> dict:
+    """Everything read from a COA/COQ for a vessel, barge, or tank."""
+    base = propose(filename, text, tank_ids, today, sent=sent, sender=sender)
+    base.update(find_unit_info(filename, text, known_units=known_units))
+    return base
+
+
+# --------------------------------------------------------------------------- numeric helpers & composites
+
+def spec_number(value) -> float | None:
+    """Numeric value of a COA spec string (stripping leading < / > / ≤ / ≥ and commas), or None."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    cleaned = raw.lstrip("<>≤≥ ").replace(",", "")
+    try:
+        num = float(cleaned)
+    except ValueError:
+        return None
+    return num
+
+
+def is_censored(value) -> bool:
+    return bool(value is not None and re.match(r"^\s*[<>≤≥]", str(value)))
+
+
+def api_and_sg(specs: list[dict]) -> tuple[float | None, float | None, str | None]:
+    """(api, sg, api_source) worked out from a unit's specs list (using API directly, or deriving from SG)."""
+    by_key = {s.get("key"): s.get("value") for s in (specs or []) if isinstance(s, dict)}
+    api = spec_number(by_key.get("api"))
+    sg = spec_number(by_key.get("sg"))
+    source = None
+    if api is not None and -5 <= api <= 70:
+        source = "API"
+        if sg is None or not (0.6 <= sg <= 1.3):
+            sg = round(sg_from_api(api), 6) if API_MIN <= api <= API_MAX else round(141.5 / (api + 131.5), 6)
+    elif sg is not None and 0.6 < sg < 1.3:
+        api = round(api_from_sg(sg), 2)
+        source = "SG"
+    else:
+        api = None
+        if sg is not None and not (0.6 <= sg <= 1.3):
+            sg = None
+    return api, sg, source
+
+
+def metals_breakdown(specs: list[dict]) -> dict:
+    """Individual metals, effective Al+Si (without double-counting Al and Si), and total measured metals (ppm)."""
+    by_key = {s.get("key"): spec_number(s.get("value")) for s in (specs or []) if isinstance(s, dict)}
+    alsi = by_key.get("alsi")
+    al = by_key.get("aluminium")
+    si = by_key.get("silicon")
+    eff_alsi = alsi if alsi is not None else ((al or 0.0) + (si or 0.0) if (al is not None or si is not None) else None)
+    parts = [
+        by_key.get("vanadium"),
+        by_key.get("nickel"),
+        by_key.get("sodium"),
+        by_key.get("iron"),
+        by_key.get("calcium"),
+        by_key.get("zinc"),
+        by_key.get("phosphorus"),
+        eff_alsi,
+    ]
+    present = [v for v in parts if v is not None]
+    return {
+        "alsi_effective": round(eff_alsi, 2) if eff_alsi is not None else None,
+        "metals_total": round(sum(present), 2) if present else None,
+    }
+
+
+def composite_summary(units: list[dict]) -> dict:
+    """Volume-weighted (or equal-weighted when volumes are absent) quality summary across 1+ delivery units."""
+    total_bbl = 0.0
+    vol_count = 0
+    with_specs = 0
+    for u in units:
+        specs = u.get("specs") or []
+        if specs:
+            with_specs += 1
+        vol = u.get("effective_volume_bbl") if u.get("effective_volume_bbl") is not None else u.get("volume_bbl")
+        if vol is not None and vol > 0:
+            total_bbl += float(vol)
+            vol_count += 1
+
+    # Gather per-unit weights: use volume when ALL units contributing to a spec have positive volume, else equal weight
+    def unit_vol(u) -> float | None:
+        v = u.get("effective_volume_bbl") if u.get("effective_volume_bbl") is not None else u.get("volume_bbl")
+        return float(v) if (v is not None and v > 0) else None
+
+    # SG/API blend by volume via SG
+    sg_pairs = []
+    for u in units:
+        api, sg, _ = api_and_sg(u.get("specs") or [])
+        if sg is not None:
+            sg_pairs.append((sg, api, unit_vol(u)))
+
+    comp_api = None
+    comp_sg = None
+    if sg_pairs:
+        use_vol = all(w is not None for _, _, w in sg_pairs)
+        weights = [w if use_vol else 1.0 for _, _, w in sg_pairs]
+        w_sum = sum(weights) or 1.0
+        comp_sg = sum(sg * w for (sg, _, _), w in zip(sg_pairs, weights)) / w_sum
+        comp_api = round(api_from_sg(comp_sg), 2)
+        comp_sg = round(comp_sg, 4)
+
+    # All numeric specs
+    buckets: dict[str, list[tuple[float, float | None, str, str]]] = {}
+    for u in units:
+        w = unit_vol(u)
+        for s in (u.get("specs") or []):
+            num = spec_number(s.get("value"))
+            if num is None:
+                continue
+            key = s["key"]
+            buckets.setdefault(key, []).append((num, w, s.get("label") or key, s.get("unit") or ""))
+
+    stats: dict[str, dict] = {}
+    order = {k: i for i, k in enumerate(SPECS)}
+    for key in sorted(buckets.keys(), key=lambda k: (order.get(k, 999), k)):
+        items = buckets[key]
+        vals = [v for v, _, _, _ in items]
+        use_vol = all(w is not None for _, w, _, _ in items)
+        weights = [w if use_vol else 1.0 for _, w, _, _ in items]
+        w_sum = sum(weights) or 1.0
+        avg = sum(v * w for v, w in zip(vals, weights)) / w_sum
+        if key == "api" and comp_api is not None:
+            avg = comp_api
+        elif key == "sg" and comp_sg is not None:
+            avg = comp_sg
+        label = SPECS[key][0] if key in SPECS else items[0][2]
+        unit = items[0][3] or (SPECS[key][1] if key in SPECS else "")
+        dp = 4 if key == "sg" else (3 if key == "sulfur" else (1 if key in ("visc50", "visc40", "visc100", "visc", "density", "vanadium", "nickel", "sodium", "iron", "alsi", "aluminium", "silicon", "calcium", "zinc", "phosphorus", "ccai") else 2))
+        stats[key] = {
+            "key": key,
+            "label": label,
+            "unit": unit,
+            "avg": round(avg, dp),
+            "min": round(min(vals), dp),
+            "max": round(max(vals), dp),
+            "count": len(vals),
+            "weighted": use_vol,
+        }
+
+    # Ensure derived API appears in stats if units only gave SG (or vice versa)
+    if comp_api is not None and "api" not in stats:
+        apis = [api for _, api, _ in sg_pairs if api is not None]
+        stats["api"] = {
+            "key": "api", "label": SPECS["api"][0], "unit": "°API",
+            "avg": round(comp_api, 2),
+            "min": round(min(apis), 2) if apis else round(comp_api, 2),
+            "max": round(max(apis), 2) if apis else round(comp_api, 2),
+            "count": len(sg_pairs),
+            "weighted": all(w is not None for _, _, w in sg_pairs),
+        }
+
+    # Metals total stats
+    metal_totals = []
+    for u in units:
+        mb = metals_breakdown(u.get("specs") or [])
+        if mb["metals_total"] is not None:
+            metal_totals.append((mb["metals_total"], unit_vol(u)))
+    metals_stat = None
+    if metal_totals:
+        vals = [v for v, _ in metal_totals]
+        use_vol = all(w is not None for _, w in metal_totals)
+        weights = [w if use_vol else 1.0 for _, w in metal_totals]
+        w_sum = sum(weights) or 1.0
+        metals_stat = {
+            "avg": round(sum(v * w for v, w in zip(vals, weights)) / w_sum, 1),
+            "min": round(min(vals), 1),
+            "max": round(max(vals), 1),
+            "count": len(vals),
+        }
+
+    return {
+        "count": len(units),
+        "with_specs": with_specs,
+        "total_bbl": round(total_bbl, 2),
+        "vol_count": vol_count,
+        "api": round(comp_api, 2) if comp_api is not None else None,
+        "sg": comp_sg,
+        "visc50": stats.get("visc50", {}).get("avg"),
+        "sulfur": stats.get("sulfur", {}).get("avg"),
+        "carbon": stats.get("carbon", {}).get("avg"),
+        "metals_total": metals_stat,
+        "stats": stats,
+    }
+
+
 # --------------------------------------------------------------------------- saving, and how current it is
 
 def clean_specs(raw) -> list[dict]:
@@ -340,12 +692,19 @@ def clean_specs(raw) -> list[dict]:
             raise ValueError(f"Name the spec that has the value {value}")
         if not value:
             raise ValueError(f"Enter a value for {label}, or remove the row")
-        key = item.get("key") if item.get("key") in SPECS and SPECS[item["key"]][0].lower() == label.lower() else None
-        key = key or _LABEL_TO_KEY.get(label.lower()) or "x_" + re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+        low = label.lower()
+        key = item.get("key") if item.get("key") in SPECS and SPECS[item["key"]][0].lower() == low else None
+        key = key or _LABEL_TO_KEY.get(low) or _ALIASES.get(low) or "x_" + re.sub(r"[^a-z0-9]+", "_", low).strip("_")
         if key in seen:
-            raise ValueError(f"{label} is listed twice")
+            raise ValueError(f"{SPECS[key][0] if key in SPECS else label} is listed twice")
         seen.add(key)
-        out.append({"key": key, "label": SPECS[key][0] if key in SPECS else label, "value": value, "unit": unit})
+        default_unit = SPECS[key][1] if key in SPECS else ""
+        out.append({
+            "key": key,
+            "label": SPECS[key][0] if key in SPECS else label,
+            "value": value,
+            "unit": unit or default_unit,
+        })
     if len(out) > MAX_SPECS:
         raise ValueError(f"At most {MAX_SPECS} specs per certificate")
     order = {k: i for i, k in enumerate(SPECS)}

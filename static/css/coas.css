@@ -1,17 +1,100 @@
-/* COAs tab: compact drop bar, striped/bordered tank spec matrix, and scannable certificate list. */
+/* COAs tab: Shore Tank Spec Matrix + Vessel & Barge Cargo Quality Tracker */
 
 #view-coas .panel { flex: 0 0 auto; }
 #view-coas .nowrap { white-space: nowrap; }
+
+.coa-mode-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 2px 2px 4px; flex: 0 0 auto;
+}
+.coa-mode-bar .spacer { flex: 1 1 auto; }
+.coa-seg {
+  display: inline-flex; background: #e2e8f0; border-radius: 7px; padding: 2px; gap: 2px;
+}
+.coa-seg-btn {
+  border: 0; background: transparent; color: #334155; font-weight: 600; font-size: 13px;
+  padding: 5px 12px; border-radius: 5px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+}
+.coa-seg-btn:hover { color: #0f172a; }
+.coa-seg-btn.active {
+  background: #fff; color: var(--accent); box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
+}
+.coa-seg-btn .seg-count {
+  font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 10px;
+  background: rgba(15, 23, 42, .08); color: inherit; font-variant-numeric: tabular-nums;
+}
+.coa-seg-btn.active .seg-count { background: var(--accent-soft); color: var(--accent); }
+.coa-wait-pill { cursor: pointer; border: 0; }
+
+.coa-view-stack { display: flex; flex-direction: column; gap: 8px; }
 
 .coa-drop {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 6px 12px; text-align: left; background: var(--panel); flex: 0 0 auto;
 }
-.coa-drop-text { font-size: 13px; color: var(--text); }
+.coa-drop-text { font-size: 13px; color: var(--text); cursor: pointer; }
+.coa-unit-drop { cursor: default; }
+.coa-unit-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.export-xlsx-btn { font-weight: 600; border-color: #93c5fd; background: #eff6ff; color: #1d4ed8; }
+.export-xlsx-btn:hover { background: #dbeafe; }
+
 /* A file dragged anywhere over the tab lights the dropzone: the whole tab takes it. */
 #view-coas.over .coa-drop { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 
-/* ---- tank specs: one column per tank, one row per spec */
+/* ---- Vessel & Barge filter bar & summary strip */
+.coa-filter-panel { padding: 7px 10px; }
+.coa-filter-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.coa-filter-row .coa-search { flex: 1 1 240px; min-width: 190px; }
+.coa-filter-row select { width: auto; min-width: 118px; }
+.coa-date-range { display: inline-flex; align-items: center; gap: 4px; }
+.coa-date-range input[type="date"] { width: 128px; }
+
+.coa-summary-strip {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px;
+}
+@media (max-width: 1350px) {
+  .coa-summary-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.coa-stat-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px 10px; display: flex; flex-direction: column; gap: 1px;
+}
+.coa-stat-card.primary { border-top: 3px solid var(--accent); }
+.coa-stat-card.metals { border-top: 3px solid #7c3aed; }
+.coa-stat-card .st-lbl { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .3px; }
+.coa-stat-card .st-val { font-size: 16px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.coa-stat-card .st-unit { font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.coa-stat-card .st-sub {
+  font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.coa-stat-card .st-empty { font-size: 14px; padding: 3px 0; }
+
+/* ---- Vessel & Barge quality tracking table */
+.coa-table-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding-right: 10px;
+}
+table.coa-quality-table { width: 100%; min-width: 1180px; }
+table.coa-quality-table th, table.coa-quality-table td { vertical-align: middle; padding: 5px 7px; }
+table.coa-quality-table td.num { font-variant-numeric: tabular-nums; }
+table.coa-quality-table td.bold-val { font-weight: 600; color: #0f172a; }
+table.coa-quality-table td.metals-col { font-weight: 600; color: #5b21b6; background: rgba(237, 233, 254, .32); }
+table.coa-quality-table th.grp-grav { background: #eff6ff; }
+table.coa-quality-table th.grp-visc { background: #f0f9ff; }
+table.coa-quality-table th.grp-sulf { background: #fffbeb; }
+table.coa-quality-table th.grp-mcr { background: #fdf2f8; }
+table.coa-quality-table th.grp-met { background: #f5f3ff; }
+table.coa-quality-table tbody tr { cursor: pointer; }
+.coa-cp-cell { max-width: 220px; }
+.coa-cp-line { display: flex; align-items: center; gap: 5px; overflow: hidden; }
+.coa-cp-btn { font-weight: 600; color: var(--text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coa-cp-btn:hover { color: var(--accent); text-decoration: underline; }
+.coa-other-pills { display: inline-flex; gap: 3px; flex-wrap: nowrap; align-items: center; }
+
+/* ---- Shore tank specs: one column per tank, one row per spec */
 #view-coas .scroll { overflow-x: auto; }
 table.coa-matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; table-layout: fixed; min-width: 980px; }
 table.coa-matrix th, table.coa-matrix td { padding: 4px 9px; border-bottom: 1px solid var(--line-soft); }
@@ -51,7 +134,7 @@ table.coa-matrix tbody tr:last-child th, table.coa-matrix tbody tr:last-child td
 
 /* ---- files with no specs yet, and the full list */
 .coa-waiting { padding: 4px 10px 6px; }
-.coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 46%; }
+.coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 42%; }
 .coa-waiting .doc-row .btn.primary { margin-left: auto; }
 .coa-current { margin-left: 3px; }
 table.coa-list td { vertical-align: middle; }
@@ -66,11 +149,19 @@ table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; w
 .spec-chip .k { color: var(--muted); font-size: 11px; }
 .spec-chip.more { background: transparent; border-style: dashed; color: var(--muted); }
 
-/* ---- the review dialog */
-.coa-dialog .coa-file-line { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-.coa-dialog .coa-file-line .fname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---- the review dialogs */
+.coa-dialog .coa-file-line {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 10px; padding: 6px 9px; border-radius: 6px; background: #f8fafc; border: 1px solid var(--line-soft);
+}
+.coa-dialog .coa-file-line .spacer { flex: 1 1 auto; }
+.coa-dialog .coa-file-line .fname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }
 .coa-dialog .form-grid { margin-bottom: 14px; }
 .coa-dialog textarea { width: 100%; }
+.unit-move-banner {
+  padding: 5px 8px; border-radius: 5px; background: #f1f5f9; border: 1px solid var(--line);
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+}
 table.coa-specs td:nth-child(2) { width: 130px; }
 table.coa-specs td:nth-child(3) { width: 120px; }
 table.coa-specs td:last-child { width: 34px; text-align: right; }

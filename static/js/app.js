@@ -8,8 +8,8 @@ import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
 import { initTodo, showTodo } from './todo.js';
 import { initTerms, showTerms, focusTerm } from './terms.js';
-import { initCoas, showCoas } from './coas.js';
-import { initAdjust } from './adjust.js';
+import { initCoas, showCoas, focusCoaTracker } from './coas.js';
+import { initAdjust, applyToAdjust } from './adjust.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
@@ -182,6 +182,8 @@ async function boot() {
   document.addEventListener('keydown', onKey);
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
   document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
+  document.addEventListener('open-adjust', (e) => { setView('adjust'); applyToAdjust(e.detail); });
+  document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });
   document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
   // Dropping a file outside a dropzone must not navigate the app window away.
   window.addEventListener('dragover', (e) => e.preventDefault());
