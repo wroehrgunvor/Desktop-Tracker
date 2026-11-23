@@ -6,7 +6,7 @@ import { get, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
 import { h, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
-import { openDoc, wireDrop } from './drawer.js';
+import { openDoc, copyDoc, wireDrop } from './drawer.js';
 import { apiFromSg, sgFromApi } from './convert.js';
 
 const root = () => document.getElementById('view-coas');
@@ -195,6 +195,7 @@ function renderTanks() {
         h('span', { class: 'coa-tank-name' }, t.id, h('span', { class: `grade-tag grade-${t.grade}` }, t.grade)),
         c ? h('span', { class: 'coa-actions' },
           h('button', { class: 'btn xs primary', title: c.filename, onclick: () => openDoc(c.document_id) }, 'Open'),
+          h('button', { class: 'btn xs', title: `Copy ${c.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(c.document_id, c.filename) }, 'Copy'),
           h('button', { class: 'btn xs', onclick: () => coaDialog(c.document_id) }, 'Edit')) : null),
       c
         ? [
@@ -260,6 +261,7 @@ function renderWaiting() {
         h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'File to Tank'),
         h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Vessel / Barge'),
         h('button', { class: 'btn xs', onclick: () => openDoc(d.id) }, 'Open'),
+        h('button', { class: 'btn xs', title: `Copy ${d.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(d.id, d.filename) }, 'Copy'),
         d.movement_id ? null : h('button', { class: 'btn xs danger', title: 'Delete this file from the document vault', onclick: () => discard(d) }, '×'));
     })));
 }
@@ -311,6 +313,7 @@ function renderList() {
             h('td', { class: 'small nowrap' }, fmtDate(c.created_at.slice(0, 10)), c.updated_by ? h('span', { class: 'muted' }, ` · ${c.updated_by}`) : null),
             h('td', { class: 'nowrap' },
               h('button', { class: 'btn xs primary', onclick: stop(() => openDoc(c.document_id)) }, 'Open'), ' ',
+              h('button', { class: 'btn xs', title: `Copy ${c.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: stop(() => copyDoc(c.document_id, c.filename)) }, 'Copy'), ' ',
               h('button', { class: 'btn xs danger', title: 'Remove this certificate', onclick: stop(() => removeTankCoa(c)) }, '×'))))))
       : h('div', { class: 'empty' }, 'Nothing here yet.'));
 }
@@ -689,11 +692,18 @@ function renderUnitsResults() {
                 h('td', { class: 'coa-file nowrap' },
                   r.lab ? h('div', { class: 'small' }, h('b', {}, r.lab)) : null,
                   r.document_id
-                    ? h('button', {
-                        class: 'linkbtn small',
-                        title: r.filename || 'Open COA file',
-                        onclick: stop(() => openDoc(r.document_id)),
-                      }, 'Open COA')
+                    ? h('div', { class: 'coa-file-links' },
+                        h('button', {
+                          class: 'linkbtn small',
+                          title: r.filename || 'Open COA file',
+                          onclick: stop(() => openDoc(r.document_id)),
+                        }, 'Open'),
+                        h('span', { class: 'small muted' }, ' · '),
+                        h('button', {
+                          class: 'linkbtn small',
+                          title: `Copy ${r.filename || 'COA file'} to clipboard — press Ctrl+V in Outlook to attach`,
+                          onclick: stop(() => copyDoc(r.document_id, r.filename)),
+                        }, 'Copy'))
                     : h('span', { class: 'small muted' }, 'manual')),
                 h('td', { class: 'nowrap' },
                   (r.api != null || viscNum != null)
@@ -852,6 +862,7 @@ export async function coaDialog(documentId) {
       h('div', { class: 'coa-file-line' },
         h('span', { class: 'fname', title: r.document.filename }, r.document.filename),
         h('button', { class: 'btn xs primary', title: 'Open the certificate to compare', onclick: () => openDoc(r.document.id) }, 'Open'),
+        h('button', { class: 'btn xs', title: `Copy ${r.document.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(r.document.id, r.document.filename) }, 'Copy'),
         !was ? h('button', {
           class: 'btn xs',
           style: { marginLeft: 'auto' },
@@ -1220,6 +1231,7 @@ export async function unitCoaDialog({
           h('span', { class: 'chip' }, 'COA File'),
           h('span', { class: 'fname', title: activeFilename || '' }, activeFilename || `Document #${activeDocId}`),
           h('button', { class: 'btn xs primary', type: 'button', onclick: () => openDoc(activeDocId) }, 'Open'),
+          h('button', { class: 'btn xs', type: 'button', title: 'Copy file to clipboard — press Ctrl+V in Outlook to attach', onclick: () => copyDoc(activeDocId, activeFilename) }, 'Copy'),
           readInfo?.specs?.length
             ? h('button', {
                 class: 'btn xs', type: 'button',

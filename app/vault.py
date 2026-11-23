@@ -1,6 +1,8 @@
 """Document vault in <CloudRoot>/Documents. Only paths relative to the cloud root are stored."""
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import email
 import email.policy
 import hashlib
@@ -8,7 +10,9 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -167,6 +171,114 @@ def open_native(rel_path: str) -> None:
 def reveal(rel_path: str) -> None:
     p = abs_path(rel_path)
     subprocess.Popen(["explorer", "/select,", str(p)])
+
+
+def _build_dropfiles_bytes(paths: list[Path]) -> bytes:
+    """Build a Windows CF_HDROP DROPFILES payload (UTF-16LE, double-null terminated)."""
+    header = struct.pack("<Iiiii", 20, 0, 0, 0, 1)  # pFiles=20, pt=(0,0), fNC=0, fWide=1 (Unicode)
+    encoded = b"\x00\x00".join(str(p.resolve()).encode("utf-16le") for p in paths) + b"\x00\x00\x00\x00"
+    return header + encoded
+
+
+def _win32_set_clipboard_files(paths: list[Path]) -> None:
+    """Place file path(s) onto the Windows clipboard as CF_HDROP + Preferred DropEffect (Copy),
+    matching Explorer Ctrl+C so Ctrl+V attaches the file directly in Outlook."""
+    if sys.platform != "win32":
+        raise OSError("Windows file clipboard is only supported on Windows")
+
+    CF_HDROP = 15
+    GMEM_MOVEABLE = 0x0002
+    GMEM_ZEROINIT = 0x0040
+    DROPEFFECT_COPY = 1
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+
+    def alloc_global(payload: bytes) -> wintypes.HGLOBAL:
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+        if not hmem:
+            raise ctypes.WinError(ctypes.get_last_error())
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            err = ctypes.get_last_error()
+            kernel32.GlobalFree(hmem)
+            raise ctypes.WinError(err)
+        try:
+            ctypes.memmove(ptr, payload, len(payload))
+        finally:
+            kernel32.GlobalUnlock(hmem)
+        return hmem
+
+    drop_bytes = _build_dropfiles_bytes(paths)
+    effect_bytes = struct.pack("<I", DROPEFFECT_COPY)
+
+    opened = False
+    for attempt in range(8):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.025 * (attempt + 1))
+    if not opened:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    try:
+        if not user32.EmptyClipboard():
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        h_drop = alloc_global(drop_bytes)
+        if not user32.SetClipboardData(CF_HDROP, h_drop):
+            err = ctypes.get_last_error()
+            kernel32.GlobalFree(h_drop)
+            raise ctypes.WinError(err)
+
+        cf_effect = user32.RegisterClipboardFormatW("Preferred DropEffect")
+        if cf_effect:
+            h_eff = alloc_global(effect_bytes)
+            if not user32.SetClipboardData(cf_effect, h_eff):
+                kernel32.GlobalFree(h_eff)
+    finally:
+        user32.CloseClipboard()
+
+
+_clipboard_writer = _win32_set_clipboard_files
+
+
+def copy_file_to_clipboard(rel_path: str, filename: str | None = None) -> Path:
+    """Copy a vault file onto the host PC's Windows clipboard so Ctrl+V pastes it into Outlook."""
+    p = abs_path(rel_path)
+    if not p.is_file():
+        raise FileNotFoundError("The file is not on the host PC (OneDrive may not have downloaded it yet)")
+    target = p
+    if filename:
+        wanted = sanitize(filename)
+        if wanted and p.name != wanted:
+            clip_dir = staging_dir() / "clipboard"
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            staged = clip_dir / wanted
+            shutil.copy2(p, staged)
+            target = staged
+    _clipboard_writer([target])
+    return target
 
 
 # --------------------------------------------------------------------------- text & matching

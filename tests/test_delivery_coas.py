@@ -660,6 +660,78 @@ Naphthalene mg/kg 4785
             self.assertIsNone(saved_unlinked["movement_id"])
             self.assertIsNone(saved_unlinked["move_code"])
 
+    def test_6_copy_coa_pdf_to_windows_clipboard_for_outlook(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest import mock
+        from app import vault
+
+        captured: list[list[Path]] = []
+        with mock.patch.object(vault, "_clipboard_writer", side_effect=lambda paths: captured.append(list(paths))):
+            with self.TestClient(self.app) as c:
+                m = c.post("/api/movements", json={
+                    "move_date": "2026-11-15",
+                    "movement_type": "BARGE",
+                    "location": "BOSTCO",
+                    "description": "Clipboard COA test",
+                }).json()
+                pdf_bytes = b"%PDF-1.4\n%Mock COA PDF\n%%EOF\n"
+                up1 = c.post(
+                    "/api/documents/upload",
+                    data={"movement_id": str(m["id"]), "doc_type": "COA"},
+                    files=[("files", ("COA_KIRBY_27771.pdf", pdf_bytes, "application/pdf"))],
+                ).json()["results"][0]
+                doc_id = up1["document_id"]
+
+                # Copy endpoint succeeds without marking DB dirty and hands the exact PDF path to the clipboard writer
+                r_copy = c.post(f"/api/documents/{doc_id}/copy")
+                self.assertEqual(r_copy.status_code, 200, r_copy.text)
+                self.assertEqual(r_copy.json(), {"ok": True, "filename": "COA_KIRBY_27771.pdf"})
+                self.assertEqual(len(captured), 1)
+                copied_path = captured[0][0]
+                self.assertTrue(copied_path.is_file())
+                self.assertEqual(copied_path.name, "COA_KIRBY_27771.pdf")
+
+                # If a second distinct PDF with the same filename gets stored as "COA_KIRBY_27771 (2).pdf",
+                # copy_file_to_clipboard stages it under the clean original filename for Outlook attachment.
+                up2 = c.post(
+                    "/api/documents/upload",
+                    data={"movement_id": str(m["id"]), "doc_type": "COA"},
+                    files=[("files", ("COA_KIRBY_27771.pdf", pdf_bytes + b"%v2\n", "application/pdf"))],
+                ).json()["results"][0]
+                r_copy2 = c.post(f"/api/documents/{up2['document_id']}/copy")
+                self.assertEqual(r_copy2.status_code, 200, r_copy2.text)
+                self.assertEqual(r_copy2.json()["filename"], "COA_KIRBY_27771.pdf")
+                self.assertEqual(captured[-1][0].name, "COA_KIRBY_27771.pdf")
+                self.assertEqual(captured[-1][0].read_bytes(), pdf_bytes + b"%v2\n")
+
+                # Verify Windows shell32 DragQueryFileW decodes our CF_HDROP DROPFILES payload cleanly on Win32
+                if sys.platform == "win32":
+                    drop_bytes = vault._build_dropfiles_bytes([copied_path])
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+                    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                    kernel32.GlobalLock.restype = wintypes.LPVOID
+                    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+                    shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+                    shell32.DragQueryFileW.restype = wintypes.UINT
+
+                    hmem = kernel32.GlobalAlloc(0x0042, len(drop_bytes))
+                    try:
+                        ptr = kernel32.GlobalLock(hmem)
+                        ctypes.memmove(ptr, drop_bytes, len(drop_bytes))
+                        kernel32.GlobalUnlock(hmem)
+                        count = shell32.DragQueryFileW(hmem, 0xFFFFFFFF, None, 0)
+                        self.assertEqual(count, 1)
+                        buf = ctypes.create_unicode_buffer(512)
+                        shell32.DragQueryFileW(hmem, 0, buf, 512)
+                        self.assertEqual(Path(buf.value), copied_path.resolve())
+                    finally:
+                        kernel32.GlobalFree(hmem)
+
 
 if __name__ == "__main__":
     unittest.main()

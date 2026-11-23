@@ -243,6 +243,9 @@ The **COAs** tab (`5`) has two views switched at the top, plus a **Not yet filed
   - **Manual movement re-linking** — click any row in **Cargo Quality Tracking**, any shore tank COA, or any file in
     **Not yet filed** to manually assign, switch, or unlink its movement (moving any attached COA file in the vault
     automatically).
+  - **Copy COA to Outlook (`Ctrl V`)** — every COA row, tank column, waiting file and certificate dialog has a **Copy**
+    button beside **Open**. On the host PC it puts the PDF/file onto the Windows clipboard as a native file copy, so
+    pressing **Ctrl V** inside an Outlook email attaches the certificate directly.
   - **Filtering, Adjustments & `.xlsx` Quality Sheet** — filter by counterparty (e.g. tracking MCR and metals across
     Marathon turnaround barges), grade, buy/sell, carrier type and date range with live weighted-average and min/max
     summary cards; send any row's API/SG/viscosity and parcel volume straight to **Adjustments** (`Adjust →`); or click

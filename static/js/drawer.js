@@ -1,4 +1,4 @@
-import { api, post, put, del, upload } from './api.js';
+import { api, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
 import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList } from './util.js';
 import { confirmDialog } from './modals.js';
@@ -473,11 +473,18 @@ function renderDeliveryUnits() {
           onclick: () => openEditor(u),
         }, hasSpecs ? 'Edit specs' : '+ Enter specs'),
         u.document_id
-          ? h('button', {
-              class: 'btn xs',
-              title: `Open ${u.filename || 'linked COA'}`,
-              onclick: () => openDoc(u.document_id),
-            }, 'Open COA')
+          ? [
+              h('button', {
+                class: 'btn xs',
+                title: `Open ${u.filename || 'linked COA'}`,
+                onclick: () => openDoc(u.document_id),
+              }, 'Open COA'),
+              h('button', {
+                class: 'btn xs',
+                title: `Copy ${u.filename || 'COA file'} to clipboard — press Ctrl+V in Outlook to attach`,
+                onclick: () => copyDoc(u.document_id, u.filename),
+              }, 'Copy'),
+            ]
           : h('button', {
               class: 'btn xs',
               title: 'Attach & read a COA / COQ PDF or email onto this vessel / barge',
@@ -889,6 +896,7 @@ function renderDocuments() {
       ? h('button', { class: 'btn xs', title: 'Read this email or PDF again and choose what to apply to the movement', onclick: () => readDocument(d.id) }, 'Read')
       : null,
     h('button', { class: 'btn xs primary', onclick: () => openDoc(d.id) }, 'Open'),
+    h('button', { class: 'btn xs', title: `Copy ${d.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(d.id, d.filename) }, 'Copy'),
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
       class: 'btn xs', title: 'Take it off this movement; it then waits on the To Do tab to be linked',
@@ -928,6 +936,24 @@ function renderDocuments() {
 export async function openDoc(id) {
   if (isRemote()) { openDocumentHere(id); return; } // on another PC the file comes to that PC's browser
   try { await post(`/documents/${id}/open`); } catch (err) { toast(err.message, { kind: 'error' }); }
+}
+
+export async function copyDoc(id, filename = '') {
+  if (isRemote()) {
+    try {
+      const name = await download(`/documents/${id}/file`, filename || 'COA.pdf');
+      toast(`Downloaded ${name} — drag from Downloads into Outlook (direct clipboard copy runs on the host PC)`, { timeout: 7000 });
+    } catch (err) {
+      toast(err.message, { kind: 'error' });
+    }
+    return;
+  }
+  try {
+    const r = await post(`/documents/${id}/copy`);
+    toast(`Copied ${r?.filename || filename || 'file'} — press Ctrl+V in Outlook to attach`);
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
 }
 
 export function wireDrop(zone, onFiles) {

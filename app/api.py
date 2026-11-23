@@ -69,11 +69,11 @@ def on_network() -> bool:
 
 
 def _host_only(path: str) -> bool:
-    """Things that act on the host PC itself: its settings, its backups, opening files on its screen."""
+    """Things that act on the host PC itself: its settings, its backups, opening/copying files on its screen."""
     return (path == "/api/settings"
             or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/host/", "/api/tanks/",
                                 "/api/lists/"))
-            or path == "/api/export/open" or path.endswith(("/open", "/reveal")))
+            or path == "/api/export/open" or path.endswith(("/open", "/reveal", "/copy")))
 
 
 def _change_kind(method: str, path: str) -> str:
@@ -125,7 +125,7 @@ async def gatekeeper(request: Request, call_next):
         sharing.leave(token)
 
     if is_api and request.method in WRITE_METHODS and response.status_code < 400:
-        if not path.startswith(NO_DIRTY_PREFIXES) and not path.endswith(("/open", "/reveal")):
+        if not path.startswith(NO_DIRTY_PREFIXES) and not path.endswith(("/open", "/reveal", "/copy")):
             engine.mark_dirty()
             feed.add(who, _change_kind(request.method, path), who.touched)
         elif path == "/api/backup/restore":
@@ -2101,6 +2101,22 @@ def reveal_document(doc_id: int):
         doc = _doc_or_404(conn, doc_id)
     vault.reveal(doc["rel_path"])
     return {"ok": True}
+
+
+@app.post("/api/documents/{doc_id}/copy")
+def copy_document(doc_id: int):
+    """Put the document file onto the host PC's Windows clipboard (CF_HDROP) so Ctrl+V pastes it into Outlook."""
+    with db.session() as conn:
+        doc = _doc_or_404(conn, doc_id)
+    try:
+        copied = vault.copy_file_to_clipboard(doc["rel_path"], doc["filename"])
+    except ValueError:
+        raise HTTPException(404, "The document's path is outside the document vault") from None
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except OSError as exc:
+        raise HTTPException(500, f"Could not copy file to the Windows clipboard: {exc}") from None
+    return {"ok": True, "filename": copied.name}
 
 
 @app.post("/api/documents/auto-match")
