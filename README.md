@@ -46,8 +46,7 @@ It works like the spreadsheet: click a cell and type. There is no Save button.
 - **+ New Movement**, **+ Add row** on a day, or **N** adds a row.
 - In a tank column type the barrels: `+` into the tank, `−` out of it (`-45k` works). A new volume is planned
   (yellow); press **A** or **Ctrl Enter** to make it the actual (green).
-- The **›** at the start of a row opens the movement panel: deal legs, laycan, notes, tank allocation, checklist and
-  documents.
+- The **›** at the start of a row opens the movement panel: deal legs, vessels & barges (with per-barge/vessel COAs and weighted composite specs), laycan, notes, tank allocation, checklist and documents.
 - Drag a row up or down by that **›** to show the order the day's operations happen in. A line shows where it will
   go, **Esc** cancels, **Ctrl Z** undoes it. A row stays within its day; change its date to move it to another. A
   new row, a copy, or a row moved in from another day goes after the day's other rows.
@@ -106,13 +105,15 @@ A **movement** is one row: a vessel, barge, rail delivery, tank transfer or book
 So 7,000 MT of LSFO counts as 47,237 bbl. The figure is saved on each deal leg and can be overridden there.
 
 On a leg in metric tons, type the cargo's **API** and the barrels per metric ton come from the table at that API
-instead of the default (18.9 °API gives 6.6992). If a tank on the movement has a certificate, its latest API is
-offered as a button beside the leg; it is never filled in by itself. Empty the API box to go back to the default,
+instead of the default (18.9 °API gives 6.6992). If a shore tank or any vessel/barge on the movement has a certificate
+(or manual API/SG entry), each API—plus the volume-weighted delivery **Composite** API when multiple barges are on the
+move—is offered as a button beside the leg; it is never filled in by itself. Empty the API box to go back to the default,
 or type your own bbl/mt, which clears the API. Legs entered before the table was added keep the figure they had.
 
 **Price sliders.** Every deal leg has two boxes, **API slider** and **Viscosity slider**. Ticking one puts a purple
-tag beside the leg's quantity on the board (`A`, `V` or `A+V`) and, once the movement's date has passed, a To Do
-line to work the adjustment out.
+tag beside the leg's quantity on the board (`A`, `V` or `A+V`), adds a **Work out slider →** button in the movement
+panel that opens **Adjustments** pre-filled with the cargo's API/viscosity and volume, and, once the movement's date
+has passed, adds a To Do line to work the adjustment out.
 
 **Incoterms 2020.** Every commercial Incoterm 2020 rule is built in (`FOB`, `FAS`, `CFR`, `CIF` for vessel and barge;
 `FCA`, `CPT`, `CIP`, `DAP`, `DPU`, `DDP`, `EXW` for any transport mode, plus `N/A` for internal legs), each with its own
@@ -186,13 +187,24 @@ Overdue, Today, Tomorrow, This week, Later, and To close out.
   movement's checklist still shows what is missing.
 - Movements before the "Track open paperwork from" date in Settings are left out.
 
-**Term contracts** sit beside the list. Deal legs with a trade number like `ZS260619454.006` are grouped into a
-contract automatically. Type what the contract commits to each month (in kb, mt, bbl or cars) and each row shows,
-for the month chosen with the arrows, what is lifted, what is scheduled, and what is left. Liftings count at their
-contract quantity; one counts as lifted once it is In Progress or Actualized. Click a contract to list its liftings.
+**Term contracts** sit beside the list as a quick monthly summary for active contracts, while full management lives in
+the **Term Contracts** tab (see below).
 
 **Documents with no movement** appear under that, only when there are any, with **Auto-Match** to suggest the
 movement each belongs to.
+
+### Term Contracts
+
+The **Term Contracts** tab (`4`) manages term purchases and sales by **Counterparty · Grade** (with optional stem/reference codes):
+
+- **Views** — defaults to **Active & Upcoming** contracts (currently running plus future-dated terms), with switches for
+  **Past / Completed** and **All**.
+- **Commitments & tolerance** — set a baseline monthly volume (in `KB`, `MT`, `BBL` or `CARS`), optional contractual
+  tolerance (`± %`), start/end months, and per-month target overrides (`term_months`). Status pills reflect contractual
+  tolerance (`Met (in tol.)`, `Open`, `Over`).
+- **Liftings & allocation tools** — inspect every linked movement for the selected month, override which quota month a
+  late or early lifting counts toward, schedule a new lifting directly from the contract, split a single movement across
+  two deals, shift volume between deals, or export the view to `.xlsx`.
 
 ### Emails and PDFs
 
@@ -211,8 +223,30 @@ the panel later.
 
 ### COAs
 
-Drop a certificate on the **COAs** tab. The tank, sample date and specs are read for you to check. Each tank then
-shows its latest specs, how many days ago it was sampled, and whether product has gone into the tank since.
+The **COAs** tab (`5`) has two views switched at the top, plus a **Not yet filed** tray whenever unfiled COA/COQ files are waiting:
+
+- **Shore Tanks** — drop or file a tank certificate to read the tank, sample date, lab and specs. Each shore tank column
+  shows its latest specs, sample age, and freshness against receipts into that tank since the sample was taken. Shore
+  tank certificates can optionally be linked to (or unlinked from) a delivery movement.
+- **Vessels & Barges Quality** — tracks per-delivery vessel and barge objects (`BARGE` / `VESSEL`) and cargo quality
+  across receipts and deliveries:
+  - **PDF/email reading or manual entry** — drop a COA onto a unit card in the movement panel or onto the **COAs** tab,
+    or click **+ Manual Specs…** to enter figures without a file (accepts analyst shorthands such as `MCR`, `CCR`, `V`,
+    `Ni`, `Na`, `Fe`, `Al+Si`, `Visc 50C` and `<0.50` limits). Reads multi-lab layouts including AmSpec, Bureau Veritas,
+    Camin Cargo (US & LatAm), Intertek, SGS, Saybolt, and NMK (including positive chemical detections on ASTM D-7845
+    GC-MS screens).
+  - **Multi-barge composites** — multi-hull certificates (such as `KIRBY 27771 / KIRBY 29701B`, `MMLP 327 / MMLP 328`,
+    `WEB 222 / WEB 224`, `EMS 3031 / EMS 3032`) offer a 1-click option to create/update separate barge objects sharing
+    the certificate or save as one combined tow. Inside a movement, **+ From Transport** seeds vessel/barge cards from
+    the `Transport` text and computes a volume-weighted delivery composite (blending API via SG, weighting specs by
+    parcel barrels, and summing uncensored metals without double-counting `Al` + `Si` vs `Al+Si`).
+  - **Manual movement re-linking** — click any row in **Cargo Quality Tracking**, any shore tank COA, or any file in
+    **Not yet filed** to manually assign, switch, or unlink its movement (moving any attached COA file in the vault
+    automatically).
+  - **Filtering, Adjustments & `.xlsx` Quality Sheet** — filter by counterparty (e.g. tracking MCR and metals across
+    Marathon turnaround barges), grade, buy/sell, carrier type and date range with live weighted-average and min/max
+    summary cards; send any row's API/SG/viscosity and parcel volume straight to **Adjustments** (`Adjust →`); or click
+    **⬇ Export Quality Sheet (.xlsx)** for an unlocked, chronological analyst workbook ready for charting and pivot tables.
 
 ### Adjustments
 
@@ -263,8 +297,10 @@ shown there, with their name and a passcode.
 - A copy of the database goes to OneDrive about a minute after your last edit, and when HELM stops. The status in the
   top bar shows the last backup; click it (or **Ctrl S**) to back up now.
 - One copy per day is kept for 30 days.
-- After each backup, and on **Export .xlsx**, HELM writes `Fuel Oil Schedule - Latest.xlsx` for the team. It is
-  read-only: changes made in that file are not imported back.
+- After each backup, and on **Export .xlsx**, HELM writes `Fuel Oil Schedule - Latest.xlsx` for the team (including
+  the schedule, tank projection, term contracts, and `Vessel & Barge COAs` sheets). That team snapshot is protected
+  read-only so changes are not made there by mistake; for ad-hoc charting and analysis, export unlocked `.xlsx`
+  workbooks directly from **COAs → Vessels & Barges Quality** or **Term Contracts**.
 
 ---
 
@@ -316,7 +352,8 @@ The folder is still called `FuelOilOpsTracker`, the program's earlier name, so t
 | `tank_legs` | Barrels into or out of a tank on a movement: planned, BOL, actual |
 | `gauges` | Month-end gauge readings and their gain or loss against book |
 | `documents` | Filed emails and PDFs, their type, and the movement they belong to |
-| `coas` | Specs read from a certificate, for a tank and sample date |
+| `coas` | Specs read from a shore tank certificate, for a tank and sample date |
+| `delivery_units` | Per-delivery vessels and barges (`VESSEL` or `BARGE`): hull name, parcel barrels, sample date, lab, optional COA document link, cargo specs, notes, order |
 | `list_entries` | Entries added to the drop-down lists in Settings |
 | `term_contracts` | Term contracts: side, counterparty, grade, incoterm, standard monthly volume, tolerance, start/end months, archived flag, notes |
 | `term_months` | Per-month target volume overrides and notes on a term contract |
@@ -327,9 +364,9 @@ loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 11). At start, and after a restore, HELM compares the database with
-what the code expects, takes a copy into `PreUpgrade`, and applies the missing steps in one transaction: all of them
-or none.
+The database carries a schema number (currently 12). At start, and after a restore, HELM compares the database with
+what the code expects, takes a copy into `PreUpgrade` when rebuilding tables, and applies the missing steps in one
+transaction: all of them or none.
 
 ### Code map
 
@@ -344,9 +381,9 @@ or none.
 | `app/constants.py` | Built-in lists, default conversions, the API conversion formulas, identifier patterns |
 | `app/lists.py` | The lists that can be added to in Settings |
 | `app/mailread.py`, `app/intake.py` | Reading emails and PDFs, and working out what they would change |
-| `app/coa.py` | Reading certificates of analysis |
-| `app/vault.py` | Filing documents under the cloud folder |
-| `app/backup.py`, `app/export_xlsx.py` | Backups, restore, and the Excel snapshot |
+| `app/coa.py` | Reading shore tank, vessel and barge certificates of analysis, metals/API blending, and composite stats |
+| `app/vault.py` | Filing and relocating documents under the cloud folder |
+| `app/backup.py`, `app/export_xlsx.py` | Backups, restore, the team Excel snapshot, and the unlocked Quality Tracking `.xlsx` export |
 | `app/sharing.py` | Sign-in for the second PC, and the feed of recent changes |
 | `app/config.py` | Paths and settings |
 | `static/` | The screens: `index.html`, `css/`, `js/` (one module per view or concern), `img/` (icon) |
