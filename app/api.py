@@ -218,6 +218,7 @@ FIELDS = {
         "notes": ("text", None, True),
     },
     "delivery_units": {
+        "movement_id": ("int", None, False),
         "unit_type": _enum(("VESSEL", "BARGE"), False),
         "name": ("text", None, False),
         "volume_bbl": ("float", None, True),
@@ -2137,6 +2138,29 @@ def _coa_view(row: dict, t: date) -> dict:
     return out
 
 
+def _movements_for_coa(ds: domain.Dataset) -> list[dict]:
+    out = []
+    for mid, m in sorted(ds.movements.items(), key=lambda kv: (kv[1]["move_date"], kv[0]), reverse=True):
+        m_deals = ds.deals.get(mid, [])
+        cps = list(dict.fromkeys(d["counterparty"] for d in m_deals if d.get("counterparty")))
+        grades = list(dict.fromkeys(d["grade"] for d in m_deals if d.get("grade")))
+        sides = list(dict.fromkeys(d["side"] for d in m_deals if d.get("side") and d["side"] != "INTERNAL"))
+        out.append({
+            "id": mid,
+            "move_code": m["move_code"],
+            "move_date": m["move_date"],
+            "movement_type": m["movement_type"],
+            "transport": m.get("transport") or "",
+            "location": m["location"],
+            "description": (m.get("description") or "").split("\n")[0],
+            "counterparty": " / ".join(cps),
+            "grade": "/".join(grades),
+            "side": "/".join(sides),
+            "units": [{"id": u["id"], "name": u["name"], "unit_type": u["unit_type"]} for u in ds.units.get(mid, [])],
+        })
+    return out
+
+
 @app.get("/api/coas")
 def list_coas():
     """Every filed certificate (newest first), the latest one per tank, delivery vessel/barge COAs, and COA files waiting."""
@@ -2171,26 +2195,6 @@ def list_coas():
     unit_records = export_xlsx.domain_unit_records(ds)
     unit_records.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
 
-    movements_for_coa = []
-    for mid, m in sorted(ds.movements.items(), key=lambda kv: (kv[1]["move_date"], kv[0]), reverse=True):
-        m_deals = ds.deals.get(mid, [])
-        cps = list(dict.fromkeys(d["counterparty"] for d in m_deals if d.get("counterparty")))
-        grades = list(dict.fromkeys(d["grade"] for d in m_deals if d.get("grade")))
-        sides = list(dict.fromkeys(d["side"] for d in m_deals if d.get("side") and d["side"] != "INTERNAL"))
-        movements_for_coa.append({
-            "id": mid,
-            "move_code": m["move_code"],
-            "move_date": m["move_date"],
-            "movement_type": m["movement_type"],
-            "transport": m.get("transport") or "",
-            "location": m["location"],
-            "description": (m.get("description") or "").split("\n")[0],
-            "counterparty": " / ".join(cps),
-            "grade": "/".join(grades),
-            "side": "/".join(sides),
-            "units": [{"id": u["id"], "name": u["name"], "unit_type": u["unit_type"]} for u in ds.units.get(mid, [])],
-        })
-
     return {
         "today": t.isoformat(),
         "catalog": coa.CATALOG,
@@ -2199,7 +2203,7 @@ def list_coas():
         "coas": coas,
         "waiting": waiting,
         "delivery_units": unit_records,
-        "movements": movements_for_coa,
+        "movements": _movements_for_coa(ds),
     }
 
 
@@ -2208,27 +2212,36 @@ def read_coa(document_id: int):
     """What the file says: tank, date and specs for the user to check. Nothing is written."""
     t = today()
     with db.session() as conn:
+        ds = domain.load(conn)
         doc = _doc_or_404(conn, document_id)
         existing = conn.execute("SELECT * FROM coas WHERE document_id = ?", (document_id,)).fetchone()
-        tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
+        tank_ids = [tk["id"] for tk in ds.tanks]
     text, sent, sender, problem = _coa_text(doc)
     return {
         "document": {k: doc[k] for k in ("id", "filename", "doc_type", "movement_id")},
         "existing": _coa_view(dict(existing), t) if existing else None,
         "problem": problem,
         "catalog": coa.CATALOG,
+        "movements": _movements_for_coa(ds),
         **coa.propose(doc["filename"], text, tank_ids, t, sent, sender),
     }
 
 
 @app.post("/api/coas")
 def save_coa(payload: dict = Body(...)):
-    """File a document as a tank's certificate (or change one already filed): tank, date, lab, specs."""
+    """File a document as a tank's certificate (or change one already filed): tank, date, lab, specs, and optional movement link."""
     try:
         document_id = int(payload.get("document_id"))
     except (TypeError, ValueError):
         raise HTTPException(422, "document_id is required") from None
     tank_id = payload.get("tank_id") or None
+    has_movement_id = "movement_id" in payload
+    target_mid = None
+    if has_movement_id and payload.get("movement_id") not in (None, ""):
+        try:
+            target_mid = int(payload["movement_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(422, "movement_id must be an integer or null") from None
     try:
         sample_date = date.fromisoformat(str(payload.get("sample_date") or ""))
     except ValueError:
@@ -2250,23 +2263,46 @@ def save_coa(payload: dict = Body(...)):
         _check_tank(conn, tank_id)
         with _writing(conn):
             doc = _doc_or_404(conn, document_id)
+            old_mid = doc["movement_id"]
+            target_m = _movement_or_404(conn, target_mid) if (has_movement_id and target_mid is not None) else None
             existing = conn.execute("SELECT id FROM coas WHERE document_id = ?", (document_id,)).fetchone()
             if existing:
                 _update(conn, "coas", existing["id"], values)
                 coa_id = existing["id"]
             else:
                 coa_id = _insert(conn, "coas", {"document_id": document_id, **values})
-            if doc["movement_id"] is None:
+
+            if has_movement_id and target_mid != old_mid:
+                folder = vault.folder_for(target_m) if target_m else _coa_folder(tank_id)
+                changes = {
+                    "movement_id": target_mid,
+                    "rel_path": vault.relocate(doc["rel_path"], folder),
+                }
+                if not target_m and doc["doc_type"] not in coa.COA_DOC_TYPES:
+                    changes["doc_type"] = "COA"
+                _update(conn, "documents", document_id, changes)
+                if old_mid is not None:
+                    conn.execute(
+                        "UPDATE delivery_units SET document_id = NULL WHERE document_id = ? AND movement_id = ?",
+                        (document_id, old_mid),
+                    )
+                for mid_touch in ({old_mid, target_mid} - {None}):
+                    _touch(conn, mid_touch)
+            elif doc["movement_id"] is None:
                 # Not on a movement: keep it with the tank's other certificates instead of _Unassigned.
-                # (A document that is on a movement stays where it is, with the type it has there: an
-                # inspector's final report can carry the quality results and still be the final report.)
                 changes = {"rel_path": vault.relocate(doc["rel_path"], _coa_folder(tank_id))}
                 if doc["doc_type"] not in coa.COA_DOC_TYPES:
                     changes["doc_type"] = "COA"
                 _update(conn, "documents", document_id, changes)
         row = conn.execute("SELECT c.*, d.filename, d.doc_type, d.movement_id, d.added_at FROM coas c "
                            "JOIN documents d ON d.id = c.document_id WHERE c.id = ?", (coa_id,)).fetchone()
-        return _coa_view(dict(row), today())
+        view = _coa_view(dict(row), today())
+        if row["movement_id"]:
+            mv = conn.execute("SELECT move_code FROM movements WHERE id = ?", (row["movement_id"],)).fetchone()
+            view["move_code"] = mv["move_code"] if mv else None
+        else:
+            view["move_code"] = None
+        return view
 
 
 @app.delete("/api/coas/{coa_id}")
@@ -2327,19 +2363,31 @@ def _sync_movement_transport(conn, movement_id: int, previous_joined: str) -> No
         conn.execute("UPDATE movements SET transport = NULL WHERE id = ?", (movement_id,))
 
 
-def _attach_unit_document(conn, doc_id: int | None, movement: dict) -> None:
-    """Ensure a certificate attached to a vessel/barge exists and belongs to the delivery's movement."""
+def _attach_unit_document(conn, doc_id: int | None, movement: dict, moving_unit_id: int | None = None) -> None:
+    """Ensure a certificate attached to a vessel/barge exists and is filed on the target delivery's movement."""
     if doc_id is None:
         return
     doc = _doc_or_404(conn, doc_id)
-    if doc["movement_id"] is None:
-        changes: dict = {
-            "movement_id": movement["id"],
-            "rel_path": vault.relocate(doc["rel_path"], vault.folder_for(movement)),
-        }
-        if doc["doc_type"] == "Other":
-            changes["doc_type"] = "COA"
-        _update(conn, "documents", doc_id, changes)
+    old_doc_mid = doc["movement_id"]
+    if old_doc_mid == movement["id"]:
+        return
+    if old_doc_mid is not None:
+        # Only leave the file on old_doc_mid if another delivery_unit on old_doc_mid still shares this certificate
+        still_used = conn.execute(
+            "SELECT COUNT(*) FROM delivery_units WHERE document_id = ? AND movement_id = ? AND (? IS NULL OR id != ?)",
+            (doc_id, old_doc_mid, moving_unit_id, moving_unit_id),
+        ).fetchone()[0]
+        if still_used > 0:
+            return
+    changes: dict = {
+        "movement_id": movement["id"],
+        "rel_path": vault.relocate(doc["rel_path"], vault.folder_for(movement)),
+    }
+    if doc["doc_type"] == "Other":
+        changes["doc_type"] = "COA"
+    _update(conn, "documents", doc_id, changes)
+    if old_doc_mid is not None:
+        _touch(conn, old_doc_mid)
 
 
 def _validate_unit_sample_date(sample_date: str | None) -> None:
@@ -2551,19 +2599,36 @@ def update_delivery_unit(unit_id: int, payload: dict = Body(...)):
     with db.session() as conn:
         with _writing(conn):
             row = _unit_or_404(conn, unit_id)
-            mid = row["movement_id"]
-            m = _movement_or_404(conn, mid)
-            _guard("delivery_units", row, values, was, m)
-            prev_joined = _joined_unit_names(conn, mid)
-            if "document_id" in values and values["document_id"] is not None:
-                _attach_unit_document(conn, values["document_id"], m)
+            old_mid = row["movement_id"]
+            old_m = _movement_or_404(conn, old_mid)
+            _guard("delivery_units", row, values, was, old_m)
+            new_mid = values.get("movement_id", old_mid)
+            moving = new_mid != old_mid
+            target_m = _movement_or_404(conn, new_mid) if moving else old_m
+
+            old_prev_joined = _joined_unit_names(conn, old_mid)
+            new_prev_joined = _joined_unit_names(conn, new_mid) if moving else old_prev_joined
+
+            if moving and "sort_order" not in values:
+                values["sort_order"] = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM delivery_units WHERE movement_id = ?",
+                    (new_mid,),
+                ).fetchone()[0]
+
+            eff_doc_id = values["document_id"] if "document_id" in values else row["document_id"]
+            if eff_doc_id is not None and (moving or "document_id" in values):
+                _attach_unit_document(conn, eff_doc_id, target_m, moving_unit_id=unit_id)
+
             if specs_json is not None:
                 values["specs"] = specs_json
             values.update(_stamp())
             _update(conn, "delivery_units", unit_id, values)
-            _sync_movement_transport(conn, mid, prev_joined)
-            _touch(conn, mid)
-        return movement_detail(conn, mid)
+            _sync_movement_transport(conn, old_mid, old_prev_joined)
+            _touch(conn, old_mid)
+            if moving:
+                _sync_movement_transport(conn, new_mid, new_prev_joined)
+                _touch(conn, new_mid)
+        return movement_detail(conn, new_mid)
 
 
 @app.delete("/api/delivery-units/{unit_id}")

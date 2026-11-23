@@ -134,7 +134,9 @@ table.coa-matrix tbody tr:last-child th, table.coa-matrix tbody tr:last-child td
 
 /* ---- files with no specs yet, and the full list */
 .coa-waiting { padding: 4px 10px 6px; }
-.coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 42%; }
+.coa-waiting .doc-row .fname { flex: 0 1 auto; max-width: 34%; }
+.coa-waiting .doc-row .wait-move-wrap { display: inline-flex; align-items: center; gap: 5px; }
+.coa-waiting .doc-row .wait-move-sel { width: auto; max-width: 280px; font-size: 12px; padding: 2px 6px; }
 .coa-waiting .doc-row .btn.primary { margin-left: auto; }
 .coa-current { margin-left: 3px; }
 table.coa-list td { vertical-align: middle; }
@@ -159,8 +161,17 @@ table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; w
 .coa-dialog .form-grid { margin-bottom: 14px; }
 .coa-dialog textarea { width: 100%; }
 .unit-move-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 5px 8px; border-radius: 5px; background: #f1f5f9; border: 1px solid var(--line);
   font-size: 12.5px; font-weight: 600; color: var(--text);
+}
+.coa-move-picker {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.coa-move-picker select { flex: 1 1 320px; min-width: 220px; }
+.coa-move-picker .coa-move-filter { flex: 0 1 220px; min-width: 150px; }
+.coa-relink-note {
+  margin-top: 4px; font-size: 11.5px; color: var(--accent); font-weight: 600;
 }
 table.coa-specs td:nth-child(2) { width: 130px; }
 table.coa-specs td:nth-child(3) { width: 120px; }

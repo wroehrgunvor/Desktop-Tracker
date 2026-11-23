@@ -563,6 +563,103 @@ Naphthalene mg/kg 4785
                 ("MMLP 328", 30000.0, 8.3),
             ])
 
+    def test_5_manually_adjust_linked_movement_for_unit_and_shore_tank_coas(self):
+        with self.TestClient(self.app) as c:
+            m_wrong = c.post("/api/movements", json={
+                "move_date": "2026-11-14",
+                "movement_type": "BARGE",
+                "location": "BOSTCO",
+                "description": "Initial wrong delivery",
+            }).json()
+            m_right = c.post("/api/movements", json={
+                "move_date": "2026-11-15",
+                "movement_type": "BARGE",
+                "location": "BOSTCO",
+                "description": "Actual target delivery",
+            }).json()
+
+            # 1) Upload COA onto m_wrong and file a barge unit there
+            up = c.post(
+                "/api/documents/upload",
+                data={"movement_id": str(m_wrong["id"]), "doc_type": "COA"},
+                files=[("files", ("COA_WEB_222.txt", MARATHON_BARGE_COA.encode("utf-8"), "text/plain"))],
+            ).json()["results"][0]
+            doc_id = up["document_id"]
+            created = c.post(f"/api/movements/{m_wrong['id']}/units", json={
+                "unit_type": "BARGE",
+                "name": "WEB 222",
+                "volume_bbl": 30000,
+                "sample_date": "2026-11-10",
+                "lab": "CAMIN",
+                "document_id": doc_id,
+                "specs": [{"label": "API", "value": "27.8"}, {"label": "Sulfur", "value": "0.312"}],
+            }).json()
+            uid = created["delivery_units"][0]["id"]
+            self.assertEqual(created["transport"], "WEB 222")
+
+            # Manually adjust linked movement from m_wrong -> m_right via PUT /api/delivery-units/{uid}
+            moved = c.put(f"/api/delivery-units/{uid}", json={
+                "movement_id": m_right["id"],
+                "unit_type": "BARGE",
+                "name": "WEB 222",
+                "volume_bbl": 30000,
+                "sample_date": "2026-11-10",
+                "lab": "CAMIN",
+                "document_id": doc_id,
+                "specs": [{"label": "API", "value": "27.8"}, {"label": "Sulfur", "value": "0.312"}],
+            })
+            self.assertEqual(moved.status_code, 200, moved.text)
+            right_detail = moved.json()
+            wrong_detail = c.get(f"/api/movements/{m_wrong['id']}").json()
+            self.assertEqual([u["name"] for u in right_detail["delivery_units"]], ["WEB 222"])
+            self.assertEqual(right_detail["transport"], "WEB 222")
+            self.assertEqual(wrong_detail["delivery_units"], [])
+            self.assertIsNone(wrong_detail["transport"])
+            # Linked COA document moved cleanly to m_right as well
+            self.assertEqual([d["id"] for d in right_detail["documents"]], [doc_id])
+            self.assertEqual(wrong_detail["documents"], [])
+
+            # 2) Shore tank COA: link to m_right, switch to m_wrong, and unlink back to None via POST /api/coas
+            up_tank = c.post(
+                "/api/documents/upload",
+                data={"doc_type": "COA"},
+                files=[("files", ("Tank_100-14_COA.txt", MARATHON_BARGE_COA.encode("utf-8"), "text/plain"))],
+            ).json()["results"][0]
+            tank_doc_id = up_tank["document_id"]
+            read_resp = c.get(f"/api/coas/read/{tank_doc_id}").json()
+            self.assertTrue(any(mv["id"] == m_right["id"] for mv in read_resp["movements"]))
+
+            saved_linked = c.post("/api/coas", json={
+                "document_id": tank_doc_id,
+                "tank_id": "100-14",
+                "movement_id": m_right["id"],
+                "sample_date": "2026-11-10",
+                "lab": "AMSPEC",
+                "specs": [{"label": "API gravity", "value": "10.8"}],
+            }).json()
+            self.assertEqual((saved_linked["movement_id"], saved_linked["move_code"]), (m_right["id"], m_right["move_code"]))
+
+            saved_switched = c.post("/api/coas", json={
+                "document_id": tank_doc_id,
+                "tank_id": "100-14",
+                "movement_id": m_wrong["id"],
+                "sample_date": "2026-11-10",
+                "lab": "AMSPEC",
+                "specs": [{"label": "API gravity", "value": "10.8"}],
+            }).json()
+            self.assertEqual((saved_switched["movement_id"], saved_switched["move_code"]), (m_wrong["id"], m_wrong["move_code"]))
+
+            saved_unlinked = c.post("/api/coas", json={
+                "document_id": tank_doc_id,
+                "tank_id": "100-14",
+                "movement_id": None,
+                "sample_date": "2026-11-10",
+                "lab": "AMSPEC",
+                "specs": [{"label": "API gravity", "value": "10.8"}],
+            }).json()
+            self.assertIsNone(saved_unlinked["movement_id"])
+            self.assertIsNone(saved_unlinked["move_code"])
+
 
 if __name__ == "__main__":
     unittest.main()

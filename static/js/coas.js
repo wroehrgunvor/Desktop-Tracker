@@ -227,19 +227,41 @@ function renderWaiting() {
   const docs = data.waiting;
   els.waiting.classList.toggle('hidden', !docs.length);
   if (!docs.length) return;
+  const moveOpts = (data.movements || []).map((m) => [String(m.id), movementOptionLabel(m)]);
   els.waiting.replaceChildren(
     h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been filed against a tank or vessel / barge')),
-    h('div', { class: 'coa-waiting' }, docs.map((d) => h('div', { class: 'doc-row' },
-      h('span', { class: 'chip' }, d.doc_type),
-      h('span', { class: 'fname', title: d.filename }, d.filename),
-      d.movement_id
-        ? h('button', { class: 'linkbtn small', title: 'Open the movement this file is on', onclick: () => openMovement(d.movement_id) }, `on ${d.move_code}`)
-        : h('span', { class: 'small muted' }, 'not on a movement'),
-      h('span', { class: 'small muted' }, `added ${fmtDate(d.added_at.slice(0, 10))}`),
-      h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'File to Tank'),
-      h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Vessel / Barge'),
-      h('button', { class: 'btn xs', onclick: () => openDoc(d.id) }, 'Open'),
-      d.movement_id ? null : h('button', { class: 'btn xs danger', title: 'Delete this file from the document vault', onclick: () => discard(d) }, '×')))));
+    h('div', { class: 'coa-waiting' }, docs.map((d) => {
+      const moveSel = h('select', {
+        class: 'wait-move-sel',
+        title: 'Choose or change which movement this certificate file is linked to',
+        onchange: async (e) => {
+          const nextMid = e.target.value ? Number(e.target.value) : null;
+          try {
+            await put(`/documents/${d.id}`, { movement_id: nextMid });
+            const chosen = (data.movements || []).find((m) => m.id === nextMid);
+            toast(chosen ? `Linked ${d.filename} to ${chosen.move_code}` : `Unlinked ${d.filename} from movement`);
+            await refreshBoard();
+          } catch (err) {
+            toast(err.message, { kind: 'error' });
+            e.target.value = d.movement_id ? String(d.movement_id) : '';
+          }
+        },
+      }, options(moveOpts, d.movement_id ? String(d.movement_id) : '', { blank: true, blankLabel: '— Not on a movement —' }));
+
+      return h('div', { class: 'doc-row' },
+        h('span', { class: 'chip' }, d.doc_type),
+        h('span', { class: 'fname', title: d.filename }, d.filename),
+        h('span', { class: 'wait-move-wrap' },
+          moveSel,
+          d.movement_id
+            ? h('button', { class: 'linkbtn small', title: 'Open this movement on the Operations Board', onclick: () => openMovement(d.movement_id) }, '↗')
+            : null),
+        h('span', { class: 'small muted' }, `added ${fmtDate(d.added_at.slice(0, 10))}`),
+        h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'File to Tank'),
+        h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Vessel / Barge'),
+        h('button', { class: 'btn xs', onclick: () => openDoc(d.id) }, 'Open'),
+        d.movement_id ? null : h('button', { class: 'btn xs danger', title: 'Delete this file from the document vault', onclick: () => discard(d) }, '×'));
+    })));
 }
 
 async function discard(d) {
@@ -761,11 +783,16 @@ export async function coaDialog(documentId) {
     return false;
   }
   let switchToUnit = false;
+  let chosenSwitchMid = r.document?.movement_id ?? null;
   const saved = await new Promise((resolve) => {
     let okSaved = false;
     const was = r.existing;
     const start = was || r;
     const byLabel = new Map(r.catalog.map((c) => [c.label.toLowerCase(), c]));
+    const movePicker = makeMovementPicker(r.movements || data?.movements || [], r.document?.movement_id ?? null, {
+      blankLabel: '— Not linked to a movement (shore tank certificate only) —',
+      onChange: (mid) => { chosenSwitchMid = mid; },
+    });
 
     const tank = h('select', {}, options(state.meta.tanks.map((t) => [t.id, `${t.id} · ${t.grade}`]), start.tank_id || '', { blank: true, blankLabel: 'choose tank…' }));
     const sampled = h('input', { type: 'date', value: start.sample_date || '' });
@@ -836,6 +863,7 @@ export async function coaDialog(documentId) {
         h('div', { class: 'f' }, h('label', {}, 'Tank'), tank, tankHint),
         h('div', { class: 'f' }, h('label', {}, 'Sample date'), sampled, dateHint),
         h('div', { class: 'f span2' }, h('label', {}, 'Lab / inspector'), lab),
+        h('div', { class: 'f span4' }, h('label', {}, 'Linked delivery / movement (optional)'), movePicker.el),
         h('div', { class: 'f span4' }, h('label', {}, 'Notes'), notes)),
       h('table', { class: 'sub coa-specs' },
         h('thead', {}, h('tr', {}, h('th', {}, 'Spec'), h('th', { class: 'num' }, 'Result'), h('th', {}, 'Unit'), h('th', {}))),
@@ -854,8 +882,12 @@ export async function coaDialog(documentId) {
       }
       if (!tank.value && !(await confirmDialog('No tank is chosen, so this certificate will be listed but will not show under any tank. Save it anyway?', { okLabel: 'Save without a tank' }))) return true;
       await post('/coas', {
-        document_id: r.document.id, tank_id: tank.value || null, sample_date: sampled.value,
-        lab: lab.value, notes: notes.value,
+        document_id: r.document.id,
+        tank_id: tank.value || null,
+        movement_id: movePicker.getValue(),
+        sample_date: sampled.value,
+        lab: lab.value,
+        notes: notes.value,
         specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
       });
       okSaved = true;
@@ -876,7 +908,7 @@ export async function coaDialog(documentId) {
   });
 
   if (switchToUnit) {
-    const res = await unitCoaDialog({ documentId, movementId: r.document?.movement_id });
+    const res = await unitCoaDialog({ documentId, movementId: chosenSwitchMid });
     return Boolean(res);
   }
   return saved;
@@ -898,6 +930,70 @@ function movementOptionLabel(m) {
   ].filter(Boolean).join(' · ');
 }
 
+function makeMovementPicker(movementsList, initialMid, { blankLabel = '— Choose delivery / movement —', onChange = null } = {}) {
+  let list = movementsList || [];
+  let currentVal = initialMid ? String(initialMid) : '';
+
+  const select = h('select', {
+    onchange: () => {
+      currentVal = select.value;
+      syncOpenBtn();
+      onChange?.(currentVal ? Number(currentVal) : null);
+    },
+  });
+  const filterInp = h('input', {
+    type: 'search',
+    class: 'coa-move-filter',
+    placeholder: 'Filter deliveries (code, cp, barge)…',
+    oninput: () => rebuildOptions(),
+  });
+  const openBtn = h('button', {
+    class: 'btn xs',
+    type: 'button',
+    title: 'Open the selected movement on the Operations Board',
+    onclick: () => { if (currentVal) openMovement(Number(currentVal)); },
+  }, 'Open ↗');
+
+  const syncOpenBtn = () => {
+    openBtn.classList.toggle('hidden', !currentVal);
+  };
+
+  const rebuildOptions = () => {
+    const q = filterInp.value.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/) : [];
+    const items = list.filter((m) => {
+      if (String(m.id) === currentVal) return true;
+      if (!tokens.length) return true;
+      const hay = [
+        m.move_code, m.move_date, fmtDate(m.move_date, true), m.movement_type,
+        m.side, m.grade, m.counterparty, m.transport, m.location, m.description,
+        ...((m.units || []).map((u) => u.name)),
+      ].filter(Boolean).join(' ').toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+    select.replaceChildren(...options(items.map((m) => [String(m.id), movementOptionLabel(m)]), currentVal, {
+      blank: true,
+      blankLabel,
+    }));
+    select.value = currentVal;
+    syncOpenBtn();
+  };
+
+  rebuildOptions();
+  const el = h('div', { class: 'coa-move-picker' },
+    select,
+    list.length > 5 ? filterInp : null,
+    openBtn);
+
+  return {
+    el,
+    select,
+    getValue: () => (select.value ? Number(select.value) : null),
+    setList: (nextList) => { list = nextList || []; filterInp.classList.toggle('hidden', list.length <= 5); rebuildOptions(); },
+    focus: () => select.focus(),
+  };
+}
+
 /** Create or edit a delivery's Vessel / Barge object and its COA specs (manual entry OR read from a file).
  *  Resolves to the updated movement detail object when saved, or null when cancelled. */
 export async function unitCoaDialog({
@@ -907,6 +1003,9 @@ export async function unitCoaDialog({
   documentId = null,
   defaultType = null,
 } = {}) {
+  // Only lock the movement banner by default when opened from inside a specific Movement Drawer (`movement` object passed);
+  // anywhere on the COAs tab (`movement` is null), the linked movement is immediately editable via the movement picker.
+  let lockedBanner = Boolean(movement);
   let catalog = data?.catalog || null;
   let movementsList = data?.movements || null;
   let readInfo = null;
@@ -920,7 +1019,7 @@ export async function unitCoaDialog({
       catalog = readInfo.catalog;
       if (!chosenMoveId && readInfo.movement_id) chosenMoveId = readInfo.movement_id;
     }
-    if (!catalog || (!movement && !movementsList)) {
+    if (!catalog || (!lockedBanner && !movementsList)) {
       const coasResp = await get('/coas');
       data = coasResp;
       catalog = coasResp.catalog;
@@ -938,7 +1037,8 @@ export async function unitCoaDialog({
     let savedMovement = null;
     let activeDocId = startDocId;
     let activeFilename = readInfo?.document?.filename || unit?.filename || null;
-    let editingUnit = unit ? { ...unit } : null;
+    const initialUnit = unit ? { ...unit } : null;
+    let editingUnit = initialUnit ? { ...initialUnit } : null;
 
     // If a file was dropped on a movement that already has a matching unit name, pre-select that unit for update!
     if (!editingUnit && movement && readInfo?.unit_name) {
@@ -964,16 +1064,34 @@ export async function unitCoaDialog({
     const initLab = editingUnit?.lab || readInfo?.lab || (movement?.inspector && movement.inspector !== 'N/A' ? movement.inspector : '') || '';
     const initNotes = editingUnit?.notes || '';
 
-    // Movement selector (when opened from COAs tab without a fixed movement)
-    const moveChoices = (movementsList || []).map((m) => [String(m.id), movementOptionLabel(m)]);
-    const moveSel = movement
-      ? null
-      : h('select', {}, options(moveChoices, chosenMoveId ? String(chosenMoveId) : '', { blank: true, blankLabel: '— Choose delivery / movement —' }));
+    const relinkNoteEl = h('div', { class: 'coa-relink-note hidden' });
+    const updateRelinkNote = () => {
+      if (initialUnit && chosenMoveId && chosenMoveId !== initialUnit.movement_id) {
+        const targetObj = (movementsList || []).find((m) => m.id === chosenMoveId) || (movement?.id === chosenMoveId ? movement : null);
+        const targetCode = targetObj?.move_code || `#${chosenMoveId}`;
+        relinkNoteEl.textContent = `Will move ${nameInp.value.trim() || initialUnit.name}${activeDocId ? ' (and its linked COA file)' : ''} from ${initialUnit.move_code || `#${initialUnit.movement_id}`} → ${targetCode} when saved.`;
+        relinkNoteEl.classList.remove('hidden');
+      } else {
+        relinkNoteEl.classList.add('hidden');
+        relinkNoteEl.textContent = '';
+      }
+    };
+
+    const movePicker = makeMovementPicker(movementsList || (movement ? [movement] : []), chosenMoveId, {
+      blankLabel: '— Choose delivery / movement —',
+      onChange: (mid) => {
+        chosenMoveId = mid;
+        if (!initialUnit) editingUnit = null;
+        updateRelinkNote();
+        refreshExistingUnits(chosenMoveId);
+      },
+    });
 
     const carrierSel = h('select', {}, options([['BARGE', 'Barge'], ['VESSEL', 'Vessel']], initCarrier));
     const nameInp = h('input', {
       type: 'text', value: initName, maxlength: 80, list: 'unit-coa-names',
       placeholder: 'e.g. KIRBY 28150 or MT NORD',
+      oninput: () => updateRelinkNote(),
     });
     const volInp = h('input', {
       type: 'text', class: 'num', value: initVol, placeholder: 'optional, e.g. 45,000',
@@ -1069,7 +1187,7 @@ export async function unitCoaDialog({
         const f = e.target.files?.[0];
         e.target.value = '';
         if (!f) return;
-        const targetMid = movement?.id || (moveSel?.value ? Number(moveSel.value) : null);
+        const targetMid = chosenMoveId || movement?.id || null;
         try {
           const up = await upload([f], {
             movementId: targetMid,
@@ -1169,16 +1287,23 @@ export async function unitCoaDialog({
     };
     renderFileStatus();
 
-    // Existing units helper when choosing a movement on the COAs tab
+    // Existing units helper when choosing a movement on the COAs tab (only when creating/filing, not moving an already-saved unit)
     const existingUnitSlot = h('div', { class: 'f span4 hidden' });
     const refreshExistingUnits = async (mid) => {
-      if (!mid) { existingUnitSlot.classList.add('hidden'); return; }
+      if (!mid) {
+        existingUnitSlot.classList.add('hidden');
+        if (!initialUnit) movement = null;
+        if (!activeDocId) renderFileStatus();
+        return;
+      }
       try {
         const mv = movement?.id === mid ? movement : await get(`/movements/${mid}`);
         movement = mv;
+        if (!activeDocId) renderFileStatus();
+        if (initialUnit) { existingUnitSlot.classList.add('hidden'); return; }
         if (!sampleInp.value) sampleInp.value = mv.move_date || '';
         const uList = mv.delivery_units || [];
-        if (uList.length && !unit) {
+        if (uList.length) {
           const sel = h('select', {
             onchange: (e) => {
               const uid = Number(e.target.value);
@@ -1213,16 +1338,45 @@ export async function unitCoaDialog({
       }
     };
 
-    if (moveSel) {
-      moveSel.addEventListener('change', () => {
-        chosenMoveId = moveSel.value ? Number(moveSel.value) : null;
-        editingUnit = null;
-        refreshExistingUnits(chosenMoveId);
-      });
-      if (chosenMoveId) refreshExistingUnits(chosenMoveId);
-    } else if (movement && !unit && (movement.delivery_units || []).length) {
-      refreshExistingUnits(movement.id);
+    if (!initialUnit && chosenMoveId) {
+      refreshExistingUnits(chosenMoveId);
     }
+
+    const moveSlotEl = h('div', { class: 'f span4' });
+    const renderMoveSlot = () => {
+      if (lockedBanner && movement) {
+        moveSlotEl.replaceChildren(
+          h('label', {}, 'Linked delivery / movement'),
+          h('div', { class: 'unit-move-banner' },
+            h('span', {}, movementOptionLabel(movement)),
+            h('button', {
+              class: 'btn xs',
+              type: 'button',
+              onclick: async () => {
+                if (!movementsList) {
+                  try {
+                    const coasResp = await get('/coas');
+                    data = coasResp;
+                    movementsList = coasResp.movements;
+                    movePicker.setList(movementsList);
+                  } catch (err) {
+                    toast(err.message, { kind: 'error' });
+                    return;
+                  }
+                }
+                lockedBanner = false;
+                renderMoveSlot();
+                movePicker.focus();
+              },
+            }, 'Change movement…')));
+      } else {
+        moveSlotEl.replaceChildren(
+          h('label', {}, 'Linked delivery / movement'),
+          movePicker.el,
+          relinkNoteEl);
+      }
+    };
+    renderMoveSlot();
 
     const knownNames = new Set([
       ...(state.board?.unit_names || []),
@@ -1235,11 +1389,7 @@ export async function unitCoaDialog({
       fileStatusEl,
       leadEl,
       h('div', { class: 'form-grid' },
-        moveSel
-          ? h('div', { class: 'f span4' }, h('label', {}, 'Delivery / movement'), moveSel)
-          : h('div', { class: 'f span4' },
-              h('label', {}, 'Delivery'),
-              h('div', { class: 'unit-move-banner' }, movementOptionLabel(movement))),
+        moveSlotEl,
         existingUnitSlot,
         multiUnitSlot,
         h('div', { class: 'f' }, h('label', {}, 'Carrier'), carrierSel),
@@ -1263,10 +1413,10 @@ export async function unitCoaDialog({
       h('datalist', { id: 'unit-coa-names' }, [...knownNames].filter(Boolean).map((n) => h('option', { value: n }))));
 
     const save = async () => {
-      const mid = movement?.id || (moveSel?.value ? Number(moveSel.value) : null);
+      const mid = lockedBanner ? (movement?.id || null) : movePicker.getValue();
       if (!mid) {
         toast('Choose the delivery / movement this vessel or barge belongs to', { kind: 'warn' });
-        moveSel?.focus();
+        movePicker.focus();
         return true;
       }
       const nm = nameInp.value.trim();
@@ -1283,6 +1433,7 @@ export async function unitCoaDialog({
         return true;
       }
       const payload = {
+        movement_id: mid,
         unit_type: carrierSel.value,
         name: nm,
         volume_bbl: volParsed,
@@ -1293,9 +1444,13 @@ export async function unitCoaDialog({
         specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
       };
       if (editingUnit) {
+        const movedFromOld = editingUnit.movement_id && editingUnit.movement_id !== mid;
         savedMovement = await put(`/delivery-units/${editingUnit.id}`, payload);
-        toast(`Updated ${nm} on ${savedMovement.move_code}`);
+        toast(movedFromOld
+          ? `Moved ${nm} to ${savedMovement.move_code}`
+          : `Updated ${nm} on ${savedMovement.move_code}`);
       } else {
+        delete payload.movement_id;
         if (splitMultiChk?.checked && readInfo?.unit_names?.length > 1) {
           payload.names = readInfo.unit_names;
         }
