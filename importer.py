@@ -23,7 +23,7 @@ from openpyxl.utils.datetime import from_excel
 
 from app import config, db, domain
 from app.constants import (
-    INSPECTORS, LINKAGE_RE, LOCATIONS, TANK_SEED, TRADE_RE, default_bbl_per_unit, parse_term,
+    INCOTERMS, INSPECTORS, LINKAGE_RE, LOCATIONS, TANK_SEED, TRADE_RE, default_bbl_per_unit, parse_term,
 )
 
 DEFAULT_SOURCE = r"c:\Users\wroehr\Downloads\Fuel Oil Schedule sample.xlsx"
@@ -522,7 +522,7 @@ def _movement_from_row(r: int, d: date, cells: dict, legs: list[dict], linkage_f
     linkage = clean_linkage(i)
     t4 = clean_t4(e)
     transport = " / ".join(f.splitlines()) or None
-    incoterm = g.upper() if g.upper() in ("FOB", "DAP", "CIF", "N/A") else None
+    incoterm = g.upper() if g.upper() in INCOTERMS else None
     leg_grades = {domain_grade(leg["tank_id"]) for leg in legs}
     fallback_grade = leg_grades.pop() if len(leg_grades) == 1 else None
     deals = build_deals(dcol, c, mtype, incoterm, fallback_grade)

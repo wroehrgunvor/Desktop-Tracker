@@ -5,6 +5,7 @@ full in-memory snapshot loaded per request.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -12,7 +13,8 @@ from datetime import date, timedelta
 
 from . import lists
 from .constants import (
-    FINAL_REPORT, PRE_GAUGE_STAGES, STAGES, contract_bbl, default_bbl_per_unit, grade_family,
+    FINAL_REPORT, INCOTERM_INFO, PRE_GAUGE_STAGES, SEA_INCOTERMS, SEA_TO_ANY_INCOTERM, STAGES, contract_bbl,
+    default_bbl_per_unit, grade_family,
 )
 
 MISMATCH_TOL = 0.10
@@ -52,7 +54,8 @@ class Dataset:
     unassigned_docs: list[dict]
     gauges: list[dict]
     added: dict[str, list[str]] = field(default_factory=dict)  # what the desk added to the drop-down lists
-    terms: dict[str, dict] = field(default_factory=dict)  # monthly volume of each term contract, by contract #
+    terms: dict[str, dict] = field(default_factory=dict)  # term contracts, by contract # (term_stem)
+    term_months: dict[tuple[str, str], dict] = field(default_factory=dict)  # per-month overrides, by (term_stem, YYYY-MM)
     done: dict[tuple[int, str], dict] = field(default_factory=dict)  # To Do lines ticked off by hand, by (movement, line)
     tank_by_id: dict[str, dict] = field(init=False)
 
@@ -91,11 +94,16 @@ def load(conn) -> Dataset:
     except sqlite3.OperationalError:  # a database from before term contracts had a monthly volume
         terms = {}
     try:
+        term_months = {(r["term_stem"], r["month"]): r for r in rows("SELECT * FROM term_months")}
+    except sqlite3.OperationalError:
+        term_months = {}
+    try:
         done = {(r["movement_id"], r["line"]): r for r in rows("SELECT * FROM todo_done")}
     except sqlite3.OperationalError:  # a database from before To Do lines could be ticked off
         done = {}
     return Dataset(
         terms=terms,
+        term_months=term_months,
         done=done,
         tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
         movements=movements,
@@ -271,10 +279,15 @@ def movement_balance(ds: Dataset, movement_id: int) -> dict | None:
         return None
     arriving, leaving = buys + tank_out, sells + tank_in
     gap = abs(arriving - leaving)
+    tol = BALANCE_TOL
+    for d in ds.deals.get(movement_id, []):
+        tc = ds.terms.get(d.get("term_stem") or "")
+        if tc and tc.get("tolerance_pct") is not None:
+            tol = max(tol, float(tc["tolerance_pct"]) / 100.0)
     return {
         "buys": buys, "tank_out": tank_out, "sells": sells, "tank_in": tank_in,
         "arriving": arriving, "leaving": leaving, "gap": gap, "gap_pct": gap / max(arriving, leaving),
-        "balanced": gap <= BALANCE_TOL * max(arriving, leaving),
+        "balanced": gap <= tol * max(arriving, leaving),
     }
 
 
@@ -480,20 +493,33 @@ def stage_gaps(ds: Dataset, m: dict) -> list[str]:
     return gaps
 
 
+LEGACY_INCOTERM_INFO = {
+    "DES": {
+        "name": "Delivered Ex Ship (legacy; Incoterms 2020 uses DAP)",
+        "mode": "sea",
+        "rule": "Seller delivers on arriving vessel at destination port & bears sea risk; buyer clears import & discharges.",
+    },
+}
+
+
 def incoterm_reminders(ds: Dataset, m: dict) -> list[dict]:
     laycan = parse_date(m.get("window_start")) or parse_date(m["move_date"])
+    bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+    mtype = m.get("movement_type") or ""
     transport = (m.get("transport") or "").strip()
     vessel_named = bool(transport) and transport.upper() != "TBN"
     docs = {d["doc_type"] for d in ds.docs.get(m["id"], [])}
     has_t4 = bool((m.get("t4_number") or "").strip())
     has_inspector = bool(m.get("inspector"))
+    has_shipping_doc = bool(docs & {"BOL", FINAL_REPORT, "Invoice"})
     out = []
     seen = set()
     for d in ds.deals.get(m["id"], []):
-        inco, side = d.get("incoterm"), d["side"]
-        if inco not in ("FOB", "DAP", "CIF") or side not in ("BUY", "SELL"):
+        inco, side = (d.get("incoterm") or "").strip().upper(), d["side"]
+        if not inco or inco == "N/A" or side not in ("BUY", "SELL"):
             continue
-        key = (inco, side, bool(d.get("is_platts_window")))
+        platts = bool(d.get("is_platts_window"))
+        key = (inco, side, d.get("counterparty") or "", platts)
         if key in seen:
             continue
         seen.add(key)
@@ -505,24 +531,114 @@ def incoterm_reminders(ds: Dataset, m: dict) -> list[dict]:
             items.append({"text": text, "due": due.isoformat() if due else None, "ok": ok, "key": key, "by": by})
 
         day_before = laycan - timedelta(days=1) if laycan else None
+        platts_due = laycan - timedelta(days=3) if platts and laycan else None
+        nom_label = "Our BOSTCO terminal nomination" + (" (72h pre-laycan, Platts window)" if platts else "")
+
+        # --- Origin / buyer-arranged main carriage: FOB, FAS, FCA, EXW ---
         if inco == "FOB" and side == "SELL":
-            platts = bool(d.get("is_platts_window"))
-            item("Our BOSTCO terminal nomination" + (" (72h pre-laycan, Platts window)" if platts else ""),
-                 has_t4, "t4", "us", laycan - timedelta(days=3) if platts and laycan else None)
+            if bostco:
+                item(nom_label, has_t4, "t4", "us", platts_due)
             item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
             item(f"{who} nominates vessel/barge", vessel_named, "transport", "them")
         elif inco == "FOB" and side == "BUY":
             item(f"We nominate vessel/barge to {who}", vessel_named, "transport", "us")
             item(f"{who} terminal nomination + COA (day before laycan)", "COA" in docs, "coa", "them", day_before)
-        elif side == "BUY":  # DAP / CIF purchase: seller delivers to us
-            item(f"{who} nominates vessel/barge/railcars & ETA", vessel_named, "transport", "them")
-            item("We clear dock/track at terminal", has_t4, "t4", "us")
+        elif inco == "FAS" and side == "SELL":
+            if bostco:
+                item(nom_label, has_t4, "t4", "us", platts_due)
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            item(f"{who} nominates vessel & loads alongside", vessel_named, "transport", "them")
+        elif inco == "FAS" and side == "BUY":
+            item(f"We nominate vessel & loading to {who}", vessel_named, "transport", "us")
+            item(f"{who} alongside delivery + COA (day before laycan)", "COA" in docs, "coa", "them", day_before)
+        elif inco == "FCA" and side == "SELL":
+            if bostco:
+                item(nom_label, has_t4, "t4", "us", platts_due)
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            item(f"{who} nominates carrier (rail/truck/barge)", vessel_named, "transport", "them")
+        elif inco == "FCA" and side == "BUY":
+            item(f"We nominate carrier to {who}", vessel_named, "transport", "us")
+            item(f"{who} loads carrier + COA (day before laycan)", "COA" in docs, "coa", "them", day_before)
+        elif inco == "EXW" and side == "SELL":
+            if bostco:
+                item("Our BOSTCO tank release (T4)", has_t4, "t4", "us")
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            item(f"{who} arranges pickup, loading & export", vessel_named, "transport", "them")
+        elif inco == "EXW" and side == "BUY":
+            item(f"We arrange carrier, loading & export at {who}", vessel_named, "transport", "us")
+            item(f"{who} tank release + COA (day before laycan)", "COA" in docs, "coa", "them", day_before)
+
+        # --- Seller-paid carriage, risk passes at load port / origin handover: CFR, CIF, CPT, CIP ---
+        elif inco in ("CFR", "CIF") and side == "SELL":
+            if bostco:
+                item(nom_label, has_t4, "t4", "us", platts_due)
+            item(f"We nominate vessel/barge & ETA to {who}", vessel_named, "transport", "us")
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            if inco == "CIF":
+                item(f"Clause C insurance & B/L to {who}", has_shipping_doc, "insurance", "us")
+        elif inco in ("CFR", "CIF") and side == "BUY":
+            item(f"{who} nominates vessel/barge & ETA", vessel_named, "transport", "them")
+            coa_label = (f"{who} COA & Clause C insurance (day before laycan)" if inco == "CIF"
+                         else f"{who} loadport COA (day before laycan)")
+            item(coa_label, "COA" in docs, "coa", "them", day_before)
+            if bostco:
+                item("We clear dock at terminal", has_t4, "t4", "us")
+            item("We appoint discharge inspector", has_inspector, "inspector", "us")
+        elif inco in ("CPT", "CIP") and side == "SELL":
+            if bostco:
+                item(nom_label, has_t4, "t4", "us", platts_due)
+            item(f"We nominate carrier & ETA to {who}", vessel_named, "transport", "us")
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            if inco == "CIP":
+                item(f"Clause A insurance & shipping doc to {who}", has_shipping_doc, "insurance", "us")
+        elif inco in ("CPT", "CIP") and side == "BUY":
+            item(f"{who} nominates carrier & ETA", vessel_named, "transport", "them")
+            coa_label = (f"{who} COA & Clause A insurance (day before laycan)" if inco == "CIP"
+                         else f"{who} origin COA (day before laycan)")
+            item(coa_label, "COA" in docs, "coa", "them", day_before)
+            if bostco:
+                item("We clear dock/track at terminal", has_t4, "t4", "us")
             item("We appoint inspector", has_inspector, "inspector", "us")
-        else:  # DAP / CIF sale: we deliver
+
+        # --- Destination / delivered terms, seller bears transit risk: DAP, DPU, DDP (+ legacy DES) ---
+        elif inco == "DPU" and side == "BUY":
+            item(f"{who} nominates transport, ETA & unloads", vessel_named, "transport", "them")
+            if bostco:
+                item("We clear dock/track & import customs", has_t4, "t4", "us")
+            item("We appoint inspector", has_inspector, "inspector", "us")
+        elif inco == "DPU" and side == "SELL":
+            item(f"We nominate transport, ETA & unload at {who}", vessel_named, "transport", "us")
+            item(f"COA to {who} (day before laycan)", "COA" in docs, "coa", "us", day_before)
+            item(f"{who} clears import & receiving tank", has_inspector, "inspector", "them")
+        elif inco == "DDP" and side == "BUY":
+            item(f"{who} nominates transport, ETA & clears duties", vessel_named, "transport", "them")
+            if bostco:
+                item("We clear dock/track at terminal", has_t4, "t4", "us")
+            item("We appoint inspector", has_inspector, "inspector", "us")
+        elif inco == "DDP" and side == "SELL":
+            item(f"We nominate vessel/barge/railcars & ETA to {who}", vessel_named, "transport", "us")
+            item("We clear import customs & pay duties (DDP)", has_shipping_doc, "customs", "us")
+            item(f"{who} clears dock/track & appoints inspector", has_inspector, "inspector", "them")
+        elif inco in ("DAP", "DES") and side == "BUY":
+            item(f"{who} nominates vessel/barge/railcars & ETA", vessel_named, "transport", "them")
+            if bostco:
+                item("We clear dock/track at terminal", has_t4, "t4", "us")
+            item("We appoint inspector", has_inspector, "inspector", "us")
+        elif inco in ("DAP", "DES") and side == "SELL":
             item(f"We nominate vessel/barge/railcars & ETA to {who}", vessel_named, "transport", "us")
             item(f"{who} clears dock/track & appoints inspector", has_inspector, "inspector", "them")
-        out.append({"incoterm": inco, "side": side, "counterparty": d.get("counterparty"), "deal_id": d["id"],
-                    "items": items})
+        else:
+            continue
+
+        info = INCOTERM_INFO.get(inco) or LEGACY_INCOTERM_INFO.get(inco) or {}
+        mode_note = None
+        if inco in SEA_INCOTERMS and mtype and mtype not in ("VESSEL", "BARGE", "TANK TRANSFER", "BOOKOUT"):
+            equiv = SEA_TO_ANY_INCOTERM[inco]
+            mode_note = f"{inco} is a sea/inland-waterway rule — for {mtype.lower()} moves Incoterms 2020 uses {equiv}."
+        out.append({
+            "incoterm": inco, "name": info.get("name"), "summary": info.get("rule"), "mode_note": mode_note,
+            "side": side, "counterparty": d.get("counterparty"), "deal_id": d["id"], "items": items,
+        })
     return out
 
 
@@ -595,12 +711,14 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
             bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
             covered = set()  # checklist items the incoterm already words, with whose job they are
             for reminder in incoterm_reminders(ds, m):
+                rule_tip = (f"{reminder['incoterm']} — {reminder['name']}: {reminder['summary']}"
+                            if reminder.get("name") and reminder.get("summary") else reminder.get("summary"))
                 for it in reminder["items"]:
                     if it["key"] == "t4" and not bostco:
                         continue  # a T4 # is BOSTCO's
                     covered.add(it["key"])
                     if not it["ok"]:
-                        lines.append((it["key"], it["text"], it["by"], parse_date(it["due"]) or laycan, None, None,
+                        lines.append((it["key"], it["text"], it["by"], parse_date(it["due"]) or laycan, None, rule_tip,
                                       f"{it['key']}:leg{reminder['deal_id']}"))
             unmet = [it["key"] for step in stage_checklist(ds, m) if step["stage"] in PRE_GAUGE_STAGES
                      for it in step["items"] if not it["ok"]]
@@ -702,12 +820,88 @@ def tank_strip(ds: Dataset, proj: Projection, today: date) -> list[dict]:
 
 
 LIFTED_STAGES = ("Gauged", "Actualized")  # the oil has moved
+_Z_STEM_RE = re.compile(r"^Z[PS]\d+$")
 
 
-def term_summary(ds: Dataset, month: str | None = None) -> list[dict]:
+def _lifting_tank_figures(ds: Dataset, m: dict, deal: dict) -> tuple[float | None, float | None, bool]:
+    """Informational (planned_bbl, actual_bbl, shared) from tank legs on `m` matching `deal`'s direction and grade."""
+    side = deal.get("side")
+    if side not in ("BUY", "SELL"):
+        return None, None, False
+    sign = 1 if side == "BUY" else -1
+    tlegs = [
+        leg for leg in ds.legs.get(m["id"], [])
+        if (leg.get("actual_bbl") or 0) * sign > 0 or (leg.get("planned_bbl") or 0) * sign > 0
+    ]
+    if not tlegs:
+        return None, None, False
+    family = grade_family(deal["grade"]) if deal.get("grade") else None
+    if family:
+        by_grade = [leg for leg in tlegs if ds.tank_by_id.get(leg["tank_id"], {}).get("grade") == family]
+        if by_grade:
+            tlegs = by_grade
+    siblings = [
+        x for x in ds.deals.get(m["id"], [])
+        if x["side"] == side and (not family or not x.get("grade") or grade_family(x["grade"]) == family)
+    ]
+    shared = len(siblings) > 1
+    share = 1.0
+    if shared:
+        my_bbl = deal_bbl(deal)
+        sib_bbls = [deal_bbl(x) for x in siblings]
+        total_sib = sum(b for b in sib_bbls if b is not None)
+        if my_bbl is not None and all(b is not None for b in sib_bbls) and total_sib > 0:
+            share = my_bbl / total_sib
+        else:
+            return None, None, True
+    planned = (
+        round(abs(sum(float(leg["planned_bbl"]) for leg in tlegs if leg.get("planned_bbl") is not None)) * share, 2)
+        if any(leg.get("planned_bbl") is not None for leg in tlegs) else None
+    )
+    actual = (
+        round(abs(sum(float(leg["actual_bbl"]) for leg in tlegs)) * share, 2)
+        if all(leg.get("actual_bbl") is not None for leg in tlegs) else None
+    )
+    return planned, actual, shared
+
+
+AUTO_STEM_PREFIX = "TC-"
+
+
+def is_auto_stem(stem: str | None) -> bool:
+    """True when a term contract's `term_stem` was auto-generated from Counterparty + Grade rather than a deal #."""
+    return bool(stem and stem.startswith(AUTO_STEM_PREFIX))
+
+
+def _shift_ym(ym: str, delta: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7])
+    total = (y * 12 + (m - 1)) + delta
+    ny, nm = divmod(total, 12)
+    return f"{ny:04d}-{nm + 1:02d}"
+
+
+def _ym_span(start_ym: str, end_ym: str, limit: int = 18) -> list[str]:
+    out = []
+    cur = start_ym
+    while cur <= end_ym and len(out) < limit:
+        out.append(cur)
+        cur = _shift_ym(cur, 1)
+    return out
+
+
+def term_summary(ds: Dataset, month: str | None = None, include_archived: bool = False) -> list[dict]:
     """Term contracts and their liftings; for `month` (YYYY-MM), what was lifted and what is still scheduled
-    against the contract's monthly volume. Liftings count at their contract quantity."""
+    against the contract's monthly volume. Liftings count at their nominated (contract) quantity.
+
+    Contracts are identified and sorted primarily by Counterparty then Grade, and classified as
+    `active`, `upcoming`, `past`, or `archived` relative to `month`.
+    """
     groups: dict[str, dict] = {}
+    for stem in ds.terms:
+        groups[stem] = {
+            "term_stem": stem, "sides": set(), "counterparties": set(), "grades": set(),
+            "liftings": [],
+        }
     for mid, deals in ds.deals.items():
         m = ds.movements.get(mid)
         if not m:
@@ -725,50 +919,240 @@ def term_summary(ds: Dataset, month: str | None = None) -> list[dict]:
                 g["counterparties"].add(d["counterparty"])
             if d.get("grade"):
                 g["grades"].add(d["grade"])
+            planned_tank, actual_tank, shared_tank = _lifting_tank_figures(ds, m, d)
+            eff_month = d.get("term_month") or m["move_date"][:7]
             g["liftings"].append({
+                "deal_id": d["id"],
                 "lifting_no": d.get("term_lifting_no"),
                 "trade_number": d.get("trade_number"),
                 "movement_id": mid,
                 "move_code": m["move_code"],
                 "move_date": m["move_date"],
+                "term_month": d.get("term_month"),
+                "effective_month": eff_month,
                 "stage": m["stage"],
+                "movement_type": m["movement_type"],
+                "location": m["location"],
+                "transport": m.get("transport"),
+                "side": d["side"],
+                "counterparty": d.get("counterparty"),
                 "grade": d.get("grade"),
+                "incoterm": d.get("incoterm"),
+                "contract_qty": d.get("contract_qty"),
+                "contract_unit": d.get("contract_unit"),
+                "est_bbl_per_unit": d.get("est_bbl_per_unit"),
                 "bbl_equiv": deal_bbl(d),
+                "planned_tank_bbl": planned_tank,
+                "actual_bbl": actual_tank,
+                "tank_shared": shared_tank,
+                "notes": d.get("notes"),
                 "description": m.get("description"),
             })
     out = []
     for g in groups.values():
-        lifts = sorted(g["liftings"], key=lambda x: (x["lifting_no"] or 0, x["move_date"]))
+        stem = g["term_stem"]
+        contract = ds.terms.get(stem)
+        archived = bool(contract.get("archived")) if contract else False
+        if archived and not include_archived:
+            continue
+        lifts = sorted(g["liftings"], key=lambda x: (x["lifting_no"] or 0, x["move_date"], x["deal_id"]))
         numbers = [x["lifting_no"] for x in lifts if x["lifting_no"] is not None]
-        contract = ds.terms.get(g["term_stem"])
-        in_month = [x for x in lifts if month and x["move_date"][:7] == month]
-        lifted = sum(x["bbl_equiv"] or 0 for x in in_month if x["stage"] in LIFTED_STAGES)
-        scheduled = sum(x["bbl_equiv"] or 0 for x in in_month if x["stage"] not in LIFTED_STAGES)
-        # A monthly volume in MT is converted at the grade of the contract's latest lifting.
-        grade = max(lifts, key=lambda x: x["move_date"])["grade"]
-        monthly_bbl = contract_bbl(contract["monthly_qty"], contract["monthly_unit"], grade) if contract else None
+        latest = max(lifts, key=lambda x: x["move_date"]) if lifts else None
+
+        explicit_side = contract.get("side") if contract else None
+        side = explicit_side or ("/".join(sorted(g["sides"])) if g["sides"] else "SELL")
+        counterparty = (contract.get("counterparty") if contract else None) or (
+            ", ".join(sorted(g["counterparties"])) or None
+        )
+        grade = (contract.get("grade") if contract else None) or (", ".join(sorted(g["grades"])) or None)
+        incoterm = (contract.get("incoterm") if contract else None) or (latest.get("incoterm") if latest else None)
+        start_month = contract.get("start_month") if contract else None
+        end_month = contract.get("end_month") if contract else None
+        tolerance_pct = contract.get("tolerance_pct") if contract else None
+        notes = contract.get("notes") if contract else None
+
+        has_deal_stem = not is_auto_stem(stem)
+        display_stem = stem if has_deal_stem else None
+        if counterparty and grade:
+            title = f"{counterparty} · {grade}"
+        elif counterparty:
+            title = counterparty
+        elif grade and display_stem:
+            title = f"{grade} ({display_stem})"
+        else:
+            title = grade or display_stem or stem
+
+        base_qty = contract["monthly_qty"] if contract else None
+        base_unit = contract["monthly_unit"] if contract and base_qty is not None else (
+            contract.get("monthly_unit") if contract else None
+        )
+        # A monthly volume in MT is converted at the contract's explicit grade, or the grade of its latest lifting.
+        conv_grade = (contract.get("grade") if contract else None) or (latest["grade"] if latest else None)
+
+        def calc_for_month(ym: str | None) -> tuple[dict, dict]:
+            ym_in_period = bool(
+                not ym or ((not start_month or ym >= start_month) and (not end_month or ym <= end_month))
+            )
+            ym_row = ds.term_months.get((stem, ym)) if ym else None
+            if ym_row and ym_row.get("target_qty") is not None:
+                ym_qty = ym_row["target_qty"]
+                ym_unit = ym_row.get("target_unit") or (contract.get("monthly_unit") if contract else None) or "KB"
+                ym_ovr = True
+            elif ym_in_period and base_qty is not None:
+                ym_qty = base_qty
+                ym_unit = contract["monthly_unit"]
+                ym_ovr = False
+            else:
+                ym_qty = None
+                ym_unit = (contract.get("monthly_unit") if contract else None) or "KB"
+                ym_ovr = False
+
+            ym_bbl = contract_bbl(ym_qty, ym_unit, conv_grade) if ym_qty is not None else None
+            ym_lifts = [x for x in lifts if ym and x["effective_month"] == ym]
+            ym_lifted = sum(x["bbl_equiv"] or 0 for x in ym_lifts if x["stage"] in LIFTED_STAGES)
+            ym_sched = sum(x["bbl_equiv"] or 0 for x in ym_lifts if x["stage"] not in LIFTED_STAGES)
+            ym_nom = ym_lifted + ym_sched
+            ym_rem = ym_bbl - ym_nom if ym_bbl is not None else None
+            ym_tol = (
+                ym_bbl * float(tolerance_pct) / 100.0
+                if ym_bbl is not None and tolerance_pct is not None else None
+            )
+            ym_within = bool(
+                ym_tol is not None and ym_rem is not None and (ym_nom > 0 or ym_bbl == 0) and abs(ym_rem) <= ym_tol + 1e-6
+            )
+            return (
+                {
+                    "month": ym,
+                    "liftings": len(ym_lifts),
+                    "lifted_bbl": ym_lifted,
+                    "scheduled_bbl": ym_sched,
+                    "monthly_bbl": ym_bbl,
+                    "remaining_bbl": ym_rem,
+                },
+                {
+                    "in_period": ym_in_period,
+                    "effective_qty": ym_qty,
+                    "effective_unit": ym_unit if ym_qty is not None else (base_unit or "KB"),
+                    "is_override": ym_ovr,
+                    "override_qty": ym_row["target_qty"] if ym_row else None,
+                    "override_unit": ym_row.get("target_unit") if ym_row else None,
+                    "notes": ym_row.get("notes") if ym_row else None,
+                    "nominated_bbl": ym_nom,
+                    "actual_bbl": sum(x["actual_bbl"] or 0 for x in ym_lifts if x["actual_bbl"] is not None),
+                    "tolerance_bbl": ym_tol,
+                    "within_tolerance": ym_within,
+                },
+            )
+
+        mo_summary, mo_detail = calc_for_month(month)
+        lift_months = [x["effective_month"] for x in lifts if x.get("effective_month")]
+        has_month_activity = bool(mo_summary["liftings"]) or mo_detail["is_override"]
+
+        if archived:
+            period_status = "archived"
+        elif not month or has_month_activity:
+            period_status = "active"
+        elif start_month and month < start_month:
+            period_status = "upcoming"
+        elif end_month and month > end_month:
+            period_status = "past"
+        elif contract is not None:
+            period_status = "active"
+        elif lift_months and min(lift_months) > month:
+            period_status = "upcoming"
+        elif lift_months and max(lift_months) < month:
+            period_status = "past"
+        else:
+            period_status = "active"
+
+        # Build compact multi-month timeline across the contract's period + active/override months
+        timeline_months: set[str] = set(lift_months)
+        for (s_key, m_key) in ds.term_months:
+            if s_key == stem and m_key:
+                timeline_months.add(m_key)
+        if start_month and end_month:
+            timeline_months.update(_ym_span(start_month, end_month, limit=18))
+        elif month:
+            anchor = start_month if (start_month and start_month > month) else month
+            for d_m in (-1, 0, 1, 2):
+                cand = _shift_ym(anchor, d_m)
+                if (not start_month or cand >= start_month) and (not end_month or cand <= end_month):
+                    timeline_months.add(cand)
+        if month:
+            timeline_months.add(month)
+
+        months_overview = []
+        for ym in sorted(timeline_months)[-18:]:
+            ym_mo, ym_md = calc_for_month(ym)
+            months_overview.append({
+                "month": ym,
+                "in_period": ym_md["in_period"],
+                "is_override": ym_md["is_override"],
+                "effective_qty": ym_md["effective_qty"],
+                "effective_unit": ym_md["effective_unit"],
+                "monthly_bbl": ym_mo["monthly_bbl"],
+                "lifted_bbl": ym_mo["lifted_bbl"],
+                "scheduled_bbl": ym_mo["scheduled_bbl"],
+                "nominated_bbl": ym_md["nominated_bbl"],
+                "remaining_bbl": ym_mo["remaining_bbl"],
+                "within_tolerance": ym_md["within_tolerance"],
+                "liftings": ym_mo["liftings"],
+                "notes": ym_md["notes"],
+            })
+
+        next_no = (max(numbers) + 1) if numbers else 1
+        has_dot_trades = has_deal_stem and (
+            bool(_Z_STEM_RE.match(stem)) or any((x.get("trade_number") or "").startswith(f"{stem}.") for x in lifts)
+        )
         out.append({
-            "monthly_qty": contract["monthly_qty"] if contract else None,
-            "monthly_unit": contract["monthly_unit"] if contract else None,
-            "month": {
-                "month": month, "liftings": len(in_month), "lifted_bbl": lifted, "scheduled_bbl": scheduled,
-                "monthly_bbl": monthly_bbl,
-                "remaining_bbl": monthly_bbl - lifted - scheduled if monthly_bbl is not None else None,
-            },
-            "term_stem": g["term_stem"],
-            "side": "/".join(sorted(g["sides"])),
-            "counterparty": ", ".join(sorted(g["counterparties"])) or None,
-            "grade": ", ".join(sorted(g["grades"])) or None,
+            "term_stem": stem,
+            "has_deal_stem": has_deal_stem,
+            "display_stem": display_stem,
+            "title": title,
+            "period_status": period_status,
+            "is_manual": bool(contract),
+            "archived": archived,
+            "side": side,
+            "explicit_side": explicit_side,
+            "counterparty": counterparty,
+            "explicit_counterparty": contract.get("counterparty") if contract else None,
+            "grade": grade,
+            "explicit_grade": contract.get("grade") if contract else None,
+            "incoterm": incoterm,
+            "explicit_incoterm": contract.get("incoterm") if contract else None,
+            "monthly_qty": base_qty,
+            "monthly_unit": base_unit,
+            "tolerance_pct": tolerance_pct,
+            "start_month": start_month,
+            "end_month": end_month,
+            "notes": notes,
+            "month": mo_summary,
+            "month_detail": mo_detail,
+            "months_overview": months_overview,
             "lifting_count": len(lifts),
             "latest_lifting_no": max(numbers) if numbers else None,
-            "last_date": max(x["move_date"] for x in lifts),
+            "next_lifting_no": next_no,
+            "next_trade_number": f"{stem}.{next_no:03d}" if has_dot_trades else None,
+            "last_lifting_qty": latest.get("contract_qty") if latest else None,
+            "last_lifting_unit": latest.get("contract_unit") if latest else None,
+            "default_movement_type": latest["movement_type"] if latest else "BARGE",
+            "default_location": latest["location"] if latest else "BOSTCO",
+            "last_date": latest["move_date"] if latest else "",
             "total_bbl": sum(x["bbl_equiv"] or 0 for x in lifts),
             "missing_numbers": sorted(set(range(1, max(numbers) + 1)) - set(numbers)) if numbers else [],
             "liftings": lifts,
         })
-    # contracts with something in the month first, then the most recently lifted
-    out.sort(key=lambda g: g["last_date"], reverse=True)
-    out.sort(key=lambda g: not (g["month"]["liftings"] or g["monthly_qty"]))
+
+    status_rank = {"active": 0, "upcoming": 1, "past": 2, "archived": 3}
+    out.sort(key=lambda t: (
+        status_rank.get(t["period_status"], 9),
+        0 if t["counterparty"] else 1,
+        (t["counterparty"] or "").lower(),
+        (t["grade"] or "").lower(),
+        0 if t["side"] == "BUY" else 1,
+        t["start_month"] or "",
+        t["term_stem"],
+    ))
     return out
 
 

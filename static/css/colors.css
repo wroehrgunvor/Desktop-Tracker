@@ -49,10 +49,18 @@
   --c-loc-freeport: #dce9f8;     --c-loc-freeport-ink: #1f3a5c;
   --c-loc-bookout: #ffc7ce;      --c-loc-bookout-ink: #7a1620;
 
-  /* incoterm — sheet: FOB pink, DAP periwinkle, N/A grey (CIF is not in the sheet) */
-  --c-inco-fob: #ff9ad5;         --c-inco-fob-ink: #5c0b3c;
-  --c-inco-dap: #a9a9f5;         --c-inco-dap-ink: #1c1c6b;
-  --c-inco-cif: #a8dadc;         --c-inco-cif-ink: #0b4a4d;
+  /* incoterm — sheet: FOB pink, DAP periwinkle, N/A grey; Incoterms 2020 grouped by origin / C-terms / D-terms */
+  --c-inco-fob: #ff9ad5;         --c-inco-fob-ink: #4e0732;
+  --c-inco-fas: #fbc4cf;         --c-inco-fas-ink: #5e1424;
+  --c-inco-fca: #fdd8b5;         --c-inco-fca-ink: #5c2b06;
+  --c-inco-exw: #ede3c8;         --c-inco-exw-ink: #4a3b14;
+  --c-inco-cfr: #bae1f7;         --c-inco-cfr-ink: #0c3c5c;
+  --c-inco-cif: #a8dadc;         --c-inco-cif-ink: #073c3f;
+  --c-inco-cpt: #bfe8d7;         --c-inco-cpt-ink: #0e4732;
+  --c-inco-cip: #cdeac0;         --c-inco-cip-ink: #1d4710;
+  --c-inco-dap: #a9a9f5;         --c-inco-dap-ink: #14145c;
+  --c-inco-dpu: #d4bbf7;         --c-inco-dpu-ink: #381466;
+  --c-inco-ddp: #e5c1e8;         --c-inco-ddp-ink: #521257;
   --c-inco-na: #d9d9d9;          --c-inco-na-ink: #3a3a3a;
 
   /* inspector — sheet (SGS is not in the sheet) */
@@ -129,10 +137,18 @@ table.grid td.lk-done { background: var(--c-linked) !important; color: var(--c-l
   background: var(--c-inco-na); color: var(--c-inco-na-ink); white-space: nowrap;
 }
 .ck-fill { font-size: 11.5px; padding: 1px 7px; letter-spacing: 0; }
-.ck-fill.added { background: var(--c-added); color: var(--c-added-ink); }
+.inco.added, .ck-fill.added { background: var(--c-added); color: var(--c-added-ink); }
 .inco-FOB { background: var(--c-inco-fob); color: var(--c-inco-fob-ink); }
-.inco-DAP { background: var(--c-inco-dap); color: var(--c-inco-dap-ink); }
+.inco-FAS { background: var(--c-inco-fas); color: var(--c-inco-fas-ink); }
+.inco-FCA { background: var(--c-inco-fca); color: var(--c-inco-fca-ink); }
+.inco-EXW { background: var(--c-inco-exw); color: var(--c-inco-exw-ink); }
+.inco-CFR { background: var(--c-inco-cfr); color: var(--c-inco-cfr-ink); }
 .inco-CIF { background: var(--c-inco-cif); color: var(--c-inco-cif-ink); }
+.inco-CPT { background: var(--c-inco-cpt); color: var(--c-inco-cpt-ink); }
+.inco-CIP { background: var(--c-inco-cip); color: var(--c-inco-cip-ink); }
+.inco-DAP { background: var(--c-inco-dap); color: var(--c-inco-dap-ink); }
+.inco-DPU { background: var(--c-inco-dpu); color: var(--c-inco-dpu-ink); }
+.inco-DDP { background: var(--c-inco-ddp); color: var(--c-inco-ddp-ink); }
 .inco-N-A { background: var(--c-inco-na); color: var(--c-inco-na-ink); }
 
 

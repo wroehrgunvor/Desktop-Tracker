@@ -3,7 +3,7 @@ import { state, on, refreshBoard } from './state.js';
 import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList } from './util.js';
 import { confirmDialog } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
-import { typeChip, locClass } from './colorkey.js';
+import { typeChip, locClass, incotermTip } from './colorkey.js';
 import { isConflict, resolveConflict, withWas, isRemote, openDocumentHere } from './share.js';
 import { wireReorder } from './reorder.js';
 
@@ -400,17 +400,23 @@ function renderDeals() {
         d.bbl_equiv == null
           ? h('span', { class: 'leg-bbl missing' }, 'enter qty')
           : h('span', { class: 'leg-bbl', title: 'Contract quantity × bbl per unit' }, `≈ ${fmtNum(d.bbl_equiv)} bbl`),
-        !isTerm ? h('button', { class: 'linkbtn small', title: 'Add term contract stem & lifting #', onclick: () => { termOpen.add(d.id); render(); } }, 'Term?') : null,
+        !isTerm ? h('button', { class: 'linkbtn small', title: 'Link to a term contract', onclick: () => { termOpen.add(d.id); render(); } }, '+ Term') : null,
         h('button', {
           class: 'btn xs danger', title: 'Remove this deal leg',
           onclick: async () => { if (await confirmDialog(`Remove the ${d.side} ${d.trade_number || ''} leg?`, { okLabel: 'Remove', danger: true })) save(`/deals/${d.id}`, undefined, 'DELETE'); },
         }, 'Remove')),
       h('div', { class: 'leg-grid g1' },
         field('Side', selectInput(k('side'), meta.sides, d.side, saveDeal(d, 'side'))),
-        field('Counterparty', textInput(k('counterparty'), d.counterparty, saveDeal(d, 'counterparty'))),
+        field('Counterparty', (() => {
+          const inp = textInput(k('counterparty'), d.counterparty, saveDeal(d, 'counterparty'));
+          inp.setAttribute('list', 'drawer-cp-list');
+          return inp;
+        })()),
         field('Trade #', textInput(k('trade_number'), d.trade_number, saveDeal(d, 'trade_number'), { cls: 'mono', placeholder: 'ZP… / ZS…' })),
         field('Grade', selectInput(k('grade'), meta.grades, d.grade, saveDeal(d, 'grade'), { blank: true })),
-        field('Incoterm', selectInput(k('incoterm'), meta.incoterms, d.incoterm, saveDeal(d, 'incoterm'), { blank: true }))),
+        h('div', { class: 'f', title: incotermTip(d.incoterm) || 'Set the Incoterm 2020 rule for this leg' },
+          h('label', {}, 'Incoterm'),
+          selectInput(k('incoterm'), meta.incoterms, d.incoterm, saveDeal(d, 'incoterm'), { blank: true }))),
       h('div', { class: `leg-grid g2 ${isMt ? 'mt' : ''}` },
         field('Quantity', numInput(k('contract_qty'), d.contract_qty, saveDeal(d, 'contract_qty'), { dp: 2 })),
         field('Unit', selectInput(k('contract_unit'), meta.units, d.contract_unit, saveDeal(d, 'contract_unit'))),
@@ -425,7 +431,7 @@ function renderDeals() {
         },
           h('label', {}, unitWord ? `bbl/${unitWord}` : 'Conv.'),
           numInput(k('est_bbl_per_unit'), d.est_bbl_per_unit, saveDeal(d, 'est_bbl_per_unit'), { dp: isMt ? 4 : 2 })),
-        field('Pricing', h('label', { class: 'check-label', title: 'FOB sales in the Platts window need the terminal nomination 72 h before laycan' },
+        field('Pricing', h('label', { class: 'check-label', title: 'Loadport sales (FOB, FAS, FCA, CFR, CIF, CPT, CIP) in the Platts window need the terminal nomination 72 h before laycan' },
           h('input', { type: 'checkbox', checked: !!d.is_platts_window, dataset: { key: k('platts') }, onchange: (e) => save(`/deals/${d.id}`, { is_platts_window: e.target.checked }) }),
           'Platts')),
         field('Notes', textInput(k('notes'), d.notes, saveDeal(d, 'notes')))),
@@ -444,9 +450,64 @@ function renderDeals() {
           }, `${c.tank_id} · ${c.api}`)))) : null),
       isTerm
         ? h('div', { class: 'leg-grid g3' },
-            field('Term contract #', textInput(k('term_stem'), d.term_stem, saveDeal(d, 'term_stem'), { cls: 'mono', placeholder: 'e.g. ZS260619454' })),
+            field('Term contract', (() => {
+              const choices = (state.board?.term_choices || []).filter(
+                (tc) => tc.period_status === 'active' || tc.period_status === 'upcoming' || tc.term_stem === d.term_stem,
+              );
+              const opts = choices.map((tc) => [
+                tc.term_stem,
+                `${tc.title} (${tc.side}${tc.monthly_qty != null ? ` · ${fmtQty(tc.monthly_qty, tc.monthly_unit)}/mo` : ''})`,
+              ]);
+              if (d.term_stem && !opts.some(([v]) => v === d.term_stem)) {
+                const fallbackTitle = [d.counterparty, d.grade].filter(Boolean).join(' · ') || d.term_stem;
+                opts.push([d.term_stem, fallbackTitle]);
+              }
+              const sel = h('select', { dataset: { key: k('term_stem') } },
+                options(opts, d.term_stem || '', { blank: true, blankLabel: '— Choose term contract —' }));
+              sel.addEventListener('change', () => {
+                const chosen = sel.value || null;
+                if (!chosen) {
+                  save(`/deals/${d.id}`, { term_stem: null, term_lifting_no: null, term_month: null });
+                  return;
+                }
+                const tc = choices.find((x) => x.term_stem === chosen);
+                const patch = { term_stem: chosen };
+                if (tc) {
+                  if (d.term_lifting_no == null && tc.next_lifting_no != null) patch.term_lifting_no = tc.next_lifting_no;
+                  if (!d.counterparty && tc.counterparty) patch.counterparty = tc.counterparty;
+                  if (!d.grade && tc.grade && meta.grades.includes(tc.grade)) patch.grade = tc.grade;
+                  if (!d.incoterm && tc.incoterm) patch.incoterm = tc.incoterm;
+                  if (!d.trade_number && tc.next_trade_number) patch.trade_number = tc.next_trade_number;
+                }
+                save(`/deals/${d.id}`, patch);
+              });
+              return sel;
+            })()),
             field('Lifting #', numInput(k('term_lifting_no'), d.term_lifting_no, saveDeal(d, 'term_lifting_no'), { dp: 0 })),
-            h('div', { class: 'f hint-text' }, 'Auto-filled from trade numbers like ZS260619454.006'))
+            field('Quota month', textInput(k('term_month'), d.term_month, (v) => saveDeal(d, 'term_month')(v || null), {
+              type: 'month', placeholder: m.move_date.slice(0, 7),
+            })),
+            h('div', { class: 'f', style: { flexDirection: 'row', alignItems: 'center', gap: '6px' } },
+              d.term_stem
+                ? h('button', {
+                    class: 'btn xs',
+                    onclick: () => document.dispatchEvent(new CustomEvent('open-term', {
+                      detail: { month: d.term_month || m.move_date.slice(0, 7), stem: d.term_stem },
+                    })),
+                  }, 'Manage term →')
+                : h('button', {
+                    class: 'linkbtn small',
+                    onclick: () => document.dispatchEvent(new CustomEvent('open-term', {
+                      detail: { month: m.move_date.slice(0, 7) },
+                    })),
+                  }, 'Open terms →'),
+              d.term_stem
+                ? h('button', {
+                    class: 'linkbtn small',
+                    title: 'Detach this deal leg from the term contract',
+                    onclick: () => save(`/deals/${d.id}`, { term_stem: null, term_lifting_no: null, term_month: null }),
+                  }, 'Detach')
+                : null))
         : null);
   });
   const p = m.position;
@@ -464,7 +525,9 @@ function renderDeals() {
     incoterm: side === 'INTERNAL' ? 'N/A' : null,
     grade: m.deals[0]?.grade || null,
   }, 'POST');
+  const cpList = h('datalist', { id: 'drawer-cp-list' }, (state.board?.counterparties || []).map((c) => h('option', { value: c })));
   const content = h('div', { class: 'content' },
+    cpList,
     m.deals.length ? cards : h('div', { class: 'muted' }, 'No deal legs yet — add the buy and/or sell this movement fulfils.'),
     summary);
   // Buys are listed before sells by themselves; dragging a leg by its grip sets an order of your own.
@@ -558,6 +621,8 @@ function renderChecklist() {
       h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.label))));
   const reminders = m.reminders.map((r) => h('div', { class: 'check-group' },
     h('h4', {}, `${r.incoterm} ${r.side === 'BUY' ? 'purchase' : 'sale'}${r.counterparty ? ` · ${r.counterparty}` : ''}`),
+    r.summary ? h('div', { class: 'check-rule' }, `${r.name ? `${r.name} — ` : ''}${r.summary}`) : null,
+    r.mode_note ? h('div', { class: 'check-mode-note' }, r.mode_note) : null,
     r.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
       h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.text,
       it.due ? h('span', { class: `due ${!it.ok && it.due < today ? 'overdue' : ''}` }, `due ${fmtDate(it.due)}`) : null))));
@@ -571,7 +636,7 @@ function renderChecklist() {
     h('div', { class: 'content checklist' },
       h('div', {}, h('div', { class: 'col-title' }, 'By stage'), groups),
       h('div', {}, h('div', { class: 'col-title' }, 'Who nominates what (Incoterm)'),
-        reminders.length ? reminders : h('div', { class: 'muted small' }, 'Set an Incoterm (FOB / DAP / CIF) on a deal leg to see nomination reminders.'))));
+        reminders.length ? reminders : h('div', { class: 'muted small' }, 'Set an Incoterm on a deal leg to see nomination, freight, insurance and risk reminders.'))));
   details.addEventListener('toggle', () => { checklistOpen = details.open; });
   return details;
 }

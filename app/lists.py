@@ -33,7 +33,7 @@ def added(conn) -> dict[str, list[str]]:
     except sqlite3.OperationalError:  # a database from before the lists could be added to
         return out
     for name, value in rows:
-        if name in out:
+        if name in out and value not in LISTS[name][1]:
             out[name].append(value)
     return out
 

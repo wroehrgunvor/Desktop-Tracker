@@ -209,7 +209,9 @@ RECAP_LABELS = {
     "PRODUCT": "product", "GRADE": "product",
     "QUANTITY": "quantity", "VOLUME": "quantity", "QTY": "quantity",
     "TOLERANCE": "tolerance",
-    "TERMS": "terms", "INCOTERM": "terms", "INCOTERMS": "terms", "DELIVERY TERMS": "terms",
+    "TERMS": "terms", "INCOTERM": "terms", "INCOTERMS": "terms", "INCOTERMS 2020": "terms",
+    "INCOTERM 2020": "terms", "DELIVERY TERMS": "terms", "TRADE TERMS": "terms", "SHIPPING TERMS": "terms",
+    "DELIVERY BASIS": "terms",
     "LOCATION": "location", "TERMINAL": "terminal",
     "LAYCAN": "laycan", "DELIVERY": "laycan", "DELIVERY WINDOW": "laycan", "DELIVERY DATES": "laycan",
     "PUBLIC DOCK": "public_dock",
@@ -367,7 +369,44 @@ def _counterparty_from_senders(msg: Message, known) -> str | None:
     return None
 
 
-def parse_recap(msg: Message, known_counterparties=(), today: date | None = None) -> Recap:
+_COMMERCIAL_INCOTERMS = tuple(c for c in INCOTERMS if c != "N/A")
+_INCOTERM_CODE_RE = re.compile(r"\b(" + "|".join(_COMMERCIAL_INCOTERMS) + r")\b", re.I)
+_INCOTERM_PHRASES = (
+    (r"\bC\s*&\s*F\b|\bCNF\b", "CFR"),
+    (r"\b(?:DAT|DEQ)\b", "DPU"),
+    (r"\b(?:DES|DAF|DDU)\b", "DAP"),
+    (r"\bDELIVERED\s+AT\s+PLACE\s+UNLOADED\b|\bDELIVERED\s+AT\s+TERMINAL\b", "DPU"),
+    (r"\bDELIVERED\s+DUTY\s+PAID\b", "DDP"),
+    (r"\bDELIVERED\s+AT\s+PLACE\b", "DAP"),
+    (r"\bCOST[,\s]+INSURANCE\s+(?:AND|&)\s+FREIGHT\b", "CIF"),
+    (r"\bCOST\s+(?:AND|&)\s+FREIGHT\b", "CFR"),
+    (r"\bCARRIAGE\s+(?:AND|&)\s+INSURANCE\s+PAID(?:\s+TO)?\b", "CIP"),
+    (r"\bCARRIAGE\s+PAID\s+TO\b", "CPT"),
+    (r"\bFREE\s+ALONGSIDE(?:\s+SHIP)?\b", "FAS"),
+    (r"\bFREE\s+ON\s+BOARD\b", "FOB"),
+    (r"\bFREE\s+CARRIER\b", "FCA"),
+    (r"\bEX[\s-]+(?:WORKS|WAREHOUSE|TANK)\b", "EXW"),
+)
+
+
+def parse_incoterm(text: str, extra=()) -> str | None:
+    """Read an Incoterm from a recap's Terms / Delivery line (code, full title, or common oil shorthand)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    for code in sorted((str(x).strip().upper() for x in extra if x), key=len, reverse=True):
+        if code and re.search(rf"(?<![A-Z0-9]){re.escape(code)}(?![A-Z0-9])", raw, re.I):
+            return code
+    hit = _INCOTERM_CODE_RE.search(raw)
+    if hit:
+        return hit.group(1).upper()
+    for pattern, mapped in _INCOTERM_PHRASES:
+        if re.search(pattern, raw, re.I):
+            return mapped
+    return None
+
+
+def parse_recap(msg: Message, known_counterparties=(), today: date | None = None, added_incoterms=()) -> Recap:
     today = today or date.today()
     year = msg.sent.year if msg.sent else today.year
     fields = recap_fields(msg.body)
@@ -431,8 +470,11 @@ def parse_recap(msg: Message, known_counterparties=(), today: date | None = None
             r.qty_text = " ".join(lines[:2])
             break
 
-    terms = _first(fields, "terms", lambda v: v[0].split()[0].upper() in INCOTERMS[:3])
-    r.incoterm = terms[0].split()[0].upper() if terms else None
+    for lines in fields.get("terms", []):
+        inco = parse_incoterm(" ".join(lines[:2]), added_incoterms)
+        if inco:
+            r.incoterm = inco
+            break
 
     for key in ("terminal", "location"):
         for lines in fields.get(key, []):
@@ -446,6 +488,32 @@ def parse_recap(msg: Message, known_counterparties=(), today: date | None = None
         if window:
             r.window_start, r.window_end = window
             break
+    # Recaps often combine Incoterm and named place on one line ("DELIVERY: CFR BOSTCO" or "TERMS: FCA Houston").
+    if not r.incoterm:
+        for key in ("laycan", "terminal", "location"):
+            for lines in fields.get(key, []):
+                text = " ".join(lines[:2])
+                if key == "laycan" and parse_window(text, year):
+                    continue
+                inco = parse_incoterm(text, added_incoterms)
+                if inco:
+                    r.incoterm = inco
+                    break
+            if r.incoterm:
+                break
+    if not r.location:
+        for key in ("terms", "laycan"):
+            for lines in fields.get(key, []):
+                text = " ".join(lines[:2])
+                for pattern, location in LOCATION_PATTERNS:
+                    if re.search(pattern, text.upper()):
+                        r.location = location
+                        r.location_text = r.location_text or text
+                        break
+                if r.location:
+                    break
+            if r.location:
+                break
     return r
 
 
@@ -611,7 +679,7 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
 
 def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
     known = sorted({d["counterparty"] for deals in ds.deals.values() for d in deals if d.get("counterparty")})
-    r = parse_recap(msg, known, today)
+    r = parse_recap(msg, known, today, ds.added.get("incoterms", ()))
     p = Proposal(kind="recap", doc_type="Recap", allow_new=True)
     p.fact("Deal number", r.trade)
     p.fact("Broker ref", r.ref)

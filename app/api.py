@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -20,7 +21,8 @@ from fastapi.staticfiles import StaticFiles
 from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, sharing, vault
 from .backup import BackupEngine
 from .constants import (
-    API_MAX, API_MIN, SIDES, STAGES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, linkage_list, parse_term,
+    API_MAX, API_MIN, INCOTERM_INFO, SIDES, STAGES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, linkage_list,
+    parse_term,
 )
 
 log = logging.getLogger("tracker.api")
@@ -200,6 +202,7 @@ FIELDS = {
         "api_gravity": ("float", None, True),
         "api_slider": ("bool", None, False),
         "visc_slider": ("bool", None, False),
+        "term_month": ("month", None, True),
     },
     "tank_legs": {
         "tank_id": ("text", None, False),
@@ -236,6 +239,12 @@ def clean(table: str, data: dict, required=()) -> dict:
         try:
             if kind == "date":
                 value = date.fromisoformat(str(value)[:10]).isoformat()
+            elif kind == "month":
+                m_str = str(value)
+                if len(m_str) != 7 or m_str[4] != "-":
+                    raise ValueError
+                date.fromisoformat(f"{m_str}-01")
+                value = m_str
             elif kind == "float":
                 value = float(str(value).replace(",", ""))
             elif kind == "int":
@@ -313,6 +322,7 @@ FIELD_LABELS = {
     "term_lifting_no": "the lifting #", "tank_id": "the tank", "planned_bbl": "the planned volume",
     "bol_bbl": "the BOL volume", "actual_bbl": "the actual volume", "measured_sg": "the SG",
     "api_gravity": "the API gravity", "api_slider": "the API slider box", "visc_slider": "the viscosity slider box",
+    "term_month": "the quota month",
 }
 
 
@@ -453,6 +463,7 @@ def meta():
     return {
         "today": today().isoformat(),
         "stages": STAGES, "sides": SIDES, "units": UNITS, **merged, "added": added, "tanks": tanks,
+        "incoterm_info": INCOTERM_INFO,
         "default_bbl_per_unit": {
             u: {g: default_bbl_per_unit(u, g) for g in merged["grades"]} for u in UNITS
         },
@@ -550,12 +561,42 @@ def board():
                   "state": domain.limit_state(ds.tank_by_id[tid], proj.balance(day, tid))}
             for tid in proj.tank_ids
         }
+    cur_terms = domain.term_summary(ds, t.isoformat()[:7], include_archived=False)
+    counterparties = sorted({
+        *(r["counterparty"].strip() for r in ds.terms.values() if r.get("counterparty") and r["counterparty"].strip()),
+        *(d["counterparty"].strip() for dl in ds.deals.values() for d in dl if d.get("counterparty") and d["counterparty"].strip()),
+    }, key=str.lower)
     return {
         "today": t.isoformat(),
         "movements": [domain.movement_summary(ds, m, warnings.get(m["id"], [])) for m in ds.movements.values()],
         "tanks": domain.tank_strip(ds, proj, t),
         "eod": eod,
         "unassigned_docs": len(ds.unassigned_docs),
+        "counterparties": counterparties,
+        "term_stems": sorted({
+            *(s for s, row in ds.terms.items() if not row.get("archived")),
+            *(d["term_stem"] for dl in ds.deals.values() for d in dl if d.get("term_stem")),
+        }),
+        "term_choices": [
+            {
+                "term_stem": tc["term_stem"],
+                "has_deal_stem": tc["has_deal_stem"],
+                "display_stem": tc["display_stem"],
+                "title": tc["title"],
+                "side": tc["side"],
+                "counterparty": tc["counterparty"],
+                "grade": tc["grade"],
+                "incoterm": tc["incoterm"],
+                "monthly_qty": tc["monthly_qty"],
+                "monthly_unit": tc["monthly_unit"],
+                "period_status": tc["period_status"],
+                "start_month": tc["start_month"],
+                "end_month": tc["end_month"],
+                "next_lifting_no": tc["next_lifting_no"],
+                "next_trade_number": tc["next_trade_number"],
+            }
+            for tc in cur_terms
+        ],
     }
 
 
@@ -711,7 +752,8 @@ def duplicate_movement(movement_id: int):
             new_id = _insert(conn, "movements", copy)
             sharing.caller().touched.add(new_id)
             for d in conn.execute("SELECT * FROM deal_legs WHERE movement_id = ?", (movement_id,)).fetchall():
-                row = {k: d[k] for k in d.keys() if k not in ("id", "movement_id", "trade_number", "term_lifting_no")}
+                row = {k: d[k] for k in d.keys()
+                       if k not in ("id", "movement_id", "trade_number", "term_lifting_no", "term_month")}
                 row["movement_id"] = new_id
                 _insert(conn, "deal_legs", row)
             for t in conn.execute("SELECT * FROM tank_legs WHERE movement_id = ?", (movement_id,)).fetchall():
@@ -727,7 +769,12 @@ def _deal_defaults(values: dict, existing: dict | None, payload: dict) -> dict:
     typed = values.get("est_bbl_per_unit")  # before a default is filled in below
     if "trade_number" in values and "term_stem" not in payload:
         stem, lifting = parse_term(values["trade_number"])
-        values["term_stem"], values["term_lifting_no"] = stem, lifting
+        # Keep a manually linked term_stem when a spot-shaped trade number is edited; only replace or clear
+        # when the new trade # carries a .NNN suffix or the old stem came from the old .NNN trade #.
+        if stem is not None or existing is None or parse_term(existing.get("trade_number"))[0] == existing.get("term_stem"):
+            values["term_stem"] = stem
+            if "term_lifting_no" not in payload:
+                values["term_lifting_no"] = lifting
     if existing is None and values.get("est_bbl_per_unit") is None:
         values["est_bbl_per_unit"] = default_bbl_per_unit(merged.get("contract_unit") or "BBL", merged.get("grade"))
     elif existing is not None and ("contract_unit" in values or "grade" in values) and "est_bbl_per_unit" not in payload:
@@ -779,15 +826,34 @@ def create_deal(movement_id: int, payload: dict = Body(...)):
 def update_deal(deal_id: int, payload: dict = Body(...)):
     payload = dict(payload)
     was = payload.pop("_was", None)
+    adjust_tank = bool(payload.pop("adjust_planned_tank", False))
     values = clean("deal_legs", payload)
     with db.session() as conn:
         with _writing(conn):
             row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
             if not row:
                 raise HTTPException(404, f"Deal leg {deal_id} not found")
+            existing = dict(row)
             _guard("deal_legs", row, values, was, _movement_or_404(conn, row["movement_id"]))
-            values = _deal_defaults(values, dict(row), payload)
+            # If this leg sits on an auto-stemmed (Counterparty+Grade) contract and is now given its first .NNN trade #,
+            # promote the contract's stem to that real deal stem automatically.
+            cur_stem = existing.get("term_stem")
+            if domain.is_auto_stem(cur_stem) and "trade_number" in values and values["trade_number"]:
+                p_stem, p_lift = parse_term(values["trade_number"])
+                if p_stem and not _term_exists(conn, p_stem):
+                    _rename_term_stem(conn, cur_stem, p_stem)
+                    existing["term_stem"] = p_stem
+                    values["term_stem"] = p_stem
+                    payload["term_stem"] = p_stem
+                    if "term_lifting_no" not in payload and existing.get("term_lifting_no") is None and p_lift is not None:
+                        values["term_lifting_no"] = p_lift
+                        payload["term_lifting_no"] = p_lift
+            values = _deal_defaults(values, existing, payload)
+            old_bbl = domain.deal_bbl(existing)
+            new_bbl = domain.deal_bbl({**existing, **values})
             _update(conn, "deal_legs", deal_id, values)
+            if adjust_tank and old_bbl is not None and new_bbl is not None:
+                _adjust_single_planned_tank(conn, row["movement_id"], {**existing, **values}["side"], new_bbl - old_bbl)
             _touch(conn, row["movement_id"])
         return movement_detail(conn, row["movement_id"])
 
@@ -811,6 +877,109 @@ def order_deals(movement_id: int, payload: dict = Body(...)):
                              (None if order == automatic else position, deal_id))
             _touch(conn, movement_id)
         return movement_detail(conn, movement_id)
+
+
+def _append_note(existing: str | None, line: str | None) -> str | None:
+    line = (line or "").strip()
+    if not line:
+        return existing
+    base = (existing or "").rstrip()
+    return f"{base}\n{line}" if base else line
+
+
+@app.post("/api/deals/{deal_id}/split-term")
+def split_term_deal(deal_id: int, payload: dict = Body(...)):
+    """Split a movement's term deal leg into two legs on the same movement (for example finishing .007 and
+    putting the balance onto .008, or counting part of a barge toward one quota month and the rest toward the next)."""
+    raw_first = payload.get("first_qty")
+    try:
+        first_qty = float(str(raw_first).replace(",", ""))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "Enter the quantity to keep on the first deal leg") from None
+    if isinstance(raw_first, bool) or not 0 < first_qty < float("inf"):
+        raise HTTPException(422, "The first leg's quantity must be more than zero")
+
+    with db.session() as conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Deal leg {deal_id} not found")
+            d = dict(row)
+            m = _movement_or_404(conn, d["movement_id"])
+            stem = (str(payload.get("term_stem") or d.get("term_stem") or "").strip().upper()) or None
+            if not stem:
+                raise HTTPException(422, "This deal leg is not linked to a term contract")
+            total = d.get("contract_qty")
+            if total is None or total <= 0:
+                raise HTTPException(422, "Enter a total quantity on the deal leg before splitting it")
+            if first_qty >= float(total) - 1e-9:
+                raise HTTPException(422, f"The first leg must be less than the total ({total:g} {d['contract_unit'].lower()})")
+            second_qty = round(float(total) - first_qty, 4)
+
+            first_month = _opt_month(payload.get("first_term_month"), "first_term_month") if "first_term_month" in payload else d.get("term_month")
+            if first_month == m["move_date"][:7]:
+                first_month = None
+            second_month = _opt_month(payload.get("second_term_month"), "second_term_month")
+            if second_month == m["move_date"][:7]:
+                second_month = None
+
+            second_trade = (str(payload.get("second_trade_number") or "").strip().upper()) or None
+            raw_lift = payload.get("second_lifting_no")
+            if raw_lift in (None, ""):
+                _, parsed_lift = parse_term(second_trade)
+                second_lift = parsed_lift
+            else:
+                if isinstance(raw_lift, bool):
+                    raise HTTPException(422, "Invalid lifting #")
+                try:
+                    second_lift = int(raw_lift)
+                except (TypeError, ValueError):
+                    raise HTTPException(422, "Invalid lifting #") from None
+
+            note = (payload.get("note") or "").strip()
+            unit_lbl = d["contract_unit"].lower()
+            leg1_label = f"#{d['term_lifting_no']}" if d.get("term_lifting_no") is not None else (d.get("trade_number") or f"leg {deal_id}")
+            leg2_label = f"#{second_lift}" if second_lift is not None else (second_trade or "split leg")
+            note_1 = _append_note(d.get("notes"), note or f"Split: {first_qty:g} {unit_lbl} here, {second_qty:g} {unit_lbl} on {leg2_label}")
+            note_2 = note or f"Split from {leg1_label} ({second_qty:g} {unit_lbl})"
+
+            _update(conn, "deal_legs", deal_id, {
+                "contract_qty": round(first_qty, 4),
+                "term_stem": stem,
+                "term_month": first_month,
+                "notes": note_1,
+            })
+
+            sort_order = None
+            if d.get("sort_order") is not None:
+                sort_order = int(d["sort_order"]) + 1
+                conn.execute(
+                    "UPDATE deal_legs SET sort_order = sort_order + 1 WHERE movement_id = ? AND sort_order >= ?",
+                    (d["movement_id"], sort_order),
+                )
+
+            _insert(conn, "deal_legs", {
+                "movement_id": d["movement_id"],
+                "side": d["side"],
+                "trade_number": second_trade,
+                "counterparty": d.get("counterparty"),
+                "grade": d.get("grade"),
+                "incoterm": d.get("incoterm"),
+                "contract_qty": second_qty,
+                "contract_unit": d["contract_unit"],
+                "est_bbl_per_unit": d.get("est_bbl_per_unit"),
+                "is_platts_window": d.get("is_platts_window", 0),
+                "term_stem": stem,
+                "term_lifting_no": second_lift,
+                "notes": note_2,
+                "sort_order": sort_order,
+                "api_gravity": d.get("api_gravity"),
+                "api_slider": d.get("api_slider", 0),
+                "visc_slider": d.get("visc_slider", 0),
+                "term_month": second_month,
+            })
+            _touch(conn, d["movement_id"])
+        return movement_detail(conn, d["movement_id"])
 
 
 @app.delete("/api/deals/{deal_id}")
@@ -1059,48 +1228,620 @@ def todo_reopen(payload: dict = Body(...)):
         return _todo(conn)
 
 
-@app.get("/api/terms")
-def terms(month: str | None = None):
-    """Term contracts with their liftings, and for one month (this month unless given as YYYY-MM) lifted vs. volume."""
-    if month is None:
-        month = today().isoformat()[:7]
+def _check_month(month: str | None, label: str = "month") -> str:
+    m = str(month or "").strip()
     try:
-        date.fromisoformat(f"{month}-01")
+        if len(m) != 7 or m[4] != "-":
+            raise ValueError
+        date.fromisoformat(f"{m}-01")
     except ValueError:
-        raise HTTPException(422, f"Not a month: {month!r} (use YYYY-MM)") from None
+        raise HTTPException(422, f"Not a {label}: {month!r} (use YYYY-MM)") from None
+    return m
+
+
+def _opt_month(value, label: str = "month") -> str | None:
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return None
+    return _check_month(str(value), label)
+
+
+def _check_stem(raw: str | None) -> str:
+    stem = str(raw or "").strip().upper()
+    if not stem or "/" in stem:
+        raise HTTPException(422, "Enter a term contract # (without '/')")
+    return stem
+
+
+def _term_exists(conn, stem: str) -> bool:
+    return bool(
+        conn.execute("SELECT 1 FROM term_contracts WHERE term_stem = ?", (stem,)).fetchone()
+        or conn.execute("SELECT 1 FROM deal_legs WHERE term_stem = ?", (stem,)).fetchone()
+    )
+
+
+def _clean_term_fields(payload: dict, existing: dict | None = None) -> dict:
+    """Validate and merge fields for `term_contracts`."""
+    cur = dict(existing or {})
+    out: dict = {
+        "side": cur.get("side"),
+        "counterparty": cur.get("counterparty"),
+        "grade": cur.get("grade"),
+        "incoterm": cur.get("incoterm"),
+        "monthly_qty": cur.get("monthly_qty"),
+        "monthly_unit": cur.get("monthly_unit") or "KB",
+        "tolerance_pct": cur.get("tolerance_pct"),
+        "start_month": cur.get("start_month"),
+        "end_month": cur.get("end_month"),
+        "archived": int(bool(cur.get("archived", 0))),
+        "notes": cur.get("notes"),
+    }
+    if "side" in payload:
+        s = str(payload["side"] or "").strip().upper() or None
+        if s is not None and s not in ("BUY", "SELL"):
+            raise HTTPException(422, "Term contract side must be BUY or SELL")
+        out["side"] = s
+    if "counterparty" in payload:
+        out["counterparty"] = str(payload["counterparty"] or "").strip() or None
+    if "grade" in payload:
+        g = str(payload["grade"] or "").strip().upper() or None
+        if g is not None and not lists.allowed("grades", g):
+            raise HTTPException(422, f"Invalid grade {payload['grade']!r}")
+        out["grade"] = g
+    if "incoterm" in payload:
+        inco = str(payload["incoterm"] or "").strip().upper() or None
+        if inco is not None and not lists.allowed("incoterms", inco):
+            raise HTTPException(422, f"Invalid incoterm {payload['incoterm']!r}")
+        out["incoterm"] = inco
+    if "monthly_unit" in payload and payload["monthly_unit"] not in (None, ""):
+        unit = str(payload["monthly_unit"]).strip().upper()
+        if unit not in UNITS:
+            raise HTTPException(422, f"The unit is one of {', '.join(UNITS)}")
+        out["monthly_unit"] = unit
+    if "monthly_qty" in payload:
+        raw = payload.get("monthly_qty")
+        if raw in (None, ""):
+            out["monthly_qty"] = None
+        else:
+            if isinstance(raw, bool):
+                raise HTTPException(422, "The monthly volume must be more than zero")
+            try:
+                qty = float(str(raw).replace(",", ""))
+            except ValueError:
+                raise HTTPException(422, "The monthly volume is not a number") from None
+            if not 0 < qty < float("inf"):
+                raise HTTPException(422, "The monthly volume must be more than zero")
+            out["monthly_qty"] = qty
+    if "tolerance_pct" in payload:
+        raw_tol = payload.get("tolerance_pct")
+        if raw_tol in (None, ""):
+            out["tolerance_pct"] = None
+        else:
+            if isinstance(raw_tol, bool):
+                raise HTTPException(422, "Invalid tolerance %")
+            try:
+                tol = float(str(raw_tol).replace(",", ""))
+            except ValueError:
+                raise HTTPException(422, "Tolerance % is not a number") from None
+            if not 0 <= tol <= 100:
+                raise HTTPException(422, "Tolerance % must be between 0 and 100")
+            out["tolerance_pct"] = tol
+    if "start_month" in payload:
+        out["start_month"] = _opt_month(payload.get("start_month"), "start month")
+    if "end_month" in payload:
+        out["end_month"] = _opt_month(payload.get("end_month"), "end month")
+    if out["start_month"] and out["end_month"] and out["start_month"] > out["end_month"]:
+        raise HTTPException(422, "Start month cannot be after end month")
+    if "archived" in payload:
+        out["archived"] = 1 if payload["archived"] in (True, 1, "1", "true", "True", "yes") else 0
+    if "notes" in payload:
+        out["notes"] = str(payload["notes"] or "").strip() or None
+    return out
+
+
+def _make_auto_stem(conn, counterparty: str | None, grade: str | None) -> str:
+    """Generate a unique internal key `TC-<COUNTERPARTY>-<GRADE>` when a contract is created without a deal #."""
+    parts = [re.sub(r"[^A-Z0-9]+", "-", (x or "").upper()).strip("-") for x in (counterparty, grade)]
+    slug = "-".join(p for p in parts if p)[:30].strip("-") or "TERM"
+    base = f"{domain.AUTO_STEM_PREFIX}{slug}"
+    stem = base
+    n = 2
+    while _term_exists(conn, stem):
+        stem = f"{base}-{n}"
+        n += 1
+    return stem
+
+
+def _rename_term_stem(conn, old_stem: str, new_stem: str) -> None:
+    """Cascade-rename a term contract stem across `term_contracts`, `term_months`, and `deal_legs`."""
+    if old_stem == new_stem:
+        return
+    for r in conn.execute("SELECT DISTINCT movement_id FROM deal_legs WHERE term_stem = ?", (old_stem,)):
+        _touch(conn, r["movement_id"])
+    row = conn.execute("SELECT * FROM term_contracts WHERE term_stem = ?", (old_stem,)).fetchone()
+    if row:
+        fields = {k: row[k] for k in row.keys() if k != "term_stem"}
+        _upsert_term_contract(conn, new_stem, fields)
+        conn.execute("DELETE FROM term_contracts WHERE term_stem = ?", (old_stem,))
+    conn.execute("UPDATE deal_legs SET term_stem = ? WHERE term_stem = ?", (new_stem, old_stem))
+    conn.execute("UPDATE term_months SET term_stem = ? WHERE term_stem = ?", (new_stem, old_stem))
+
+
+def _upsert_term_contract(conn, stem: str, fields: dict) -> None:
+    cols = ["term_stem", *fields.keys()]
+    placeholders = ", ".join("?" for _ in cols)
+    updates = ", ".join(f"{k} = excluded.{k}" for k in fields)
+    conn.execute(
+        f"INSERT INTO term_contracts ({', '.join(cols)}) VALUES ({placeholders}) "
+        f"ON CONFLICT(term_stem) DO UPDATE SET {updates}",
+        (stem, *fields.values()),
+    )
+
+
+@app.get("/api/terms")
+def terms(month: str | None = None, include_archived: bool = False):
+    """Term contracts with their liftings, and for one month (this month unless given as YYYY-MM) lifted vs. volume."""
+    m = _check_month(month) if month is not None else today().isoformat()[:7]
     with db.session() as conn:
         ds = domain.load(conn)
-    return domain.term_summary(ds, month)
+    return domain.term_summary(ds, m, include_archived=include_archived)
+
+
+@app.post("/api/terms")
+def create_term(payload: dict = Body(...)):
+    """Manually add a term contract — identified by Counterparty & Grade (with an optional Deal / Contract #)."""
+    raw_stem = str(payload.get("term_stem") or "").strip()
+    fields = _clean_term_fields(payload, None)
+    month = _opt_month(payload.get("month")) or today().isoformat()[:7]
+    with db.session() as conn:
+        with _writing(conn):
+            if raw_stem:
+                stem = _check_stem(raw_stem)
+                if _term_exists(conn, stem):
+                    raise HTTPException(409, f"Term contract {stem} already exists")
+            else:
+                if not fields["counterparty"] and not fields["grade"]:
+                    raise HTTPException(422, "Enter a Counterparty (or Deal / Contract #) for the term contract")
+                stem = _make_auto_stem(conn, fields["counterparty"], fields["grade"])
+            _upsert_term_contract(conn, stem, fields)
+        ds = domain.load(conn)
+    summary = next((t for t in domain.term_summary(ds, month, include_archived=True) if t["term_stem"] == stem), None)
+    return summary or {"term_stem": stem, **fields}
 
 
 @app.put("/api/terms/{term_stem}")
 def set_term_volume(term_stem: str, payload: dict = Body(...)):
-    """Set what a term contract commits to each month; a blank quantity clears it."""
-    stem = term_stem.strip().upper()
-    unit = str(payload.get("monthly_unit") or "KB").upper()
-    if unit not in UNITS:
-        raise HTTPException(422, f"The unit is one of {', '.join(UNITS)}")
-    raw = payload.get("monthly_qty")
+    """Update a term contract's monthly volume or contract details; a blank quantity clears the default volume."""
+    stem = _check_stem(term_stem)
+    with db.session() as conn:
+        with _writing(conn):
+            if not _term_exists(conn, stem):
+                raise HTTPException(404, f"No term contract {stem}")
+            existing_row = conn.execute("SELECT * FROM term_contracts WHERE term_stem = ?", (stem,)).fetchone()
+            existing = dict(existing_row) if existing_row else None
+            fields = _clean_term_fields(payload, existing)
+
+            if "new_stem" in payload:
+                raw_new = str(payload.get("new_stem") or "").strip()
+                if raw_new:
+                    new_stem = _check_stem(raw_new)
+                elif not domain.is_auto_stem(stem):
+                    new_stem = _make_auto_stem(conn, fields["counterparty"], fields["grade"])
+                else:
+                    new_stem = stem
+            else:
+                new_stem = stem
+
+            if new_stem != stem:
+                if conn.execute("SELECT 1 FROM term_contracts WHERE term_stem = ?", (new_stem,)).fetchone():
+                    raise HTTPException(409, f"Term contract {new_stem} already exists")
+                _rename_term_stem(conn, stem, new_stem)
+
+            has_meta = any(
+                fields[k] is not None for k in ("side", "counterparty", "grade", "incoterm", "tolerance_pct",
+                                                "start_month", "end_month", "notes")
+            ) or bool(fields["archived"])
+            has_legs = bool(conn.execute("SELECT 1 FROM deal_legs WHERE term_stem = ?", (new_stem,)).fetchone())
+
+            # If a contract came solely from deal legs, has no extra metadata, and its monthly volume was cleared,
+            # remove the empty row (unless it was created manually with 0 legs, in which case keep the contract).
+            if fields["monthly_qty"] is None and not has_meta and has_legs:
+                conn.execute("DELETE FROM term_contracts WHERE term_stem = ?", (new_stem,))
+            else:
+                _upsert_term_contract(conn, new_stem, fields)
+    qty = fields["monthly_qty"]
+    return {"term_stem": new_stem, "monthly_qty": qty, "monthly_unit": fields["monthly_unit"] if qty is not None else None}
+
+
+@app.delete("/api/terms/{term_stem}")
+def delete_term(term_stem: str):
+    """Remove a term contract and detach any deal legs linked to it (movements themselves stay on the schedule)."""
+    stem = _check_stem(term_stem)
+    with db.session() as conn:
+        with _writing(conn):
+            if not _term_exists(conn, stem):
+                raise HTTPException(404, f"No term contract {stem}")
+            mids = [r["movement_id"] for r in conn.execute(
+                "SELECT DISTINCT movement_id FROM deal_legs WHERE term_stem = ?", (stem,)
+            )]
+            cur = conn.execute(
+                "UPDATE deal_legs SET term_stem = NULL, term_lifting_no = NULL, term_month = NULL WHERE term_stem = ?",
+                (stem,),
+            )
+            for mid in mids:
+                _touch(conn, mid)
+            conn.execute("DELETE FROM term_months WHERE term_stem = ?", (stem,))
+            conn.execute("DELETE FROM term_contracts WHERE term_stem = ?", (stem,))
+    return {"deleted": stem, "detached_legs": cur.rowcount}
+
+
+@app.put("/api/terms/{term_stem}/months/{month}")
+def set_term_month(term_stem: str, month: str, payload: dict = Body(...)):
+    """Set or clear a single month's target volume override or note for a term contract."""
+    stem = _check_stem(term_stem)
+    m = _check_month(month)
+    raw = payload.get("target_qty")
     qty = None
     if raw not in (None, ""):
+        if isinstance(raw, bool):
+            raise HTTPException(422, "The target volume is not a number")
         try:
             qty = float(str(raw).replace(",", ""))
         except ValueError:
-            raise HTTPException(422, "The monthly volume is not a number") from None
-        if isinstance(raw, bool) or not 0 < qty < float("inf"):
-            raise HTTPException(422, "The monthly volume must be more than zero")
+            raise HTTPException(422, "The target volume is not a number") from None
+        if not 0 <= qty < float("inf"):
+            raise HTTPException(422, "The target volume cannot be negative")
+    unit = str(payload.get("target_unit") or "KB").strip().upper()
+    if unit not in UNITS:
+        raise HTTPException(422, f"The unit is one of {', '.join(UNITS)}")
+    notes = str(payload.get("notes") or "").strip() or None
     with db.session() as conn:
         with _writing(conn):
-            if not conn.execute("SELECT 1 FROM deal_legs WHERE term_stem = ?", (stem,)).fetchone():
+            if not _term_exists(conn, stem):
                 raise HTTPException(404, f"No term contract {stem}")
-            if qty is None:
-                conn.execute("DELETE FROM term_contracts WHERE term_stem = ?", (stem,))
+            if qty is None and notes is None:
+                conn.execute("DELETE FROM term_months WHERE term_stem = ? AND month = ?", (stem, m))
             else:
                 conn.execute(
-                    "INSERT INTO term_contracts (term_stem, monthly_qty, monthly_unit) VALUES (?, ?, ?) "
-                    "ON CONFLICT(term_stem) DO UPDATE SET monthly_qty = excluded.monthly_qty, "
-                    "monthly_unit = excluded.monthly_unit", (stem, qty, unit))
-    return {"term_stem": stem, "monthly_qty": qty, "monthly_unit": unit if qty is not None else None}
+                    "INSERT INTO term_months (term_stem, month, target_qty, target_unit, notes) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(term_stem, month) DO UPDATE SET target_qty = excluded.target_qty, "
+                    "target_unit = excluded.target_unit, notes = excluded.notes",
+                    (stem, m, qty, unit if qty is not None else None, notes),
+                )
+    return {"term_stem": stem, "month": m, "target_qty": qty, "target_unit": unit if qty is not None else None, "notes": notes}
+
+
+def _adjust_single_planned_tank(conn, movement_id: int, side: str, bbl_delta: float) -> bool:
+    """When a deal leg's volume shifts and its movement has a single un-gauged planned tank leg in that direction,
+    nudge `planned_bbl` by the same barrel delta so the movement stays balanced."""
+    if side not in ("BUY", "SELL") or abs(bbl_delta) < 1e-6:
+        return False
+    sign = 1.0 if side == "BUY" else -1.0
+    legs = [dict(r) for r in conn.execute("SELECT * FROM tank_legs WHERE movement_id = ?", (movement_id,))]
+    matching = [leg for leg in legs if (leg.get("planned_bbl") or 0) * sign > 0]
+    if len(matching) != 1 or matching[0].get("actual_bbl") is not None:
+        return False
+    new_planned = round(float(matching[0]["planned_bbl"]) + sign * bbl_delta, 2)
+    conn.execute("UPDATE tank_legs SET planned_bbl = ? WHERE id = ?", (new_planned, matching[0]["id"]))
+    return True
+
+
+@app.post("/api/terms/{term_stem}/shift")
+def shift_term_volume(term_stem: str, payload: dict = Body(...)):
+    """Shift volume from one deal leg in a term contract onto another existing deal leg (or a newly scheduled lifting)."""
+    stem = _check_stem(term_stem)
+    from_id = payload.get("from_deal_id")
+    if isinstance(from_id, bool) or not isinstance(from_id, int):
+        raise HTTPException(422, "'from_deal_id' is required")
+    create_to = bool(payload.get("create_to"))
+    to_id = payload.get("to_deal_id")
+    if not create_to:
+        if isinstance(to_id, bool) or not isinstance(to_id, int):
+            raise HTTPException(422, "Choose a destination deal leg (or create a new lifting)")
+        if to_id == from_id:
+            raise HTTPException(422, "Choose a different destination deal leg")
+
+    raw_qty = payload.get("qty")
+    if isinstance(raw_qty, bool) or raw_qty in (None, ""):
+        raise HTTPException(422, "Enter the volume to shift")
+    try:
+        qty = float(str(raw_qty).replace(",", ""))
+    except ValueError:
+        raise HTTPException(422, "The volume to shift is not a number") from None
+    if not 0 < qty < float("inf"):
+        raise HTTPException(422, "The volume to shift must be more than zero")
+
+    adjust_tank = bool(payload.get("adjust_planned_tank"))
+    custom_note = str(payload.get("note") or "").strip() or None
+
+    with db.session() as conn:
+        with _writing(conn):
+            src_row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (from_id,)).fetchone()
+            if not src_row:
+                raise HTTPException(404, f"Deal leg {from_id} not found")
+            src = dict(src_row)
+            if src.get("term_stem") != stem:
+                raise HTTPException(422, f"Deal leg {from_id} does not belong to {stem}")
+            if src.get("contract_qty") is None:
+                raise HTTPException(422, "Enter a quantity on the source deal before shifting volume from it")
+            src_mov = _movement_or_404(conn, src["movement_id"])
+
+            unit = str(payload.get("unit") or src["contract_unit"]).strip().upper()
+            if unit not in UNITS:
+                raise HTTPException(422, f"The unit is one of {', '.join(UNITS)}")
+
+            src_factor = float(src.get("est_bbl_per_unit") or default_bbl_per_unit(src["contract_unit"], src.get("grade")))
+            if unit == src["contract_unit"]:
+                delta_src = qty
+                shifted_bbl = qty * src_factor
+            else:
+                shifted_bbl = domain.contract_bbl(qty, unit, src.get("grade"))
+                delta_src = round(shifted_bbl / src_factor, 4)
+
+            new_src_qty = round(float(src["contract_qty"]) - delta_src, 4)
+            if new_src_qty < -1e-6:
+                raise HTTPException(
+                    422,
+                    f"Cannot shift {qty:g} {unit.lower()}: source deal only has {src['contract_qty']:g} {src['contract_unit'].lower()}",
+                )
+            new_src_qty = max(0.0, new_src_qty)
+
+            if create_to:
+                ds = domain.load(conn)
+                t_info = next((t for t in domain.term_summary(ds, None, include_archived=True) if t["term_stem"] == stem), None)
+                move_date_raw = payload.get("new_move_date") or today().isoformat()
+                move_date = clean("movements", {"move_date": move_date_raw})["move_date"]
+                new_t_month = _opt_month(payload.get("new_term_month"), "quota month")
+                if new_t_month == move_date[:7]:
+                    new_t_month = None
+                next_no = t_info["next_lifting_no"] if t_info else 1
+                next_trade = t_info["next_trade_number"] if t_info else None
+                cp = src.get("counterparty") or (t_info["counterparty"] if t_info else None)
+                fallback_who = cp or (t_info["title"] if t_info else stem)
+                verb = "Buy" if src["side"] == "BUY" else "Sell"
+                desc = f"{verb} {qty:g} {unit.lower()} {src.get('grade') or ''} {'from' if src['side'] == 'BUY' else 'to'} {fallback_who}".replace("  ", " ").strip()
+                to_mid = _insert(conn, "movements", {
+                    "move_code": domain.next_move_code(conn, move_date),
+                    "move_date": move_date,
+                    "stage": "Booked",
+                    "is_potential": 0,
+                    "movement_type": src_mov["movement_type"],
+                    "location": src_mov["location"],
+                    "description": desc,
+                    "sort_order": _end_of_day(conn, move_date),
+                    "updated_by": sharing.caller().name,
+                })
+                src_label = f"#{src['term_lifting_no']}" if src.get("term_lifting_no") is not None else (src.get("trade_number") or f"leg {src['id']}")
+                to_label = f"#{next_no}" if next_no is not None else (next_trade or "new lifting")
+                to_id = _insert(conn, "deal_legs", {
+                    "movement_id": to_mid,
+                    "side": src["side"],
+                    "trade_number": next_trade,
+                    "counterparty": cp,
+                    "grade": src.get("grade"),
+                    "incoterm": src.get("incoterm"),
+                    "contract_qty": round(qty, 4),
+                    "contract_unit": unit,
+                    "est_bbl_per_unit": src_factor if unit == src["contract_unit"] else default_bbl_per_unit(unit, src.get("grade")),
+                    "is_platts_window": src.get("is_platts_window", 0),
+                    "term_stem": stem,
+                    "term_lifting_no": next_no,
+                    "term_month": new_t_month,
+                    "notes": custom_note or f"+{qty:g} {unit.lower()} shifted from {src_label}",
+                    "api_gravity": src.get("api_gravity") if unit == "MT" else None,
+                    "api_slider": src.get("api_slider", 0),
+                    "visc_slider": src.get("visc_slider", 0),
+                })
+                _touch(conn, to_mid)
+            else:
+                dst_row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (to_id,)).fetchone()
+                if not dst_row:
+                    raise HTTPException(404, f"Deal leg {to_id} not found")
+                dst = dict(dst_row)
+                if dst.get("term_stem") != stem:
+                    raise HTTPException(422, f"Deal leg {to_id} does not belong to {stem}")
+                _movement_or_404(conn, dst["movement_id"])
+                dst_factor = float(
+                    dst.get("est_bbl_per_unit")
+                    or default_bbl_per_unit(dst["contract_unit"], dst.get("grade") or src.get("grade"))
+                )
+                delta_dst = qty if unit == dst["contract_unit"] else round(shifted_bbl / dst_factor, 4)
+                new_dst_qty = round(float(dst.get("contract_qty") or 0.0) + delta_dst, 4)
+
+                src_label = f"#{src['term_lifting_no']}" if src.get("term_lifting_no") is not None else (src.get("trade_number") or f"leg {src['id']}")
+                to_label = f"#{dst['term_lifting_no']}" if dst.get("term_lifting_no") is not None else (dst.get("trade_number") or f"leg {dst['id']}")
+                dst_note = _append_note(dst.get("notes"), custom_note or f"+{qty:g} {unit.lower()} shifted from {src_label}")
+                _update(conn, "deal_legs", to_id, {"contract_qty": new_dst_qty, "notes": dst_note})
+                if adjust_tank and dst["movement_id"] != src["movement_id"]:
+                    _adjust_single_planned_tank(conn, dst["movement_id"], dst["side"], shifted_bbl)
+                to_mid = dst["movement_id"]
+                _touch(conn, to_mid)
+
+            src_note = _append_note(src.get("notes"), custom_note or f"−{qty:g} {unit.lower()} shifted to {to_label}")
+            _update(conn, "deal_legs", from_id, {"contract_qty": new_src_qty, "notes": src_note})
+            if adjust_tank and (create_to or to_mid != src["movement_id"]):
+                _adjust_single_planned_tank(conn, src["movement_id"], src["side"], -shifted_bbl)
+            _touch(conn, src["movement_id"])
+
+    return {
+        "term_stem": stem,
+        "from_deal_id": from_id,
+        "to_deal_id": to_id,
+        "from_movement_id": src["movement_id"],
+        "to_movement_id": to_mid,
+        "shifted_bbl": round(shifted_bbl, 2),
+    }
+
+
+@app.post("/api/terms/{term_stem}/schedule")
+def schedule_term_lifting(term_stem: str, payload: dict = Body(...)):
+    """Create a new scheduled movement pre-populated from a term contract (next .NNN trade # and nominated qty)."""
+    stem = _check_stem(term_stem)
+    with db.session() as conn:
+        with _writing(conn):
+            ds = domain.load(conn)
+            month_hint = _opt_month(payload.get("term_month")) or today().isoformat()[:7]
+            t = next((x for x in domain.term_summary(ds, month_hint, include_archived=True) if x["term_stem"] == stem), None)
+            if not t:
+                raise HTTPException(404, f"No term contract {stem}")
+
+            default_date = today().isoformat() if today().isoformat()[:7] == month_hint else f"{month_hint}-01"
+            mov_in = {
+                "move_date": payload.get("move_date") or default_date,
+                "window_start": payload.get("window_start"),
+                "window_end": payload.get("window_end"),
+                "stage": "Booked",
+                "is_potential": payload.get("is_potential", False),
+                "movement_type": payload.get("movement_type") or t["default_movement_type"] or "BARGE",
+                "location": payload.get("location") or t["default_location"] or "BOSTCO",
+                "transport": payload.get("transport"),
+                "description": payload.get("description"),
+            }
+            mov_vals = clean("movements", mov_in, required=("move_date", "movement_type", "location"))
+
+            side = payload.get("side") or t["explicit_side"] or (t["side"] if t["side"] in ("BUY", "SELL") else "SELL")
+            cp = payload["counterparty"] if "counterparty" in payload else t["counterparty"]
+            grade = payload["grade"] if "grade" in payload else (
+                t["explicit_grade"] or (t["grade"].split(", ")[0] if t["grade"] else None)
+            )
+            incoterm = payload["incoterm"] if "incoterm" in payload else t["incoterm"]
+            unit = payload.get("contract_unit") or t["month_detail"]["effective_unit"] or t["monthly_unit"] or "KB"
+            lift_no = payload["term_lifting_no"] if "term_lifting_no" in payload else t["next_lifting_no"]
+            trade_no = payload["trade_number"] if "trade_number" in payload else t["next_trade_number"]
+            t_month = _opt_month(payload.get("term_month"), "quota month")
+            if t_month == mov_vals["move_date"][:7]:
+                t_month = None
+
+            if domain.is_auto_stem(stem) and trade_no:
+                p_stem, p_lift = parse_term(str(trade_no).strip().upper())
+                if p_stem and not _term_exists(conn, p_stem):
+                    _rename_term_stem(conn, stem, p_stem)
+                    stem = p_stem
+                    if "term_lifting_no" not in payload and p_lift is not None:
+                        lift_no = p_lift
+
+            deal_in = {
+                "side": side,
+                "trade_number": trade_no,
+                "counterparty": cp,
+                "grade": grade,
+                "incoterm": incoterm,
+                "contract_qty": payload.get("contract_qty"),
+                "contract_unit": unit,
+                "term_stem": stem,
+                "term_lifting_no": lift_no,
+                "term_month": t_month,
+                "notes": payload.get("notes"),
+            }
+            deal_vals = clean("deal_legs", deal_in, required=("side",))
+            deal_vals = _deal_defaults(deal_vals, None, deal_in)
+
+            if not mov_vals.get("description"):
+                verb = "Buy" if deal_vals["side"] == "BUY" else "Sell"
+                q_txt = (
+                    f"{deal_vals['contract_qty']:g} {deal_vals['contract_unit'].lower()}"
+                    if deal_vals.get("contract_qty") is not None else ""
+                )
+                who_txt = f"{'from' if deal_vals['side'] == 'BUY' else 'to'} {cp or t['title']}"
+                mov_vals["description"] = " ".join(p for p in (verb, q_txt, deal_vals.get("grade"), who_txt) if p)
+
+            mov_vals["move_code"] = domain.next_move_code(conn, mov_vals["move_date"])
+            mov_vals["sort_order"] = _end_of_day(conn, mov_vals["move_date"])
+            mov_vals["updated_by"] = sharing.caller().name
+            mid = _insert(conn, "movements", mov_vals)
+            deal_vals["movement_id"] = mid
+            _insert(conn, "deal_legs", deal_vals)
+            sharing.caller().touched.add(mid)
+        return movement_detail(conn, mid)
+
+
+@app.post("/api/terms/{term_stem}/attach")
+def attach_to_term(term_stem: str, payload: dict = Body(...)):
+    """Link an existing deal leg (or an existing movement with no deal legs yet) to a term contract."""
+    stem = _check_stem(term_stem)
+    deal_id = payload.get("deal_id")
+    movement_id = payload.get("movement_id")
+    with db.session() as conn:
+        with _writing(conn):
+            ds = domain.load(conn)
+            t = next((x for x in domain.term_summary(ds, None, include_archived=True) if x["term_stem"] == stem), None)
+            if not t:
+                raise HTTPException(404, f"No term contract {stem}")
+            lift_no = payload.get("term_lifting_no")
+            if lift_no in (None, ""):
+                lift_no = t["next_lifting_no"]
+            else:
+                if isinstance(lift_no, bool):
+                    raise HTTPException(422, "Invalid lifting #")
+                try:
+                    lift_no = int(lift_no)
+                except (TypeError, ValueError):
+                    raise HTTPException(422, "Invalid lifting #") from None
+
+            t_month = _opt_month(payload.get("term_month"), "quota month")
+            fill_trade = bool(payload.get("assign_trade_number"))
+
+            if deal_id is not None:
+                if isinstance(deal_id, bool) or not isinstance(deal_id, int):
+                    raise HTTPException(422, "Invalid 'deal_id'")
+                row = conn.execute("SELECT * FROM deal_legs WHERE id = ?", (deal_id,)).fetchone()
+                if not row:
+                    raise HTTPException(404, f"Deal leg {deal_id} not found")
+                d = dict(row)
+                m = _movement_or_404(conn, d["movement_id"])
+                cand_trade = str(payload["trade_number"]).strip().upper() if payload.get("trade_number") else d.get("trade_number")
+                if domain.is_auto_stem(stem) and cand_trade:
+                    p_stem, p_lift = parse_term(cand_trade)
+                    if p_stem and not _term_exists(conn, p_stem):
+                        _rename_term_stem(conn, stem, p_stem)
+                        stem = p_stem
+                        if payload.get("term_lifting_no") in (None, "") and p_lift is not None:
+                            lift_no = p_lift
+                updates: dict = {
+                    "term_stem": stem,
+                    "term_lifting_no": lift_no,
+                    "term_month": None if t_month == m["move_date"][:7] else t_month,
+                }
+                if "trade_number" in payload and payload["trade_number"]:
+                    updates["trade_number"] = str(payload["trade_number"]).strip().upper()
+                elif fill_trade and not d.get("trade_number") and t["next_trade_number"]:
+                    updates["trade_number"] = f"{stem}.{lift_no:03d}" if lift_no is not None else t["next_trade_number"]
+                if not d.get("counterparty") and t["counterparty"]:
+                    updates["counterparty"] = t["counterparty"]
+                if not d.get("grade") and t["explicit_grade"]:
+                    updates["grade"] = t["explicit_grade"]
+                _update(conn, "deal_legs", deal_id, updates)
+                _touch(conn, d["movement_id"])
+                target_mid = d["movement_id"]
+            elif movement_id is not None:
+                if isinstance(movement_id, bool) or not isinstance(movement_id, int):
+                    raise HTTPException(422, "Invalid 'movement_id'")
+                m = _movement_or_404(conn, movement_id)
+                side = t["explicit_side"] or (t["side"] if t["side"] in ("BUY", "SELL") else "SELL")
+                unit = t["monthly_unit"] or "KB"
+                grade = t["explicit_grade"] or (t["grade"].split(", ")[0] if t["grade"] else None)
+                trade_no = (
+                    str(payload["trade_number"]).strip().upper()
+                    if payload.get("trade_number")
+                    else (f"{stem}.{lift_no:03d}" if fill_trade and t["next_trade_number"] and lift_no is not None else None)
+                )
+                _insert(conn, "deal_legs", {
+                    "movement_id": movement_id,
+                    "side": side,
+                    "trade_number": trade_no,
+                    "counterparty": t["counterparty"],
+                    "grade": grade,
+                    "incoterm": t["incoterm"],
+                    "contract_unit": unit,
+                    "est_bbl_per_unit": default_bbl_per_unit(unit, grade),
+                    "term_stem": stem,
+                    "term_lifting_no": lift_no,
+                    "term_month": None if t_month == m["move_date"][:7] else t_month,
+                })
+                _touch(conn, movement_id)
+                target_mid = movement_id
+            else:
+                raise HTTPException(422, "Provide either 'deal_id' or 'movement_id'")
+        return movement_detail(conn, target_mid)
 
 
 @app.get("/api/paperwork")

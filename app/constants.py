@@ -9,7 +9,73 @@ LOCATIONS = ["BOSTCO", "HOFTI", "MT AIRY", "FREEPORT", "ROCKY POINT", "BOOKOUT"]
 INSPECTORS = ["AMSPEC", "NMK", "CAMIN", "INTERTEK", "INSPECTORATE", "SGS", "N/A"]
 SIDES = ["BUY", "SELL", "INTERNAL"]
 GRADES = ["HSFO", "LSFO", "VLSFO", "CUTTERSTOCK"]
-INCOTERMS = ["FOB", "DAP", "CIF", "N/A"]
+INCOTERMS = ["FOB", "DAP", "CFR", "CIF", "DDP", "FCA", "CPT", "CIP", "DPU", "FAS", "EXW", "N/A"]
+SEA_INCOTERMS = ("FAS", "FOB", "CFR", "CIF")
+SEA_TO_ANY_INCOTERM = {"FAS": "FCA", "FOB": "FCA", "CFR": "CPT", "CIF": "CIP"}
+# Incoterms 2020 reference for petroleum shipments: full title, transport mode ("sea" = vessel/barge only,
+# "any" = vessel, barge, rail, truck, pipeline or terminal), and freight, risk, insurance and customs division.
+INCOTERM_INFO = {
+    "FOB": {
+        "name": "Free On Board",
+        "mode": "sea",
+        "rule": "Seller clears export & loads on board buyer's vessel/barge; buyer books freight & bears risk from loading.",
+    },
+    "FAS": {
+        "name": "Free Alongside Ship",
+        "mode": "sea",
+        "rule": "Seller clears export & places cargo alongside vessel (quay/lightering barge); buyer loads, books freight & bears risk from alongside.",
+    },
+    "CFR": {
+        "name": "Cost and Freight",
+        "mode": "sea",
+        "rule": "Seller books & pays freight to destination port, but risk passes to buyer on board at load port (no seller insurance).",
+    },
+    "CIF": {
+        "name": "Cost, Insurance and Freight",
+        "mode": "sea",
+        "rule": "Seller books freight & minimum Clause C cargo insurance to destination port; risk still passes on board at load port.",
+    },
+    "FCA": {
+        "name": "Free Carrier",
+        "mode": "any",
+        "rule": "Seller clears export & loads/hands over to buyer's carrier (rail, truck, barge, pipeline); buyer pays main carriage & bears risk from handover.",
+    },
+    "CPT": {
+        "name": "Carriage Paid To",
+        "mode": "any",
+        "rule": "Seller books & pays carriage to destination, but risk passes to buyer on handover to first carrier at origin (no seller insurance).",
+    },
+    "CIP": {
+        "name": "Carriage and Insurance Paid To",
+        "mode": "any",
+        "rule": "Seller books carriage & Clause A cargo insurance to destination; risk passes on handover to first carrier at origin.",
+    },
+    "DAP": {
+        "name": "Delivered at Place",
+        "mode": "any",
+        "rule": "Seller arranges carriage & bears transit risk to destination ready for unloading; buyer clears import, duties & unloads.",
+    },
+    "DPU": {
+        "name": "Delivered at Place Unloaded",
+        "mode": "any",
+        "rule": "Seller arranges carriage, bears transit & discharge risk, and unloads/discharges at destination; buyer clears import & duties.",
+    },
+    "DDP": {
+        "name": "Delivered Duty Paid",
+        "mode": "any",
+        "rule": "Seller bears all carriage, transit risk, import customs clearance & duties to destination ready for unloading; buyer unloads.",
+    },
+    "EXW": {
+        "name": "Ex Works",
+        "mode": "any",
+        "rule": "Seller places product at buyer's disposal at depot/tank; buyer arranges loading, carrier, carriage & export/import clearance.",
+    },
+    "N/A": {
+        "name": "Not applicable",
+        "mode": "any",
+        "rule": "Internal tank transfer, blend or bookout with no commercial delivery term.",
+    },
+}
 UNITS = ["BBL", "KB", "MT", "CARS"]
 FINAL_REPORT = "Final inspection report"
 INSPECTOR_UPDATE = "Inspector update"

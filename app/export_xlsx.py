@@ -144,16 +144,39 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     # Deal legs
     ws = _sheet(wb, "Deal Legs", ["Move Code", "Date", "Side", "Trade #", "Counterparty", "Grade", "Incoterm",
                                   "Qty", "Unit", "Bbl/unit", "Bbl equiv", "Platts", "Term stem", "Lifting #",
-                                  "Notes"], [13, 11, 9, 20, 20, 12, 9, 10, 7, 9, 12, 7, 15, 9, 40])
+                                  "Quota month", "Notes"], [13, 11, 9, 20, 20, 12, 9, 10, 7, 9, 12, 7, 15, 9, 12, 40])
     for m in ds.movements.values():
         for d in ds.deals.get(m["id"], []):
             ws.append([m["move_code"], domain.parse_date(m["move_date"]), d["side"], d.get("trade_number"),
                        d.get("counterparty"), d.get("grade"), d.get("incoterm"), d.get("contract_qty"),
                        d.get("contract_unit"), d.get("est_bbl_per_unit"), domain.deal_bbl(d),
                        "Yes" if d.get("is_platts_window") else "", d.get("term_stem"), d.get("term_lifting_no"),
-                       d.get("notes")])
+                       d.get("term_month"), d.get("notes")])
             ws.cell(ws.max_row, 2).number_format = "dd-mmm-yy"
             ws.cell(ws.max_row, 11).number_format = NUM
+
+    # Term contracts (for the month of `today`)
+    cur_month = today.isoformat()[:7]
+    ws = _sheet(wb, "Term Contracts", ["Counterparty", "Grade", "Side", "Incoterm", "Status", "Period", "Tolerance",
+                                       f"Target ({cur_month})", "Unit", "Target bbl", "Lifted bbl", "Scheduled bbl",
+                                       "Left bbl", "Deal / Contract #", "Notes"],
+                [22, 12, 9, 10, 11, 17, 11, 14, 7, 13, 13, 13, 14, 18, 40])
+    for t in domain.term_summary(ds, cur_month, include_archived=False):
+        if t["period_status"] == "past":
+            continue
+        md = t["month_detail"]
+        mo = t["month"]
+        period = f"{t['start_month'] or ''}..{t['end_month'] or ''}" if (t["start_month"] or t["end_month"]) else ""
+        tol_str = f"±{t['tolerance_pct']:g}%" if t.get("tolerance_pct") is not None else None
+        left_val = 0.0 if md.get("within_tolerance") else mo["remaining_bbl"]
+        st_label = "Satisfied (in tol.)" if md.get("within_tolerance") else t["period_status"].capitalize()
+        ws.append([t["counterparty"], t["grade"], t["side"], t["incoterm"], st_label, period, tol_str,
+                   md["effective_qty"], md["effective_unit"] if md["effective_qty"] is not None else None,
+                   mo["monthly_bbl"], mo["lifted_bbl"], mo["scheduled_bbl"], left_val,
+                   t["display_stem"], md.get("notes") or t.get("notes")])
+        r = ws.max_row
+        for c in (10, 11, 12, 13):
+            ws.cell(r, c).number_format = NUM
 
     # Tank legs
     ws = _sheet(wb, "Tank Legs", ["Move Code", "Date", "Tank", "Planned", "BOL", "Actual", "Effective", "SG",

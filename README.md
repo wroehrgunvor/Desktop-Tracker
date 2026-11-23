@@ -27,15 +27,16 @@ operator can work in it from their own PC.
 The first run of `run_tracker.bat` creates `.venv` and installs the packages. If the project folder moves, run
 `.venv\Scripts\python.exe make_shortcut.py` to remake the shortcuts.
 
-### The five views
+### The six views
 
 | View | Key | What it is for |
 |---|---|---|
 | **Operations Board** | `1` | The schedule: one row per movement, grouped by day, with a column per tank and the closing balance of each day. |
 | **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
-| **To Do** | `3` | Every open action in the order it is needed, the month's liftings against each term contract, and documents not yet linked to a movement. |
-| **COAs** | `4` | Drop each certificate of analysis here. Shows every tank's latest specs and how recent they are. |
-| **Adjustments** | `5` | A calculator: convert units by API gravity, and work out an API or a viscosity price adjustment. Nothing typed there is saved. |
+| **To Do** | `3` | Every open action in the order it is needed, a summary of the month's active term contracts, and documents not yet linked to a movement. |
+| **Term Contracts** | `4` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
+| **COAs** | `5` | Drop each certificate of analysis here. Shows every tank's latest specs and how recent they are. |
+| **Adjustments** | `6` | A calculator: convert units by API gravity, and work out an API or a viscosity price adjustment. Nothing typed there is saved. |
 
 ### Editing the schedule
 
@@ -112,6 +113,25 @@ or type your own bbl/mt, which clears the API. Legs entered before the table was
 **Price sliders.** Every deal leg has two boxes, **API slider** and **Viscosity slider**. Ticking one puts a purple
 tag beside the leg's quantity on the board (`A`, `V` or `A+V`) and, once the movement's date has passed, a To Do
 line to work the adjustment out.
+
+**Incoterms 2020.** Every commercial Incoterm 2020 rule is built in (`FOB`, `FAS`, `CFR`, `CIF` for vessel and barge;
+`FCA`, `CPT`, `CIP`, `DAP`, `DPU`, `DDP`, `EXW` for any transport mode, plus `N/A` for internal legs), each with its own
+badge colour and hover summary. Both the movement checklist and the **To Do** tab divide actions between **Us** and
+**Waiting** according to the rule:
+
+- **Origin / buyer-chartered (`FOB`, `FAS`, `FCA`, `EXW`)** — buyer nominates the vessel or carrier (`EXW`: buyer also
+  arranges loading and export clearance); seller handles terminal release/nomination and loadport COA (72 hours before
+  laycan on a Platts-window sale).
+- **Seller-paid freight, risk at load/origin (`CFR`, `CIF`, `CPT`, `CIP`)** — seller books and nominates the vessel or
+  carrier, handles loadport nomination, COA and loadport inspection, plus Clause C insurance on `CIF` and Clause A
+  insurance on `CIP`; buyer clears the discharge dock/track and discharge inspection, bearing transit risk from loading
+  or first-carrier handover.
+- **Delivered / destination risk (`DAP`, `DPU`, `DDP`)** — seller nominates transport and bears transit risk to
+  destination (`DPU`: seller also unloads/discharges; `DDP`: seller also clears import customs and pays duties); buyer
+  clears the receiving dock/track and appoints the inspector.
+- If a sea-only rule (`FAS`, `FOB`, `CFR`, `CIF`) is put on a rail or non-waterborne move, the movement checklist notes
+  the matching multimodal rule (`FCA`, `CPT`, `CIP`). Recap emails and PDFs read all 11 codes, spelled-out titles, and
+  common shorthands (`C&F`/`CNF` → `CFR`, `DAT` → `DPU`, `DES` → `DAP`, `Ex-Works` → `EXW`).
 
 ### Stages
 
@@ -298,7 +318,8 @@ The folder is still called `FuelOilOpsTracker`, the program's earlier name, so t
 | `documents` | Filed emails and PDFs, their type, and the movement they belong to |
 | `coas` | Specs read from a certificate, for a tank and sample date |
 | `list_entries` | Entries added to the drop-down lists in Settings |
-| `term_contracts` | The monthly volume typed for a term contract on the To Do tab |
+| `term_contracts` | Term contracts: side, counterparty, grade, incoterm, standard monthly volume, tolerance, start/end months, archived flag, notes |
+| `term_months` | Per-month target volume overrides and notes on a term contract |
 | `todo_done` | Lines of the To Do list ticked off by hand: the movement, the line, who and when |
 
 Balances, flags, checklists, reminders and the To Do list are not stored. They are worked out from these tables each time a view
@@ -306,7 +327,7 @@ loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 10). At start, and after a restore, HELM compares the database with
+The database carries a schema number (currently 11). At start, and after a restore, HELM compares the database with
 what the code expects, takes a copy into `PreUpgrade`, and applies the missing steps in one transaction: all of them
 or none.
 

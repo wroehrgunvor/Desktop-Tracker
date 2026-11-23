@@ -7,12 +7,13 @@ import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } fr
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
 import { initTodo, showTodo } from './todo.js';
+import { initTerms, showTerms, focusTerm } from './terms.js';
 import { initCoas, showCoas } from './coas.js';
 import { initAdjust } from './adjust.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'todo', 'coas', 'adjust'];
+const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust'];
 
 function setView(view) {
   state.view = view;
@@ -23,6 +24,7 @@ function setView(view) {
   if (view !== 'board') closeDrawer();
   if (view === 'tanks') showProjection();
   if (view === 'todo') showTodo();
+  if (view === 'terms') showTerms();
   if (view === 'coas') showCoas();
 }
 
@@ -135,8 +137,9 @@ function onKey(e) {
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('todo');
-  if (e.key === '4') return setView('coas');
-  if (e.key === '5') return setView('adjust');
+  if (e.key === '4') return setView('terms');
+  if (e.key === '5') return setView('coas');
+  if (e.key === '6') return setView('adjust');
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
@@ -159,6 +162,7 @@ async function boot() {
   initDrawer();
   initProjection();
   initTodo();
+  initTerms();
   initCoas();
   initAdjust();
 
@@ -177,6 +181,7 @@ async function boot() {
   wireAreaDrop(document.querySelector('main'), readFiles);
   document.addEventListener('keydown', onKey);
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
+  document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
   document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
   // Dropping a file outside a dropzone must not navigate the app window away.
   window.addEventListener('dragover', (e) => e.preventDefault());

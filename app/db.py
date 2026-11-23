@@ -25,7 +25,10 @@ log = logging.getLogger("tracker.db")
 # 9: todo_done (lines of the To Do list ticked off by hand). A new, empty table: no upgrade step.
 # 10: deal_legs.api_gravity (the API a metric-ton leg is converted at) and api_slider / visc_slider (the deal has
 #     an API or viscosity price adjustment). Existing legs keep the bbl per metric ton they already have.
-SCHEMA_VERSION = 10
+# 11: term_contracts gains side, counterparty, grade, incoterm, nullable monthly_qty, tolerance_pct, start_month,
+#     end_month, archived and notes; term_months stores per-month volume overrides; deal_legs gains term_month
+#     (which month's quota a lifting counts toward when it differs from move_date).
+SCHEMA_VERSION = 11
 _active_path: Path | None = None
 
 
@@ -115,7 +118,8 @@ CREATE TABLE IF NOT EXISTS deal_legs (
     api_gravity REAL,  -- on a metric-ton leg: the API its bbl per metric ton was taken from the table at; NULL = default or typed
     -- the deal has an API (gravity) price adjustment / a viscosity price adjustment
     api_slider INTEGER NOT NULL DEFAULT 0,
-    visc_slider INTEGER NOT NULL DEFAULT 0
+    visc_slider INTEGER NOT NULL DEFAULT 0,
+    term_month TEXT  -- YYYY-MM quota month override for a term lifting; NULL = move_date's month
 );
 CREATE INDEX IF NOT EXISTS ix_deal_legs_movement ON deal_legs (movement_id);
 
@@ -157,12 +161,31 @@ CREATE TABLE IF NOT EXISTS list_entries (
     PRIMARY KEY (list, value)
 );
 
--- What a term contract commits to each month. The contract itself is the term_stem its deal legs carry;
--- the month's liftings are counted against this on the To Do tab.
+-- Term contracts: either added by hand on the Term Contracts tab (even before any lifting is scheduled)
+-- or enriched around a term_stem carried by deal legs.
 CREATE TABLE IF NOT EXISTS term_contracts (
     term_stem TEXT PRIMARY KEY,
-    monthly_qty REAL NOT NULL,
-    monthly_unit TEXT NOT NULL DEFAULT 'KB' CHECK (monthly_unit IN {_in(UNITS)})
+    side TEXT CHECK (side IS NULL OR side IN ('BUY', 'SELL')),
+    counterparty TEXT,
+    grade TEXT,
+    incoterm TEXT,
+    monthly_qty REAL,
+    monthly_unit TEXT NOT NULL DEFAULT 'KB' CHECK (monthly_unit IN {_in(UNITS)}),
+    tolerance_pct REAL,
+    start_month TEXT,
+    end_month TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    notes TEXT
+);
+
+-- Per-month target overrides and notes on a term contract (e.g. an amended volume or skipped month).
+CREATE TABLE IF NOT EXISTS term_months (
+    term_stem TEXT NOT NULL,
+    month TEXT NOT NULL,
+    target_qty REAL,
+    target_unit TEXT CHECK (target_unit IS NULL OR target_unit IN {_in(UNITS)}),
+    notes TEXT,
+    PRIMARY KEY (term_stem, month)
 );
 
 -- Lines of the To Do list that were ticked off by hand (domain.todo says what `line` is). The list itself is not
@@ -247,6 +270,9 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("deal_order")
     if not set(ADJUSTMENT_COLUMNS) <= deal_columns:
         steps.append("adjustments")
+    term_cols = {r[1] for r in conn.execute("PRAGMA table_info(term_contracts)")}
+    if "term_month" not in deal_columns or (term_cols and "archived" not in term_cols):
+        steps.append("terms")
     if _closed_lists(conn):
         steps.append("open_lists")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
@@ -359,6 +385,18 @@ def _run_upgrade(conn, steps: list[str]) -> None:
             for column, kind in ADJUSTMENT_COLUMNS.items():
                 if column not in have:
                     conn.execute(f"ALTER TABLE deal_legs ADD COLUMN {column} {kind}")
+        if "terms" in steps:
+            have = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+            if "term_month" not in have:
+                conn.execute("ALTER TABLE deal_legs ADD COLUMN term_month TEXT")
+            term_cols = {r[1] for r in conn.execute("PRAGMA table_info(term_contracts)")}
+            if term_cols and "archived" not in term_cols:
+                _rebuild(conn, "term_contracts")
+            conn.execute(
+                f"CREATE TABLE IF NOT EXISTS term_months (term_stem TEXT NOT NULL, month TEXT NOT NULL, "
+                f"target_qty REAL, target_unit TEXT CHECK (target_unit IS NULL OR target_unit IN {_in(UNITS)}), "
+                f"notes TEXT, PRIMARY KEY (term_stem, month))"
+            )
         if "open_lists" in steps:  # after the columns are in place: a rebuilt table has today's columns
             for table in _closed_lists(conn):
                 _rebuild(conn, table)

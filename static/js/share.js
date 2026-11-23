@@ -90,7 +90,10 @@ export async function startSession() {
   Object.assign(state.session, s, { legacy: false });
   document.body.classList.toggle('remote', !s.is_host);
   document.body.classList.toggle('sharing', !!s.sharing);
-  if (!s.is_host) document.title = `HELM — ${s.host_pc}`;
+  if (!s.is_host) { // opened in a browser tab on the other PC: give the tab a name and icon
+    document.title = `HELM — ${s.host_pc}`;
+    for (const l of document.querySelectorAll('link[rel~=icon]')) l.href = l.href.replace('/blank', '/helm');
+  }
   return state.session;
 }
 

@@ -399,6 +399,8 @@ details.checklist-sec[open] > summary .sec-caret::after { content: "▾"; font-s
 .check-item.no .mark { color: #c47a00; }
 .check-item .due { margin-left: auto; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 .check-item .due.overdue { color: var(--danger); font-weight: 700; }
+.check-rule { font-size: 11.5px; color: var(--muted); line-height: 1.35; margin: 0 0 3px; }
+.check-mode-note { font-size: 11.5px; color: var(--warn); line-height: 1.35; margin: 0 0 4px; }
 
 .dropzone {
   border: 1.5px dashed #a9b4c2; border-radius: 6px; padding: 12px; text-align: center; color: var(--muted);
@@ -531,6 +533,7 @@ table.term-grid .term-qty { width: 62px; text-align: right; padding: 1px 5px; fo
 table.term-grid .term-unit { width: 58px; margin-left: 3px; padding: 1px 2px; }
 table.term-grid td.left { font-weight: 700; min-width: 86px; }
 table.term-grid td.left.over { color: var(--danger); }
+table.term-grid td.left.done-zero { color: var(--ok); }
 .term-bar { display: flex; height: 5px; margin-top: 3px; border-radius: 3px; overflow: hidden; background: #e3e8ee; }
 .term-bar i { display: block; height: 100%; }
 .term-bar .done { background: var(--ok); }

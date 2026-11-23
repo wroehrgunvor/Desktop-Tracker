@@ -3,7 +3,7 @@
 import { post } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
 import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade } from './util.js';
-import { slug, openFields, typeClass } from './colorkey.js';
+import { slug, openFields, typeClass, isAdded, incotermTip } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel, pushUndo } from './cells.js';
 import { wireReorder } from './reorder.js';
 
@@ -121,7 +121,10 @@ function dealCell(col, m) {
   const multi = m.deals.length > 1;
   return cell(col, `deal ${multi ? 'multi' : ''}`, m.deals.map((d) => h('div', { class: 'leg', dataset: { id: d.id } },
     h('span', { class: `side side-${d.side}` }, d.side === 'INTERNAL' ? 'INT' : d.side),
-    h('span', { class: d.incoterm ? `inco inco-${slug(d.incoterm)}` : 'inco none' }, d.incoterm || ''),
+    h('span', {
+      class: d.incoterm ? (isAdded('incoterms', d.incoterm) ? 'inco added' : `inco inco-${slug(d.incoterm)}`) : 'inco none',
+      title: incotermTip(d.incoterm) || null,
+    }, d.incoterm || ''),
     h('span', { class: 'cp' }, d.counterparty || (d.side === 'INTERNAL' ? 'Internal' : '—')),
     adjTag(d),
     h('span', { class: 'qty' }, d.contract_qty != null ? fmtQty(d.contract_qty, d.contract_unit) : ''),

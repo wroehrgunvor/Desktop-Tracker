@@ -45,6 +45,7 @@ export async function showTodo() {
 }
 
 const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
+const openTermTab = (stem = null) => document.dispatchEvent(new CustomEvent('open-term', { detail: { month: shownMonth(), stem } }));
 const today = () => data?.todo.today || state.meta.today;
 
 // ---------------------------------------------------------------- the list
@@ -162,15 +163,23 @@ async function loadTerms() {
 }
 
 async function saveVolume(t, qtyEl, unitEl) {
+  const md = t.month_detail || {};
+  const fallback = md.effective_qty ?? t.monthly_qty ?? '';
   const qty = parseNumber(qtyEl.value);
-  if (Number.isNaN(qty)) { toast(`${qtyEl.value} is not a number`, { kind: 'error' }); qtyEl.value = t.monthly_qty ?? ''; return; }
-  if (qty == null && t.monthly_qty == null) return; // only the unit was changed, on a contract with no volume yet
+  if (Number.isNaN(qty)) { toast(`${qtyEl.value} is not a number`, { kind: 'error' }); qtyEl.value = fallback; return; }
+  if (qty == null && fallback === '') return; // only the unit was changed, on a contract with no volume yet
   try {
-    await put(`/terms/${encodeURIComponent(t.term_stem)}`, { monthly_qty: qty, monthly_unit: unitEl.value });
+    if (md.is_override) {
+      await put(`/terms/${encodeURIComponent(t.term_stem)}/months/${shownMonth()}`, {
+        target_qty: qty, target_unit: unitEl.value, notes: md.notes,
+      });
+    } else {
+      await put(`/terms/${encodeURIComponent(t.term_stem)}`, { monthly_qty: qty, monthly_unit: unitEl.value });
+    }
     await loadTerms();
   } catch (err) {
     toast(err.message, { kind: 'error' });
-    qtyEl.value = t.monthly_qty ?? '';
+    qtyEl.value = fallback;
   }
 }
 
@@ -186,16 +195,32 @@ function ranges(nums) {
   return out.join(', ');
 }
 
-/** What is left of the monthly volume once the month's liftings, done and scheduled, are taken off. */
-function leftCell(mo) {
+/** What is left of the monthly volume once the month's liftings, done and scheduled, are taken off.
+ *  Months within the contract's specified ±% tolerance are satisfied (never flagged over or under). */
+function leftCell(t) {
+  const mo = t.month;
+  const md = t.month_detail || {};
   if (mo.monthly_bbl == null) return h('td', { class: 'num' });
-  const share = (v) => `${Math.min(100, Math.max(0, v / mo.monthly_bbl * 100))}%`;
-  const over = mo.remaining_bbl < -0.5;
+  const share = (v) => `${Math.min(100, Math.max(0, mo.monthly_bbl > 0 ? (v / mo.monthly_bbl * 100) : 0))}%`;
+  const zero = Math.abs(mo.remaining_bbl) <= 0.5;
+  const satisfied = zero || !!md.within_tolerance;
+  const over = !satisfied && mo.remaining_bbl < -0.5;
+  const allLifted = satisfied && mo.lifted_bbl > 0 && mo.scheduled_bbl === 0;
+  const label = allLifted ? '✓ Complete'
+    : satisfied ? '✓ Scheduled'
+    : over ? `${fmtNum(-mo.remaining_bbl)} over`
+    : fmtNum(mo.remaining_bbl);
+  const tip = [
+    `${fmtNum(mo.lifted_bbl)} lifted + ${fmtNum(mo.scheduled_bbl)} scheduled, of ${fmtNum(mo.monthly_bbl)} bbl for the month`,
+    md.tolerance_bbl != null
+      ? `±${t.tolerance_pct}% tolerance (±${fmtNum(md.tolerance_bbl)} bbl)${md.within_tolerance && !zero ? ' — satisfied within tolerance' : ''}`
+      : null,
+  ].filter(Boolean).join('\n');
   return h('td', {
-    class: `num left ${over ? 'over' : ''}`,
-    title: `${fmtNum(mo.lifted_bbl)} lifted + ${fmtNum(mo.scheduled_bbl)} scheduled, of ${fmtNum(mo.monthly_bbl)} bbl for the month`,
+    class: `num left ${over ? 'over' : satisfied ? 'done-zero' : ''}`,
+    title: tip,
   },
-    over ? `${fmtNum(-mo.remaining_bbl)} over` : fmtNum(mo.remaining_bbl),
+    label,
     h('div', { class: 'term-bar' },
       h('i', { class: 'done', style: { width: share(mo.lifted_bbl) } }),
       h('i', { class: 'plan', style: { width: share(mo.scheduled_bbl) } })));
@@ -204,40 +229,59 @@ function leftCell(mo) {
 function termRows(t) {
   const open = expanded.has(t.term_stem);
   const mo = t.month;
+  const md = t.month_detail || {};
+  const effQty = md.effective_qty ?? t.monthly_qty;
+  const effUnit = md.effective_unit || t.monthly_unit || 'KB';
   const stop = (e) => e.stopPropagation();
   const unit = h('select', { class: 'term-unit', title: 'Unit of the monthly volume', onclick: stop },
-    options(state.meta.units.map((u) => [u, u.toLowerCase()]), t.monthly_unit || 'KB'));
+    options(state.meta.units.map((u) => [u, u.toLowerCase()]), effUnit));
   const qty = h('input', {
-    class: 'term-qty', value: t.monthly_qty ?? '', placeholder: 'set', inputmode: 'decimal', onclick: stop,
-    title: 'What the contract commits to each month. Enter saves it; emptied, it is cleared.',
+    class: 'term-qty', value: effQty ?? '', placeholder: 'set', inputmode: 'decimal', onclick: stop,
+    title: md.is_override
+      ? `Custom target for ${monthName(mo.month)} (manage overrides & shifts on the Term Contracts tab)`
+      : 'What the contract commits to each month. Enter saves it; emptied, it is cleared.',
     onkeydown: (e) => {
       if (e.key === 'Enter') qty.blur();
-      if (e.key === 'Escape') qty.value = t.monthly_qty ?? ''; // the app's own Esc then leaves the field, with nothing to save
+      if (e.key === 'Escape') qty.value = effQty ?? '';
     },
   });
   qty.addEventListener('change', () => saveVolume(t, qty, unit));
   unit.addEventListener('change', () => saveVolume(t, qty, unit));
+  const subParts = [
+    t.display_stem ? h('span', { class: 'mono' }, `#${t.display_stem}`) : null,
+    t.tolerance_pct != null ? h('span', {}, `±${t.tolerance_pct}%`) : null,
+  ].filter(Boolean);
   const rows = [h('tr', {
     class: open ? 'open' : '',
     title: open ? 'Click to collapse' : 'Click to list the liftings',
     onclick: () => { open ? expanded.delete(t.term_stem) : expanded.add(t.term_stem); renderTerms(); },
   },
     h('td', { class: 'term-name' },
-      h('div', {}, h('span', { class: 'caret' }, open ? '▾' : '▸'), h('span', { class: `side side-${t.side}` }, t.side), h('b', {}, t.counterparty || '—')),
-      h('div', { class: 'term-sub' }, h('span', { class: 'mono' }, t.term_stem), gradeWord(t.grade))),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' } },
+        h('span', { class: 'caret' }, open ? '▾' : '▸'),
+        h('b', { style: { marginLeft: 0 } }, t.counterparty || t.display_stem || '—'),
+        gradeWord(t.grade),
+        h('span', { class: `side side-${t.side}` }, t.side)),
+      subParts.length ? h('div', { class: 'term-sub' }, subParts) : null),
     h('td', { class: 'term-vol' }, qty, unit),
     h('td', { class: 'num' }, mo.liftings ? fmtNum(mo.lifted_bbl) : ''),
     h('td', { class: 'num' }, mo.liftings ? fmtNum(mo.scheduled_bbl) : ''),
-    leftCell(mo))];
+    leftCell(t))];
   if (open) {
     rows.push(h('tr', { class: 'lifts' }, h('td', { colspan: 5 },
-      h('div', { class: 'small muted' },
-        `${t.lifting_count} lifting${t.lifting_count === 1 ? '' : 's'} in HELM, ${fmtNum(t.total_bbl)} bbl in all`,
-        t.missing_numbers.length ? ` · not in HELM: #${ranges(t.missing_numbers)}` : ''),
-      h('table', { class: 'sub' },
+      h('div', { class: 'small muted', style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' } },
+        h('span', {},
+          `${t.lifting_count} lifting${t.lifting_count === 1 ? '' : 's'} in HELM, ${fmtNum(t.total_bbl)} bbl in all`,
+          t.missing_numbers.length ? ` · not in HELM: #${ranges(t.missing_numbers)}` : ''),
+        h('button', {
+          class: 'btn xs',
+          style: { marginLeft: 'auto' },
+          onclick: (e) => { e.stopPropagation(); openTermTab(t.term_stem); },
+        }, 'Shift / schedule →')),
+      t.liftings.length ? h('table', { class: 'sub' },
         h('thead', {}, h('tr', {}, ['Lifting', 'Trade #', 'Date', 'Stage', '≈ bbl', 'Movement'].map((x) => h('th', {}, x)))),
         h('tbody', {}, t.liftings.map((l) => h('tr', {
-          class: l.move_date.slice(0, 7) === mo.month ? 'in-month' : '',
+          class: (l.effective_month || l.move_date.slice(0, 7)) === mo.month ? 'in-month' : '',
           style: { cursor: 'pointer' }, title: 'Open this movement',
           onclick: (e) => { e.stopPropagation(); openMovement(l.movement_id); },
         },
@@ -246,13 +290,13 @@ function termRows(t) {
           h('td', {}, fmtDate(l.move_date, true)),
           h('td', {}, h('span', { class: `pill stage stage-${l.stage}` }, stageName(l.stage))),
           h('td', { class: 'num' }, fmtNum(l.bbl_equiv)),
-          h('td', {}, (l.description || l.move_code).split('\n')[0]))))))));
+          h('td', {}, (l.description || l.move_code).split('\n')[0]))))) : null)));
   }
   return rows;
 }
 
 function renderTerms() {
-  const terms = data.terms;
+  const terms = (data.terms || []).filter((t) => !t.archived && (t.period_status || 'active') === 'active');
   const name = monthName(shownMonth());
   els.terms.replaceChildren(
     h('h3', {}, 'Term contracts',
@@ -260,17 +304,22 @@ function renderTerms() {
         h('button', { class: 'btn xs', title: 'The month before', onclick: () => stepMonth(-1) }, '‹'),
         h('b', {}, name),
         h('button', { class: 'btn xs', title: 'The month after', onclick: () => stepMonth(1) }, '›')),
-      h('span', { class: 'small muted' }, 'type a contract\'s monthly volume to see what is left to lift')),
+      h('button', {
+        class: 'btn xs',
+        style: { marginLeft: 'auto' },
+        title: 'Open the Term Contracts tab to see upcoming contracts, add new ones, shift volume, or schedule liftings (press 4)',
+        onclick: () => openTermTab(),
+      }, 'Manage terms →')),
     h('div', { class: 'scroll' }, terms.length
       ? h('table', { class: 'grid term-grid' },
           h('thead', {}, h('tr', {},
-            h('th', {}, 'Contract'),
+            h('th', {}, 'Counterparty & Grade'),
             h('th', {}, 'Monthly volume'),
-            h('th', { class: 'num', title: `Liftings in ${name} that have moved (In Progress or Actualized), at their contract quantity` }, 'Lifted ≈ bbl'),
-            h('th', { class: 'num', title: `Liftings in ${name} still to move, at their contract quantity` }, 'Scheduled'),
-            h('th', { class: 'num', title: 'The monthly volume less what is lifted and scheduled' }, 'Left'))),
+            h('th', { class: 'num', title: `Liftings counting toward ${name} that have moved (In Progress or Actualized), at their nominated quantity` }, 'Lifted ≈ bbl'),
+            h('th', { class: 'num', title: `Liftings counting toward ${name} still to move, at their nominated quantity` }, 'Scheduled'),
+            h('th', { class: 'num', title: 'The monthly target less what is lifted and scheduled (satisfied when within ±% tolerance)' }, 'Status / Left'))),
           h('tbody', {}, terms.map(termRows)))
-      : h('div', { class: 'empty' }, 'No term deals yet. Trade numbers with a .NNN lifting suffix, like ZS260619454.006, are grouped here automatically.')));
+      : h('div', { class: 'empty' }, 'No active term contracts for this month. Click "Manage terms →" to view upcoming contracts or add a new one.')));
 }
 
 // ---------------------------------------------------------------- documents waiting for a movement

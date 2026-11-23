@@ -225,10 +225,10 @@ class AdjustTest(unittest.TestCase):
                          "(1, 'BUY', 'LSFO', 7000, 'MT', 6.65), (1, 'SELL', 'HSFO', 35000, 'MT', 6.35), (1, 'SELL', 'LSFO', 47, 'KB', 1000)")
             db.set_meta(conn, "schema_version", "9")
             conn.commit()
-            self.assertEqual(db.pending_upgrades(conn), ["adjustments"])
+            self.assertEqual(db.pending_upgrades(conn), ["adjustments", "terms"])
             db.init_db(conn)
             self.assertEqual(db.pending_upgrades(conn), [])
-            self.assertEqual(db.get_meta(conn, "schema_version"), "10")
+            self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
             # legs entered before keep the bbl per metric ton they had; no leg has an API or a slider
             self.assertEqual([tuple(r) for r in conn.execute(
                 "SELECT contract_qty, est_bbl_per_unit, api_gravity, api_slider, visc_slider FROM deal_legs ORDER BY id")],
@@ -236,7 +236,7 @@ class AdjustTest(unittest.TestCase):
         finally:
             conn.close()
         # the state before the upgrade was copied first, on local disk beside the database
-        copies = list((path.parent / "PreUpgrade").glob("tracker_before_schema10_*.db"))
+        copies = list((path.parent / "PreUpgrade").glob(f"tracker_before_schema{db.SCHEMA_VERSION}_*.db"))
         self.assertEqual(len(copies), 1)
         before = sqlite3.connect(copies[0])
         try:

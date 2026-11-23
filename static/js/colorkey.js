@@ -42,11 +42,23 @@ export function openFields(m, today) {
   };
 }
 
+/** Full title and division of risk, freight and insurance for a built-in Incoterm. */
+export function incotermTip(code) {
+  if (!code) return '';
+  const info = state.meta?.incoterm_info?.[code];
+  if (!info) return '';
+  const mode = info.mode === 'sea' ? ' (sea & inland waterway)' : '';
+  return `${code} — ${info.name}${mode}: ${info.rule}`;
+}
+
 const sw = (cls, text) => h('div', { class: 'ck-row' }, h('span', { class: `ck-sw ${cls}` }), h('span', {}, text));
 const group = (title, ...rows) => h('div', { class: 'ck-group' }, h('div', { class: 'ck-title' }, title), rows);
 // One chip per entry of a drop-down list, in its colour; entries added in Settings follow the built-in ones.
 const fills = (prefix, list) => h('div', { class: 'ck-chips' }, state.meta[list].map((v) =>
-  h('span', { class: isAdded(list, v) ? 'ck-fill added' : `ck-fill ${prefix}-${slug(v)}` }, v)));
+  h('span', {
+    class: isAdded(list, v) ? 'ck-fill added' : `ck-fill ${prefix}-${slug(v)}`,
+    title: list === 'incoterms' ? incotermTip(v) || null : null,
+  }, v)));
 
 /** The same key is used on the board and in the help dialog. */
 export function colorKeyBody() {
