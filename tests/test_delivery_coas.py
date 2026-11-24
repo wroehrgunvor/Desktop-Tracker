@@ -732,6 +732,142 @@ Naphthalene mg/kg 4785
                     finally:
                         kernel32.GlobalFree(hmem)
 
+    def test_7_dual_fahrenheit_celsius_parsing_composite_and_excel_columns(self):
+        from io import BytesIO
+        import openpyxl
+        from app import coa
+
+        # 1. temp_pair handles °F, °C, negative values, zero, inline units, and > / < censored limits
+        t_f = coa.temp_pair("208", "°F")
+        self.assertEqual((t_f["primary_unit"], t_f["alt_unit"], t_f["alt_text"]), ("°F", "°C", "97.8 °C"))
+        self.assertAlmostEqual(t_f["c_num"], 97.78, places=2)
+        self.assertAlmostEqual(t_f["f_num"], 208.0, places=2)
+
+        t_c = coa.temp_pair("73.0", "°C")
+        self.assertEqual((t_c["primary_unit"], t_c["alt_unit"], t_c["alt_text"]), ("°C", "°F", "163.4 °F"))
+
+        t_censored = coa.temp_pair(">110.0", "°C")
+        self.assertEqual((t_censored["prefix"], t_censored["primary_text"], t_censored["alt_text"]), (">", ">110.0 °C", ">230 °F"))
+
+        t_neg_c = coa.temp_pair("-9", "c")
+        self.assertEqual((t_neg_c["primary_text"], t_neg_c["alt_text"]), ("-9 °C", "15.8 °F"))
+
+        t_neg_f = coa.temp_pair("5.0 °F", "")
+        self.assertEqual((t_neg_f["primary_text"], t_neg_f["alt_text"]), ("5.0 °F", "-15 °C"))
+
+        # 2. clean_specs normalizes typed temperature units ("f" -> "°F", inline "208 F" -> value="208", unit="°F")
+        cleaned = coa.clean_specs([
+            {"key": "flash", "value": "208 F", "unit": ""},
+            {"key": "pour", "value": "-9", "unit": "c"},
+            {"label": "Cloud Point", "value": "14", "unit": "deg F"},
+            {"label": "Aniline Point", "value": "60", "unit": "C"},
+        ])
+        by_key = {s["key"]: (s["value"], s["unit"]) for s in cleaned}
+        self.assertEqual(by_key, {
+            "flash": ("208", "°F"),
+            "pour": ("-9", "°C"),
+            "cloud": ("14", "°F"),
+            "aniline": ("60", "°C"),
+        })
+
+        # 3. composite_summary converts °C <-> °F before averaging (never mixes raw °C with raw °F!)
+        #    Barge 1: Flash 73.0 °C (163.4 °F), Pour -9 °C (15.8 °F)
+        #    Barge 2: Flash 208 °F (97.78 °C), Pour 41 °F (5.0 °C)
+        #    Equal 25,000 bbl each -> avg Flash = 85.39 °C / 185.7 °F, avg Pour = -2.0 °C / 28.4 °F
+        comp = coa.composite_summary([
+            {
+                "volume_bbl": 25000,
+                "specs": [
+                    {"key": "flash", "label": "Flash point", "value": "73.0", "unit": "°C"},
+                    {"key": "pour", "label": "Pour point", "value": "-9", "unit": "°C"},
+                ],
+            },
+            {
+                "volume_bbl": 25000,
+                "specs": [
+                    {"key": "flash", "label": "Flash point", "value": "208", "unit": "°F"},
+                    {"key": "pour", "label": "Pour point", "value": "41", "unit": "°F"},
+                ],
+            },
+        ])
+        self.assertAlmostEqual(comp["stats"]["flash"]["avg_c"], 85.4, places=1)
+        self.assertAlmostEqual(comp["stats"]["flash"]["avg_f"], 185.7, places=1)
+        self.assertAlmostEqual(comp["stats"]["pour"]["avg_c"], -2.0, places=1)
+        self.assertAlmostEqual(comp["stats"]["pour"]["avg_f"], 28.4, places=1)
+
+        # 4. Quality Tracking Excel export includes separate Flash (°F), Flash (°C), Pour (°F), Pour (°C) columns
+        with self.TestClient(self.app) as c:
+            mv = c.post("/api/movements", json={
+                "move_date": "2026-11-15",
+                "movement_type": "BARGE",
+                "location": "BOSTCO",
+                "description": "Dual Temp Excel Check",
+            }).json()
+            mid = mv["id"]
+            c.post(f"/api/movements/{mid}/deals", json={
+                "side": "BUY", "counterparty": "Valero", "grade": "HSFO", "contract_qty": 50, "contract_unit": "KB",
+            })
+            r1 = c.post(f"/api/movements/{mid}/units", json={
+                "unit_type": "BARGE",
+                "name": "KIRBY 101",
+                "volume_bbl": 25000,
+                "sample_date": "2026-11-15",
+                "specs": [
+                    {"key": "api", "value": "11.5", "unit": "°API"},
+                    {"key": "flash", "value": "73.0", "unit": "°C"},
+                    {"key": "pour", "value": "-9", "unit": "°C"},
+                ],
+            })
+            self.assertEqual(r1.status_code, 200, r1.text)
+            r2 = c.post(f"/api/movements/{mid}/units", json={
+                "unit_type": "BARGE",
+                "name": "KIRBY 102",
+                "volume_bbl": 25000,
+                "sample_date": "2026-11-15",
+                "specs": [
+                    {"key": "api", "value": "12.1", "unit": "°API"},
+                    {"key": "flash", "value": ">110.0", "unit": "°C"},
+                    {"key": "pour", "value": "41", "unit": "°F"},
+                ],
+            })
+            self.assertEqual(r2.status_code, 200, r2.text)
+
+            xlsx_res = c.get("/api/delivery-units/export?counterparty=Valero")
+            self.assertEqual(xlsx_res.status_code, 200)
+            wb = openpyxl.load_workbook(BytesIO(xlsx_res.content), data_only=False)
+            ws = wb["Quality Tracker"]
+            headers = [ws.cell(8, col).value for col in range(1, ws.max_column + 1)]
+            self.assertIn("Flash (°F)", headers)
+            self.assertIn("Flash (°C)", headers)
+            self.assertIn("Pour (°F)", headers)
+            self.assertIn("Pour (°C)", headers)
+
+            col_ff = headers.index("Flash (°F)") + 1
+            col_fc = headers.index("Flash (°C)") + 1
+            col_pf = headers.index("Pour (°F)") + 1
+            col_pc = headers.index("Pour (°C)") + 1
+            col_name = headers.index("Vessel / Barge") + 1
+
+            by_unit = {}
+            for r in range(9, ws.max_row + 1):
+                uname = ws.cell(r, col_name).value
+                if uname in ("KIRBY 101", "KIRBY 102"):
+                    by_unit[uname] = (
+                        ws.cell(r, col_ff).value,
+                        ws.cell(r, col_fc).value,
+                        ws.cell(r, col_pf).value,
+                        ws.cell(r, col_pc).value,
+                    )
+            self.assertAlmostEqual(by_unit["KIRBY 101"][0], 163.4, places=1)
+            self.assertAlmostEqual(by_unit["KIRBY 101"][1], 73.0, places=1)
+            self.assertAlmostEqual(by_unit["KIRBY 101"][2], 15.8, places=1)
+            self.assertAlmostEqual(by_unit["KIRBY 101"][3], -9.0, places=1)
+
+            self.assertEqual(by_unit["KIRBY 102"][0], ">230")
+            self.assertEqual(by_unit["KIRBY 102"][1], ">110.0")
+            self.assertAlmostEqual(by_unit["KIRBY 102"][2], 41.0, places=1)
+            self.assertAlmostEqual(by_unit["KIRBY 102"][3], 5.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

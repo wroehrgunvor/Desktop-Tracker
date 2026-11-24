@@ -1,5 +1,5 @@
-"""API gravity conversions on deal legs, and the API / viscosity slider boxes. Made-up movements only; everything
-runs in a temp folder, so the real local DB, settings and OneDrive are never touched.
+"""API gravity conversions on deal legs, and the API / viscosity / flash point slider boxes. Made-up movements only;
+everything runs in a temp folder, so the real local DB, settings and OneDrive are never touched.
 """
 import json
 import os
@@ -100,7 +100,10 @@ class AdjustTest(unittest.TestCase):
 
             d = leg(c.post(f"/api/movements/{mid}/deals", json={
                 "side": "BUY", "counterparty": "Seller Co", "grade": "LSFO", "contract_qty": 7000, "contract_unit": "MT"}).json())
-            self.assertEqual((d["api_gravity"], d["est_bbl_per_unit"], d["api_slider"], d["visc_slider"]), (None, 6.7482, 0, 0))
+            self.assertEqual(
+                (d["api_gravity"], d["est_bbl_per_unit"], d["api_slider"], d["visc_slider"], d["flash_slider"]),
+                (None, 6.7482, 0, 0, 0),
+            )
             url = f"/api/deals/{d['id']}"
             # the cargo's own API: the bbl per metric ton is the table's
             d = leg(c.put(url, json={"api_gravity": "18.9"}).json())
@@ -156,35 +159,40 @@ class AdjustTest(unittest.TestCase):
                 {"tank_id": "100-16", "api": 18.9, "sample_date": "2026-11-03", "from": "SG"}])
             self.assertEqual(leg(c.get(f"/api/movements/{mid}").json())["api_gravity"], None)
 
-            # A copy of the movement keeps the leg's API and its slider boxes.
-            c.put(url, json={"api_gravity": 20.1, "api_slider": True})
+            # A copy of the movement keeps the leg's API and its slider boxes (including flash_slider).
+            c.put(url, json={"api_gravity": 20.1, "api_slider": True, "flash_slider": True})
+            c.put(f"/api/deals/{sell['id']}", json={"flash_slider": True})
             copy = c.post(f"/api/movements/{mid}/duplicate").json()
-            self.assertEqual([(x["side"], x["api_gravity"], x["est_bbl_per_unit"], x["api_slider"], x["visc_slider"])
-                              for x in copy["deals"]], [("BUY", 20.1, 6.7526, 1, 0), ("SELL", 9.7, 6.2894, 0, 0)])
+            self.assertEqual(
+                [(x["side"], x["api_gravity"], x["est_bbl_per_unit"], x["api_slider"], x["visc_slider"], x["flash_slider"])
+                 for x in copy["deals"]],
+                [("BUY", 20.1, 6.7526, 1, 0, 1), ("SELL", 9.7, 6.2894, 0, 0, 1)],
+            )
 
     def test_3_slider_boxes_tag_the_board_and_ask_on_the_to_do_list(self):
         with self.TestClient(self.app) as c:
             def mine(movement_id, part="items"):
                 return [(x["text"], x["line"], x["group"], x["by"]) for x in c.get("/api/todo").json()[part]
-                        if x["movement_id"] == movement_id and x["key"] in ("api_adj", "visc_adj")]
+                        if x["movement_id"] == movement_id and x["key"] in ("api_adj", "visc_adj", "flash_adj")]
 
             def movement(day):
                 m = c.post("/api/movements", json={"move_date": day, "movement_type": "BARGE", "location": "HOFTI",
                                                    "description": "Made-up slider deal"}).json()
                 m = c.post(f"/api/movements/{m['id']}/deals", json={
                     "side": "SELL", "counterparty": "Buyer Co", "grade": "LSFO", "contract_qty": 47, "contract_unit": "KB",
-                    "api_slider": True, "visc_slider": "true"}).json()
+                    "api_slider": True, "visc_slider": "true", "flash_slider": True}).json()
                 return c.post(f"/api/movements/{m['id']}/deals", json={
                     "side": "BUY", "counterparty": "Seller Co", "grade": "LSFO", "contract_qty": 47, "contract_unit": "KB",
-                    "visc_slider": True}).json()
+                    "visc_slider": True, "flash_slider": "1"}).json()
 
             # Still to come: the legs are tagged on the board, and nothing is asked yet.
             ahead = movement("2026-11-24")
             buy, sell = ahead["deals"]
-            self.assertEqual([(d["side"], d["api_slider"], d["visc_slider"]) for d in ahead["deals"]],
-                             [("BUY", 0, 1), ("SELL", 1, 1)])
+            self.assertEqual([(d["side"], d["api_slider"], d["visc_slider"], d["flash_slider"]) for d in ahead["deals"]],
+                             [("BUY", 0, 1, 1), ("SELL", 1, 1, 1)])
             on_board = next(x for x in c.get("/api/board").json()["movements"] if x["id"] == ahead["id"])
-            self.assertEqual([(d["api_slider"], d["visc_slider"]) for d in on_board["deals"]], [(0, 1), (1, 1)])
+            self.assertEqual([(d["api_slider"], d["visc_slider"], d["flash_slider"]) for d in on_board["deals"]],
+                             [(0, 1, 1), (1, 1, 1)])
             self.assertEqual(on_board["warnings"], [])  # a slider is not a flag
             self.assertEqual(mine(ahead["id"]), [])
 
@@ -192,22 +200,48 @@ class AdjustTest(unittest.TestCase):
             c.put(f"/api/movements/{ahead['id']}", json={"move_date": "2026-11-12"})
             self.assertEqual(mine(ahead["id"]), [
                 ("Work out the viscosity adjustment with Seller Co", f"visc_adj:leg{buy['id']}", "closeout", "us"),
+                ("Work out the flash point adjustment with Seller Co", f"flash_adj:leg{buy['id']}", "closeout", "us"),
                 ("Work out the API adjustment with Buyer Co", f"api_adj:leg{sell['id']}", "closeout", "us"),
-                ("Work out the viscosity adjustment with Buyer Co", f"visc_adj:leg{sell['id']}", "closeout", "us")])
+                ("Work out the viscosity adjustment with Buyer Co", f"visc_adj:leg{sell['id']}", "closeout", "us"),
+                ("Work out the flash point adjustment with Buyer Co", f"flash_adj:leg{sell['id']}", "closeout", "us")])
             hint = next(x["detail"] for x in c.get("/api/todo").json()["items"] if x["key"] == "api_adj")
             self.assertIn("Adjustments tab", hint)
+            flash_hint = next(x["detail"] for x in c.get("/api/todo").json()["items"]
+                              if x["movement_id"] == ahead["id"] and x["key"] == "flash_adj")
+            self.assertNotIn("Adjustments tab", flash_hint)
+            self.assertIn("tick this line off", flash_hint)
             # Nothing about an adjustment is stored, so its line goes when it is ticked off, and comes back when put back.
             line = {"movement_id": ahead["id"], "line": f"api_adj:leg{sell['id']}"}
+            flash_line = {"movement_id": ahead["id"], "line": f"flash_adj:leg{sell['id']}"}
             self.assertEqual(c.post("/api/todo/done", json=line).status_code, 200)
-            self.assertEqual([x[0] for x in mine(ahead["id"])], ["Work out the viscosity adjustment with Seller Co",
-                                                                 "Work out the viscosity adjustment with Buyer Co"])
-            self.assertEqual([x[0] for x in mine(ahead["id"], "done")], ["Work out the API adjustment with Buyer Co"])
+            self.assertEqual(c.post("/api/todo/done", json=flash_line).status_code, 200)
+            self.assertEqual([x[0] for x in mine(ahead["id"])], [
+                "Work out the viscosity adjustment with Seller Co",
+                "Work out the flash point adjustment with Seller Co",
+                "Work out the viscosity adjustment with Buyer Co",
+            ])
+            self.assertEqual([x[0] for x in mine(ahead["id"], "done")], [
+                "Work out the API adjustment with Buyer Co",
+                "Work out the flash point adjustment with Buyer Co",
+            ])
             self.assertEqual(c.post("/api/todo/reopen", json=line).status_code, 200)
-            self.assertEqual(len(mine(ahead["id"])), 3)
+            self.assertEqual(c.post("/api/todo/reopen", json=flash_line).status_code, 200)
+            self.assertEqual(len(mine(ahead["id"])), 5)
             # unticking the box on the leg takes its line away too
-            c.put(f"/api/deals/{buy['id']}", json={"visc_slider": False})
-            c.put(f"/api/deals/{sell['id']}", json={"api_slider": False})
+            c.put(f"/api/deals/{buy['id']}", json={"visc_slider": False, "flash_slider": False})
+            c.put(f"/api/deals/{sell['id']}", json={"api_slider": False, "flash_slider": False})
             self.assertEqual([x[0] for x in mine(ahead["id"])], ["Work out the viscosity adjustment with Buyer Co"])
+            # a leg with flash_slider only and no counterparty uses "Work out the flash point adjustment"
+            solo = c.post("/api/movements", json={"move_date": "2026-11-11", "movement_type": "BARGE",
+                                                  "location": "HOFTI", "description": "Flash only"}).json()
+            solo = c.post(f"/api/movements/{solo['id']}/deals", json={
+                "side": "BUY", "grade": "LSFO", "contract_qty": 30, "contract_unit": "KB",
+                "term_stem": "ZP261199999", "term_lifting_no": 1, "flash_slider": True}).json()
+            self.assertEqual([x[0] for x in mine(solo["id"])], ["Work out the flash point adjustment"])
+            # splitting a term deal leg preserves flash_slider on the second leg too
+            split_mov = c.post(f"/api/deals/{solo['deals'][0]['id']}/split-term",
+                               json={"first_qty": 15, "second_lifting_no": 2}).json()
+            self.assertEqual([d["flash_slider"] for d in split_mov["deals"]], [1, 1])
             # movements from before the date set in Settings are left alone, like their paperwork
             old = movement("2026-10-20")
             self.assertEqual(mine(old["id"]), [])
@@ -231,8 +265,8 @@ class AdjustTest(unittest.TestCase):
             self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
             # legs entered before keep the bbl per metric ton they had; no leg has an API or a slider
             self.assertEqual([tuple(r) for r in conn.execute(
-                "SELECT contract_qty, est_bbl_per_unit, api_gravity, api_slider, visc_slider FROM deal_legs ORDER BY id")],
-                [(7000.0, 6.65, None, 0, 0), (35000.0, 6.35, None, 0, 0), (47.0, 1000.0, None, 0, 0)])
+                "SELECT contract_qty, est_bbl_per_unit, api_gravity, api_slider, visc_slider, flash_slider FROM deal_legs ORDER BY id")],
+                [(7000.0, 6.65, None, 0, 0, 0), (35000.0, 6.35, None, 0, 0, 0), (47.0, 1000.0, None, 0, 0, 0)])
         finally:
             conn.close()
         # the state before the upgrade was copied first, on local disk beside the database
@@ -243,6 +277,44 @@ class AdjustTest(unittest.TestCase):
             self.assertNotIn("api_slider", {r[1] for r in before.execute("PRAGMA table_info(deal_legs)")})
         finally:
             before.close()
+
+    def test_5_a_schema_12_database_gains_flash_slider_without_rebuild_copy(self):
+        path = self.tmp / "twelve" / "tracker.db"
+        path.parent.mkdir()
+        conn = db.connect(path)
+        try:
+            db.init_db(conn, safety_copy=False)
+            conn.execute("ALTER TABLE deal_legs DROP COLUMN flash_slider")
+            conn.execute("INSERT INTO movements (id, move_code, move_date, movement_type, location) "
+                         "VALUES (1, 'FO-2611-001', '2026-11-20', 'BARGE', 'BOSTCO')")
+            conn.execute("INSERT INTO deal_legs (movement_id, side, counterparty, grade, contract_qty, contract_unit, "
+                         "est_bbl_per_unit, api_gravity, api_slider, visc_slider, term_month) "
+                         "VALUES (1, 'BUY', 'Seller Co', 'LSFO', 7000, 'MT', 6.7526, 20.1, 1, 0, '2026-12'), "
+                         "(1, 'SELL', 'Buyer Co', 'LSFO', 47, 'KB', 1000, NULL, 0, 1, NULL)")
+            db.set_meta(conn, "schema_version", "12")
+            conn.commit()
+        finally:
+            conn.close()
+
+        conn = db.connect(path)
+        try:
+            self.assertEqual(db.pending_upgrades(conn), ["adjustments"])
+            db.init_db(conn, safety_copy=True)
+            self.assertEqual(db.pending_upgrades(conn), [])
+            self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
+            self.assertEqual(
+                [tuple(r) for r in conn.execute(
+                    "SELECT counterparty, contract_qty, api_gravity, api_slider, visc_slider, term_month, flash_slider, platts_spec "
+                    "FROM deal_legs ORDER BY id")],
+                [("Seller Co", 7000.0, 20.1, 1, 0, "2026-12", 0, None),
+                 ("Buyer Co", 47.0, None, 0, 1, None, 0, None)],
+            )
+            # Idempotent on repeated init_db
+            db.init_db(conn, safety_copy=True)
+            self.assertEqual(db.pending_upgrades(conn), [])
+        finally:
+            conn.close()
+        self.assertEqual(list((path.parent / "PreUpgrade").glob("tracker_before_*")), [])
 
 
 if __name__ == "__main__":

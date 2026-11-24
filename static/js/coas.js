@@ -33,7 +33,7 @@ const CORE_SPECS = new Set([
 export const SPEC_PRIORITY = [
   'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
   'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc', 'potassium', 'copper',
-  'chlorides', 'nitrogen', 'flash', 'pour', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes',
+  'chlorides', 'nitrogen', 'flash', 'pour', 'cloud', 'aniline', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes',
   'density', 'h2s', 'h2s_vapor', 'tan', 'ccai',
   // legacy aliases
   'visc_50', 'al_si', 'mcr',
@@ -47,9 +47,75 @@ const SPEC_SHORT = {
   alsi: 'Al+Si', al_si: 'Al+Si', aluminium: 'Al', silicon: 'Si',
   calcium: 'Ca', zinc: 'Zn', phosphorus: 'P', potassium: 'K', copper: 'Cu',
   chlorides: 'Cl', nitrogen: 'N',
-  flash: 'Flash', pour: 'Pour', water: 'Water', bsw: 'BS&W', sediment: 'Sed',
+  flash: 'Flash', pour: 'Pour', cloud: 'Cloud', aniline: 'Aniline',
+  water: 'Water', bsw: 'BS&W', sediment: 'Sed',
   ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', h2s_vapor: 'H2S vap', tan: 'TAN', ccai: 'CCAI',
 };
+
+const TEMP_SPEC_NAMES = new Set([
+  'flash', 'flash point', 'pour', 'pour point', 'cloud', 'cloud point', 'aniline', 'aniline point',
+]);
+
+export function isTempSpecLabel(labelOrKey) {
+  return TEMP_SPEC_NAMES.has(String(labelOrKey || '').trim().toLowerCase());
+}
+
+function normalizeTempUnit(unit) {
+  const s = String(unit || '').trim();
+  if (!s) return null;
+  if (/^(?:°\s*C|deg\.?\s*C|degrees?\s*C|celsius|C)$/i.test(s)) return '°C';
+  if (/^(?:°\s*F|deg\.?\s*F|degrees?\s*F|fahrenheit|F)$/i.test(s)) return '°F';
+  return null;
+}
+
+function fmtTempNumber(val) {
+  const r = Math.round(val * 10) / 10;
+  const clean = Object.is(r, -0) ? 0 : r;
+  return Number.isInteger(clean) ? String(clean) : clean.toFixed(1);
+}
+
+/** Parse a temperature spec in °C or °F and return both the primary reading and the converted F/C companion. */
+export function parseTempSpec(value, unit = '') {
+  if (value == null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+
+  let normUnit = normalizeTempUnit(unit);
+  let prefix = '';
+  let numTxt = raw;
+
+  const inlineMatch = raw.match(/^([<>≤≥])?\s*(-?\d[\d,]*\.?\d*)\s*(?:(°|deg\.?|degrees?)\s*([CF])|([CF]))$/i);
+  if (inlineMatch) {
+    prefix = inlineMatch[1] || '';
+    numTxt = inlineMatch[2];
+    const inlineScale = (inlineMatch[4] || inlineMatch[5] || '').toUpperCase();
+    if (!normUnit && inlineScale) normUnit = `°${inlineScale}`;
+  } else {
+    const preMatch = raw.match(/^([<>≤≥])\s*(.+)$/);
+    if (preMatch) {
+      prefix = preMatch[1];
+      numTxt = preMatch[2].trim();
+    }
+  }
+
+  if (normUnit !== '°C' && normUnit !== '°F') return null;
+  const num = Number(numTxt.replace(/,/g, ''));
+  if (!Number.isFinite(num)) return null;
+
+  const converted = normUnit === '°C' ? (num * 9 / 5 + 32) : ((num - 32) * 5 / 9);
+  const altUnit = normUnit === '°C' ? '°F' : '°C';
+  const altValue = `${prefix}${fmtTempNumber(converted)}`;
+  const primaryValue = `${prefix}${numTxt}`;
+  const altText = `${altValue} ${altUnit}`;
+  return {
+    primaryValue,
+    primaryUnit: normUnit,
+    altValue,
+    altUnit,
+    altText,
+    summaryText: `${primaryValue} ${normUnit} (${altText})`,
+  };
+}
 
 const USUAL_TANK = ['API gravity', 'Viscosity @ 50°C', 'Sulfur', 'Flash point', 'Pour point', 'Water'];
 const USUAL_UNIT = [
@@ -212,6 +278,14 @@ function renderTanks() {
       const s = t.latest?.specs.find((x) => x.key === key);
       if (!t.latest) return h('td', { class: 'num none' });
       if (!s) return h('td', { class: 'num muted empty-spec', title: 'Not on this tank\'s certificate' }, '—');
+      const tp = parseTempSpec(s.value, s.unit);
+      if (tp) {
+        return h('td', { class: 'num val-cell nowrap', title: `${s.label}: ${tp.summaryText}` },
+          h('span', { class: 'val' }, tp.primaryValue),
+          ' ',
+          h('span', { class: 'unit' }, tp.primaryUnit),
+          h('span', { class: 'temp-alt' }, tp.altText));
+      }
       return h('td', { class: 'num val-cell' }, h('span', { class: 'val' }, s.value), s.unit ? [' ', h('span', { class: 'unit' }, s.unit)] : null);
     })));
   els.tanks.replaceChildren(
@@ -284,11 +358,21 @@ export function specChips(specs, limit = 6) {
   const sorted = [...(specs || [])].sort((a, b) => rank(a) - rank(b));
   const shown = sorted.slice(0, limit).map((s) => {
     const lbl = SPEC_SHORT[s.key] || s.label;
+    const tp = parseTempSpec(s.value, s.unit);
+    if (tp) {
+      return h('span', { class: 'spec-chip', title: `${s.label}: ${tp.summaryText}` },
+        h('span', { class: 'k' }, lbl), ' ',
+        h('b', {}, tp.primaryValue), ` ${tp.primaryUnit}`,
+        h('span', { class: 'temp-alt' }, tp.altText));
+    }
     return h('span', { class: 'spec-chip', title: `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}` },
       h('span', { class: 'k' }, lbl), ' ', h('b', {}, s.value), s.unit && s.unit !== '°API' ? ` ${s.unit}` : '');
   });
   if (sorted.length > limit) {
-    const rest = sorted.slice(limit).map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
+    const rest = sorted.slice(limit).map((s) => {
+      const tp = parseTempSpec(s.value, s.unit);
+      return tp ? `${s.label}: ${tp.summaryText}` : `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`;
+    }).join('\n');
     shown.push(h('span', { class: 'spec-chip more', title: rest }, `+${sorted.length - limit}`));
   }
   return shown;
@@ -593,17 +677,46 @@ function renderUnitsResults() {
     ? h('td', { class: `num ${cls}` }, String(txt))
     : h('td', { class: 'num muted empty-spec' }, '—'));
 
+  const tempCell = (r, key) => {
+    const sObj = (r.specs || []).find((x) => x.key === key);
+    if (!sObj || sObj.value == null || sObj.value === '') {
+      return h('td', { class: 'num muted empty-spec' }, '—');
+    }
+    const tp = parseTempSpec(sObj.value, sObj.unit);
+    if (tp) {
+      return h('td', { class: 'num nowrap', title: `${sObj.label}: ${tp.summaryText}` },
+        h('span', { class: 'bold-val' }, tp.primaryValue), ' ',
+        h('span', { class: 'temp-unit' }, tp.primaryUnit),
+        h('span', { class: 'temp-alt' }, tp.altText));
+    }
+    return cellVal(`${sObj.value}${sObj.unit ? ' ' + sObj.unit : ''}`);
+  };
+
   const otherSummary = (r) => {
     const shownKeys = new Set([
       'api', 'sg', 'visc50', 'visc100', 'sulfur', 'carbon',
       'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'aluminium', 'silicon',
+      'flash', 'pour',
     ]);
     const rest = (r.specs || []).filter((s) => !shownKeys.has(s.key));
     if (!rest.length) return h('span', { class: 'muted' }, '—');
-    const tip = rest.map((s) => `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`).join('\n');
+    const tip = rest.map((s) => {
+      const tp = parseTempSpec(s.value, s.unit);
+      return tp ? `${s.label}: ${tp.summaryText}` : `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`;
+    }).join('\n');
     return h('span', { class: 'coa-other-pills', title: tip },
-      rest.slice(0, 2).map((s) => h('span', { class: 'spec-chip' },
-        h('span', { class: 'k' }, SPEC_SHORT[s.key] || s.label), ' ', h('b', {}, s.value))),
+      rest.slice(0, 2).map((s) => {
+        const lbl = SPEC_SHORT[s.key] || s.label;
+        const tp = parseTempSpec(s.value, s.unit);
+        if (tp) {
+          return h('span', { class: 'spec-chip' },
+            h('span', { class: 'k' }, lbl), ' ',
+            h('b', {}, tp.primaryValue), ` ${tp.primaryUnit}`,
+            h('span', { class: 'temp-alt' }, tp.altText));
+        }
+        return h('span', { class: 'spec-chip' },
+          h('span', { class: 'k' }, lbl), ' ', h('b', {}, s.value));
+      }),
       rest.length > 2 ? h('span', { class: 'spec-chip more' }, `+${rest.length - 2}`) : null);
   };
 
@@ -634,6 +747,8 @@ function renderUnitsResults() {
               h('th', { class: 'num grp-met', title: 'Sodium, mg/kg (ppm)' }, 'Na'),
               h('th', { class: 'num grp-met', title: 'Iron, mg/kg (ppm)' }, 'Fe'),
               h('th', { class: 'num grp-met', title: 'Aluminium + Silicon (cat fines), mg/kg (ppm)' }, 'Al+Si'),
+              h('th', { class: 'num grp-temp', title: 'Flash Point — shown in both °F and °C' }, 'Flash'),
+              h('th', { class: 'num grp-temp', title: 'Pour Point — shown in both °F and °C' }, 'Pour'),
               h('th', {}, 'Other specs'),
               h('th', {}, 'Lab / File'),
               h('th', {}))),
@@ -688,6 +803,8 @@ function renderUnitsResults() {
                 cellVal(sm.sodium),
                 cellVal(sm.iron),
                 cellVal(alsiTxt),
+                tempCell(r, 'flash'),
+                tempCell(r, 'pour'),
                 h('td', {}, otherSummary(r)),
                 h('td', { class: 'coa-file nowrap' },
                   r.lab ? h('div', { class: 'small' }, h('b', {}, r.lab)) : null,
@@ -814,13 +931,34 @@ export async function coaDialog(documentId) {
     const addRow = (s = {}) => {
       const name = h('input', { type: 'text', value: s.label || '', maxlength: 60, list: 'coa-spec-names', placeholder: 'Spec' });
       const value = h('input', { type: 'text', class: 'num', value: s.value ?? '', maxlength: 40, placeholder: 'result' });
-      const unit = h('input', { type: 'text', value: s.unit || '', maxlength: 20, placeholder: 'unit' });
+      const unit = h('input', {
+        type: 'text',
+        value: s.unit || '',
+        maxlength: 20,
+        placeholder: isTempSpecLabel(s.key || s.label) ? '°F or °C' : 'unit',
+      });
+      const tempPreview = h('div', { class: 'coa-temp-preview hidden' });
+      const syncTempPreview = () => {
+        unit.placeholder = isTempSpecLabel(name.value) ? '°F or °C' : 'unit';
+        const tp = parseTempSpec(value.value, unit.value);
+        if (tp) {
+          tempPreview.textContent = `= ${tp.altText}`;
+          tempPreview.classList.remove('hidden');
+        } else {
+          tempPreview.textContent = '';
+          tempPreview.classList.add('hidden');
+        }
+      };
       name.addEventListener('change', () => {
         const known = byLabel.get(name.value.trim().toLowerCase());
         if (known && !unit.value) unit.value = known.unit;
+        syncTempPreview();
       });
+      value.addEventListener('input', syncTempPreview);
+      unit.addEventListener('input', syncTempPreview);
+      syncTempPreview();
       const row = { read: () => ({ label: name.value.trim(), value: value.value.trim(), unit: unit.value.trim() }) };
-      row.tr = h('tr', {}, h('td', {}, name), h('td', {}, value), h('td', {}, unit),
+      row.tr = h('tr', {}, h('td', {}, name), h('td', {}, value), h('td', {}, unit, tempPreview),
         h('td', {}, h('button', { class: 'btn xs', title: 'Remove this row', onclick: () => { row.tr.remove(); rows = rows.filter((x) => x !== row); } }, '×')));
       rows.push(row);
       tbody.append(row.tr);
@@ -1129,19 +1267,38 @@ export async function unitCoaDialog({
         type: 'text', class: 'num', value: s.value ?? '', maxlength: 40, placeholder: 'result',
       });
       const unitInp = h('input', {
-        type: 'text', value: s.unit || '', maxlength: 20, placeholder: 'unit',
+        type: 'text',
+        value: s.unit || '',
+        maxlength: 20,
+        placeholder: isTempSpecLabel(s.key || s.label) ? '°F or °C' : 'unit',
       });
+      const tempPreview = h('div', { class: 'coa-temp-preview hidden' });
+      const syncTempPreview = () => {
+        unitInp.placeholder = isTempSpecLabel(specInp.value) ? '°F or °C' : 'unit';
+        const tp = parseTempSpec(valInp.value, unitInp.value);
+        if (tp) {
+          tempPreview.textContent = `= ${tp.altText}`;
+          tempPreview.classList.remove('hidden');
+        } else {
+          tempPreview.textContent = '';
+          tempPreview.classList.add('hidden');
+        }
+      };
       specInp.addEventListener('change', () => {
         const low = specInp.value.trim().toLowerCase();
         const aliasMap = { mcr: 'carbon residue', ccr: 'carbon residue', 'al+si': 'aluminium + silicon', v: 'vanadium', ni: 'nickel', na: 'sodium', fe: 'iron' };
         const known = byLabel.get(low) || byLabel.get(aliasMap[low] || '');
         if (known && !unitInp.value) unitInp.value = known.unit;
+        syncTempPreview();
       });
+      valInp.addEventListener('input', syncTempPreview);
+      unitInp.addEventListener('input', syncTempPreview);
+      syncTempPreview();
       const row = { read: () => ({ label: specInp.value.trim(), value: valInp.value.trim(), unit: unitInp.value.trim() }) };
       row.tr = h('tr', {},
         h('td', {}, specInp),
         h('td', {}, valInp),
-        h('td', {}, unitInp),
+        h('td', {}, unitInp, tempPreview),
         h('td', {}, h('button', {
           class: 'btn xs', tabindex: -1, title: 'Remove this row',
           onclick: () => { row.tr.remove(); rows = rows.filter((x) => x !== row); },

@@ -355,5 +355,5 @@ export function initAdjust() {
     bannerEl,
     h('div', { class: 'adj-layout' }, cPanel, aPanel, vPanel),
     h('div', { class: 'adj-foot small muted' }, 'A calculator: nothing typed here is saved, backed up or shared. To mark a deal as having a slider, tick ',
-      h('b', {}, 'API slider'), ' or ', h('b', {}, 'Viscosity slider'), ' on its deal leg.'));
+      h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on its deal leg.'));
 }

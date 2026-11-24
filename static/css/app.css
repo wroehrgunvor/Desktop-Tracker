@@ -372,6 +372,26 @@ td.tank.actual { font-weight: 700; }
 .unit-empty { margin-top: 4px; }
 .unit-notes { margin-top: 4px; font-style: italic; }
 .spec-chip.metals-sum { background: #f5f3ff; border-color: #ddd6fe; color: #4c1d95; }
+.temp-alt {
+  font-size: 0.85em;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.temp-unit {
+  font-size: 0.88em;
+  font-weight: 500;
+  color: var(--muted);
+}
+.coa-temp-preview {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .unit-composite {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px;
   margin-top: 7px; padding: 6px 9px; border-radius: 6px;

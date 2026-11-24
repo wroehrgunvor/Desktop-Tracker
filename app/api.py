@@ -18,7 +18,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, sharing, vault
+from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, platts_specs, sharing, vault
 from .backup import BackupEngine
 from .constants import (
     API_MAX, API_MIN, INCOTERM_INFO, SIDES, STAGES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, linkage_list,
@@ -196,12 +196,14 @@ FIELDS = {
         "contract_unit": _enum(UNITS, False),
         "est_bbl_per_unit": ("float", None, True),
         "is_platts_window": ("bool", None, False),
+        "platts_spec": _enum(platts_specs.PLATTS_SPEC_CODES),
         "term_stem": ("upper", None, True),
         "term_lifting_no": ("int", None, True),
         "notes": ("text", None, True),
         "api_gravity": ("float", None, True),
         "api_slider": ("bool", None, False),
         "visc_slider": ("bool", None, False),
+        "flash_slider": ("bool", None, False),
         "term_month": ("month", None, True),
     },
     "tank_legs": {
@@ -329,10 +331,12 @@ FIELD_LABELS = {
     "inspector": "the inspector", "notes": "the notes", "side": "the side", "trade_number": "the trade #",
     "counterparty": "the counterparty", "grade": "the grade", "incoterm": "the incoterm",
     "contract_qty": "the quantity", "contract_unit": "the unit", "est_bbl_per_unit": "the bbl per unit",
-    "is_platts_window": "the Platts window flag", "term_stem": "the term contract #",
+    "is_platts_window": "the Platts window flag", "platts_spec": "the Platts specification",
+    "term_stem": "the term contract #",
     "term_lifting_no": "the lifting #", "tank_id": "the tank", "planned_bbl": "the planned volume",
     "bol_bbl": "the BOL volume", "actual_bbl": "the actual volume", "measured_sg": "the SG",
     "api_gravity": "the API gravity", "api_slider": "the API slider box", "visc_slider": "the viscosity slider box",
+    "flash_slider": "the flash slider box",
     "term_month": "the quota month", "unit_type": "the carrier type", "name": "the vessel / barge name",
     "volume_bbl": "the parcel volume", "sample_date": "the sample date", "lab": "the lab",
     "document_id": "the linked certificate",
@@ -477,6 +481,7 @@ def meta():
         "today": today().isoformat(),
         "stages": STAGES, "sides": SIDES, "units": UNITS, **merged, "added": added, "tanks": tanks,
         "incoterm_info": INCOTERM_INFO,
+        "platts_specs": platts_specs.PLATTS_PROFILE_META,
         "default_bbl_per_unit": {
             u: {g: default_bbl_per_unit(u, g) for g in merged["grades"]} for u in UNITS
         },
@@ -731,6 +736,7 @@ def movement_detail(conn, movement_id: int) -> dict:
     out["reminders"] = domain.incoterm_reminders(ds, m)
     out["position"] = domain.deal_position(ds, movement_id)
     out["provisional"] = domain.suggest_provisional_leg(ds, m, proj)
+    out["platts_check"] = ds.platts_checks.get(movement_id)
     out["coa_api"] = _coa_api(conn, list(dict.fromkeys(leg["tank_id"] for leg in ds.legs.get(movement_id, []))))
     day = domain.parse_date(m["move_date"])
     out["tank_context"] = {
@@ -1061,6 +1067,7 @@ def split_term_deal(deal_id: int, payload: dict = Body(...)):
                 "contract_unit": d["contract_unit"],
                 "est_bbl_per_unit": d.get("est_bbl_per_unit"),
                 "is_platts_window": d.get("is_platts_window", 0),
+                "platts_spec": d.get("platts_spec"),
                 "term_stem": stem,
                 "term_lifting_no": second_lift,
                 "notes": note_2,
@@ -1068,6 +1075,7 @@ def split_term_deal(deal_id: int, payload: dict = Body(...)):
                 "api_gravity": d.get("api_gravity"),
                 "api_slider": d.get("api_slider", 0),
                 "visc_slider": d.get("visc_slider", 0),
+                "flash_slider": d.get("flash_slider", 0),
                 "term_month": second_month,
             })
             _touch(conn, d["movement_id"])
@@ -1715,6 +1723,7 @@ def shift_term_volume(term_stem: str, payload: dict = Body(...)):
                     "contract_unit": unit,
                     "est_bbl_per_unit": src_factor if unit == src["contract_unit"] else default_bbl_per_unit(unit, src.get("grade")),
                     "is_platts_window": src.get("is_platts_window", 0),
+                    "platts_spec": src.get("platts_spec"),
                     "term_stem": stem,
                     "term_lifting_no": next_no,
                     "term_month": new_t_month,
@@ -1722,6 +1731,7 @@ def shift_term_volume(term_stem: str, payload: dict = Body(...)):
                     "api_gravity": src.get("api_gravity") if unit == "MT" else None,
                     "api_slider": src.get("api_slider", 0),
                     "visc_slider": src.get("visc_slider", 0),
+                    "flash_slider": src.get("flash_slider", 0),
                 })
                 _touch(conn, to_mid)
             else:

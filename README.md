@@ -110,10 +110,20 @@ instead of the default (18.9 °API gives 6.6992). If a shore tank or any vessel/
 move—is offered as a button beside the leg; it is never filled in by itself. Empty the API box to go back to the default,
 or type your own bbl/mt, which clears the API. Legs entered before the table was added keep the figure they had.
 
-**Price sliders.** Every deal leg has two boxes, **API slider** and **Viscosity slider**. Ticking one puts a purple
-tag beside the leg's quantity on the board (`A`, `V` or `A+V`), adds a **Work out slider →** button in the movement
-panel that opens **Adjustments** pre-filled with the cargo's API/viscosity and volume, and, once the movement's date
-has passed, adds a To Do line to work the adjustment out.
+**Deal indicators, Platts spec check & price sliders.** Every deal leg has a **Platts** box plus three slider boxes
+(**API slider**, **Viscosity slider** and **Flash slider**). Ticking any of them displays compact indicators pinned to
+the far right side of the **Movement** column (`Platts` in teal and `A`, `V`, `F` or combinations up to `A+V+F` in
+purple), keeping the Deal column uncluttered. On an outbound **Platts** `SELL` leg, HELM automatically checks both the
+pre-load outbound shore tank COA(s) (including Refutas-blended multi-tank draws, Platts's May 2022 0.5%S Marine Fuel
+hand-blend rule, mandatory TSP, and whether fresh oil entered the tank after its COA sample date) and any loaded
+vessel/barge COAs against the Platts Americas specification (`LSFO`/`VLSFO` → USGC Marine Fuel 0.5%, `HSFO` → USGC HSFO
+RMG 380, `CUTTERSTOCK` → USGC LCO, or an explicit **Platts spec** override such as `FO No. 6 1.0%S` or `Slurry Oil`).
+If a cargo is off-spec or near-spec, the `Platts` badge turns red or amber (`Platts !`), an alert appears in **Flags**
+and **To Do**, and the Movement Drawer shows a side-by-side **Platts spec check** scorecard; any parameter covered by a
+ticked slider (`api_slider`, `visc_slider`, `flash_slider`) is downgraded from an off-spec alert to a slider note.
+Ticking an API/viscosity slider also adds a **Work out slider →** button in the movement panel that opens **Adjustments**
+pre-filled with the cargo's API/viscosity and volume, and once the movement's date has passed, any ticked slider adds a
+To Do line to work the adjustment out.
 
 **Incoterms 2020.** Every commercial Incoterm 2020 rule is built in (`FOB`, `FAS`, `CFR`, `CIF` for vessel and barge;
 `FCA`, `CPT`, `CIP`, `DAP`, `DPU`, `DDP`, `EXW` for any transport mode, plus `N/A` for internal legs), each with its own
@@ -174,7 +184,7 @@ Overdue, Today, Tomorrow, This week, Later, and To close out.
 | Before the move, from the incoterm | COA to the buyer; terminal nomination on a Platts-window deal; who nominates the vessel, clears the dock and appoints the inspector | The day before laycan for the COA; 72 hours before for a Platts-window nomination |
 | Before the move | A tank over or under its limit, volumes that don't balance | The movement date |
 | After the move | Shore actuals, the inspector's final report, linkage | Shown with the days since it moved |
-| After the move | "Work out the API adjustment" / "Work out the viscosity adjustment", for each deal leg with that slider box ticked | Stays until it is ticked off, or the box is unticked |
+| After the move | "Work out the API adjustment" / "Work out the viscosity adjustment" / "Work out the flash point adjustment", for each deal leg with that slider box ticked | Stays until it is ticked off, or the box is unticked |
 
 - **Us** means it is ours to do; **Waiting** means the counterparty has to act. That comes from the incoterm on the
   deal leg, so set one. The buttons at the top show only one or the other.
@@ -243,6 +253,11 @@ The **COAs** tab (`5`) has two views switched at the top, plus a **Not yet filed
   - **Manual movement re-linking** — click any row in **Cargo Quality Tracking**, any shore tank COA, or any file in
     **Not yet filed** to manually assign, switch, or unlink its movement (moving any attached COA file in the vault
     automatically).
+  - **Dual °F / °C temperatures** — every temperature metric (`Flash point`, `Pour point`, `Cloud point`, `Aniline point`,
+    or any spec entered in `°F`/`°C`) displays its reported reading with the converted `°C` or `°F` value in smaller grey
+    text beside it across the Shore Tank matrix, Cargo Quality Tracking table, Movement Drawer unit cards, Tank Detail
+    history, and COA dialogs, and exports as separate `Flash (°F)` / `Flash (°C)` and `Pour (°F)` / `Pour (°C)` columns
+    in Excel.
   - **Copy COA to Outlook (`Ctrl V`)** — every COA row, tank column, waiting file and certificate dialog has a **Copy**
     button beside **Open**. On the host PC it puts the PDF/file onto the Windows clipboard as a native file copy, so
     pressing **Ctrl V** inside an Outlook email attaches the certificate directly.
@@ -351,7 +366,7 @@ The folder is still called `FuelOilOpsTracker`, the program's earlier name, so t
 |---|---|
 | `tanks` | Each tank's grade, gross and net safe fill, minimum circulation, rates |
 | `movements` | One row of the schedule: date, type, location, stage, transport, T4 #, linkage, inspector, laycan, notes |
-| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, the API it was taken at, the two slider boxes, order |
+| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, the API it was taken at, the three slider boxes, order |
 | `tank_legs` | Barrels into or out of a tank on a movement: planned, BOL, actual |
 | `gauges` | Month-end gauge readings and their gain or loss against book |
 | `documents` | Filed emails and PDFs, their type, and the movement they belong to |
@@ -367,7 +382,7 @@ loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 12). At start, and after a restore, HELM compares the database with
+The database carries a schema number (currently 13). At start, and after a restore, HELM compares the database with
 what the code expects, takes a copy into `PreUpgrade` when rebuilding tables, and applies the missing steps in one
 transaction: all of them or none.
 

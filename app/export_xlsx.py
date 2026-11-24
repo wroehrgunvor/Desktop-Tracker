@@ -291,8 +291,10 @@ QUALITY_SPEC_COLS = [
     ("sediment", "Sediment (wt%)", 13, "0.000", "other"),
     ("water", "Water (vol%)", 12, "0.00", "other"),
     ("bsw", "BS&W (vol%)", 12, "0.00", "other"),
-    ("flash", "Flash Point", 12, "0.0", "other"),
-    ("pour", "Pour Point", 11, "0.0", "other"),
+    ("_flash_f", "Flash (°F)", 12, "0.0", "other"),
+    ("_flash_c", "Flash (°C)", 12, "0.0", "other"),
+    ("_pour_f", "Pour (°F)", 11, "0.0", "other"),
+    ("_pour_c", "Pour (°C)", 11, "0.0", "other"),
     ("density", "Density @ 15°C", 14, "#,##0.0", "other"),
     ("h2s", "H2S liq (ppm)", 12, "0.00", "other"),
     ("h2s_vapor", "H2S vap (ppm)", 12, "0.0", "other"),
@@ -407,6 +409,19 @@ def _unit_spec_cell(rec: dict, key: str):
         return _cell_spec_val(raw) if raw is not None else rec.get("alsi_effective")
     if key == "_metals_total":
         return rec.get("metals_total")
+    if key in ("_flash_f", "_flash_c", "_pour_f", "_pour_c"):
+        base_key = "flash" if key.startswith("_flash") else "pour"
+        want_f = key.endswith("_f")
+        spec_obj = next((s for s in (rec.get("specs") or []) if isinstance(s, dict) and s.get("key") == base_key), None)
+        if not spec_obj:
+            return None
+        tp = coa.temp_pair(spec_obj.get("value"), spec_obj.get("unit"))
+        if tp is not None:
+            if tp["censored"]:
+                return tp["f"] if want_f else tp["c"]
+            return round(tp["f_num"] if want_f else tp["c_num"], 1)
+        # Unitless legacy manual entry: preserve value in the °F column rather than dropping it
+        return _cell_spec_val(spec_obj.get("value")) if want_f else None
     return _cell_spec_val(rec["spec_map"].get(key))
 
 
@@ -418,7 +433,7 @@ def _append_vessel_barge_sheet(wb: Workbook, records: list[dict]) -> None:
     core_keys = [c for c in QUALITY_SPEC_COLS if c[0] in (
         "api", "sg", "visc50", "visc100", "sulfur", "carbon", "_metals_total",
         "vanadium", "nickel", "sodium", "iron", "_alsi_eff", "calcium", "zinc",
-        "ash", "asphaltenes", "sediment", "water", "flash", "pour", "h2s", "ccai",
+        "ash", "asphaltenes", "sediment", "water", "_flash_f", "_flash_c", "_pour_f", "_pour_c", "h2s", "ccai",
     )]
     tail_headers = [("Location", 12), ("Trade #", 18), ("Lab", 12), ("COA File", 28), ("Notes", 34)]
     headers = [h for h, _ in fixed_headers] + [h for _, h, _, _, _ in core_keys] + [h for h, _ in tail_headers]
@@ -455,7 +470,7 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     ws.title = "Quality Tracker"
 
     # Include any custom specs present in these records alongside standard QUALITY_SPEC_COLS
-    known_keys = {k for k, _, _, _, _ in QUALITY_SPEC_COLS} | {"alsi"}
+    known_keys = {k for k, _, _, _, _ in QUALITY_SPEC_COLS} | {"alsi", "flash", "pour"}
     extra_specs: list[tuple[str, str]] = []
     seen_extra: set[str] = set()
     for rec in records:

@@ -15,6 +15,7 @@ let els = null;
 
 // What each guardrail is called on screen. Order = order of the "Attention" chips.
 export const ISSUES = [
+  { code: 'platts_spec', label: 'Platts spec' },
   { code: 'tank_limit', label: 'Tank limit' },
   { code: 'unbalanced', label: 'Not balanced' },
   { code: 'unallocated', label: 'No tank assigned' },

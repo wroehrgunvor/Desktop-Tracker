@@ -30,7 +30,9 @@ log = logging.getLogger("tracker.db")
 #     (which month's quota a lifting counts toward when it differs from move_date).
 # 12: delivery_units (per-delivery vessel and barge objects with optional COA document link and cargo quality specs).
 #     Additive empty table: created automatically on startup with no table-rebuild step.
-SCHEMA_VERSION = 12
+# 13: deal_legs.flash_slider (the deal has a flash point price adjustment). Additive column with default 0.
+# 14: deal_legs.platts_spec (optional Platts specification profile override on a Platts deal leg; NULL = auto from grade).
+SCHEMA_VERSION = 14
 _active_path: Path | None = None
 
 
@@ -118,10 +120,12 @@ CREATE TABLE IF NOT EXISTS deal_legs (
     notes TEXT,
     sort_order INTEGER,  -- position among the movement's legs once dragged into place; NULL = automatic (buys, then sells)
     api_gravity REAL,  -- on a metric-ton leg: the API its bbl per metric ton was taken from the table at; NULL = default or typed
-    -- the deal has an API (gravity) price adjustment / a viscosity price adjustment
+    -- the deal has an API (gravity), viscosity or flash point price adjustment
     api_slider INTEGER NOT NULL DEFAULT 0,
     visc_slider INTEGER NOT NULL DEFAULT 0,
-    term_month TEXT  -- YYYY-MM quota month override for a term lifting; NULL = move_date's month
+    term_month TEXT,  -- YYYY-MM quota month override for a term lifting; NULL = move_date's month
+    flash_slider INTEGER NOT NULL DEFAULT 0,
+    platts_spec TEXT  -- optional Platts USGC assessment override (e.g. USGC_MF_05, USGC_HSFO, USGC_NO6_10, USGC_SLURRY); NULL = auto from grade
 );
 CREATE INDEX IF NOT EXISTS ix_deal_legs_movement ON deal_legs (movement_id);
 
@@ -265,9 +269,10 @@ OPEN_LIST_COLUMNS = {
     "deal_legs": ("grade", "incoterm"),
     "documents": ("doc_type",),
 }
-# Columns deal_legs gained in schema 10, with the type each is added as.
+# Columns deal_legs gained in schemas 10, 13 and 14, with the type each is added as.
 ADJUSTMENT_COLUMNS = {"api_gravity": "REAL", "api_slider": "INTEGER NOT NULL DEFAULT 0",
-                      "visc_slider": "INTEGER NOT NULL DEFAULT 0"}
+                      "visc_slider": "INTEGER NOT NULL DEFAULT 0", "flash_slider": "INTEGER NOT NULL DEFAULT 0",
+                      "platts_spec": "TEXT"}
 
 
 def _closed_lists(conn) -> list[str]:
@@ -376,7 +381,11 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     steps = pending_upgrades(conn)
     if not steps:
         return []
-    copy = _safety_copy(conn) if safety_copy else None
+    additive_deal_cols_only = (
+        steps == ["adjustments"]
+        and {"api_gravity", "api_slider", "visc_slider"} <= {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+    )
+    copy = _safety_copy(conn) if (safety_copy and not additive_deal_cols_only) else None
     if conn.in_transaction:
         conn.commit()
     # Rebuilding a table that other tables point at needs foreign keys off, and SQLite only lets that be

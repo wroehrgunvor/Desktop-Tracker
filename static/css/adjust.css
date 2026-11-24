@@ -36,9 +36,7 @@
   .adj-bands { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Deal legs with a price adjustment: a small tag on the board's deal line, and the boxes in the movement panel. */
-/* the name gives way first (it has the hover text); the tag is only cut when there is no name left to cut */
-.adj-tag { flex: 0 .001 auto; min-width: 0; overflow: hidden; white-space: nowrap; margin-left: 3px; padding: 0 3px; border-radius: 3px; font-size: 9.5px; font-weight: 700; line-height: 14px; background: #ede9fe; color: #5b21b6; }
+/* Deal legs with a price adjustment: boxes in the movement panel (the A/V/F indicator pill lives in sheet.css). */
 .leg-grid.g2.mt { grid-template-columns: 84px 66px 58px 78px auto 1fr; }
 .leg-extra { display: flex; gap: 4px 22px; flex-wrap: wrap; align-items: flex-start; margin-top: 5px; }
 .leg-checks { display: flex; gap: 14px; flex-wrap: wrap; }

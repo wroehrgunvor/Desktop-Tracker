@@ -4,8 +4,8 @@ import { get } from './api.js';
 import { state } from './state.js';
 import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
 import { slug, typeClass } from './colorkey.js';
-import { openDoc } from './drawer.js';
-import { coaDialog, ago, freshness, SPEC_PRIORITY } from './coas.js';
+import { openDoc, copyDoc } from './drawer.js';
+import { coaDialog, ago, freshness, SPEC_PRIORITY, parseTempSpec, isTempSpecLabel } from './coas.js';
 
 const RANGES = [
   { key: 'near', label: '3w back · 30d ahead', back: 21, fwd: 30 },
@@ -290,11 +290,21 @@ function drawChart() {
 
 // ---------------------------------------------------------------- specs
 
-/** "S 0.47 wt% · API 11.7 · Visc 312 cSt": the first few specs of a certificate, most important first. */
+/** "S 0.47 wt% · API 11.7 · Flash point 208 °F 97.8 °C": the first few specs of a certificate, most important first. */
 function specLine(c, count = 3) {
   const rank = (s) => { const i = SPEC_PRIORITY.indexOf(s.key); return i < 0 ? 100 : i; };
-  return [...c.specs].sort((a, b) => rank(a) - rank(b)).slice(0, count)
-    .map((s) => `${s.label} ${s.value}${s.unit ? ` ${s.unit}` : ''}`).join(' · ');
+  const items = [...c.specs].sort((a, b) => rank(a) - rank(b)).slice(0, count);
+  const nodes = [];
+  items.forEach((s, idx) => {
+    if (idx > 0) nodes.push(' · ');
+    const tp = parseTempSpec(s.value, s.unit);
+    if (tp) {
+      nodes.push(`${s.label} ${tp.primaryValue} ${tp.primaryUnit}`, h('span', { class: 'temp-alt' }, tp.altText));
+    } else {
+      nodes.push(`${s.label} ${s.value}${s.unit ? ` ${s.unit}` : ''}`);
+    }
+  });
+  return nodes;
 }
 
 function specsCard(t, certs, latest) {
@@ -323,6 +333,7 @@ function specsCard(t, certs, latest) {
       h('span', { class: 'small muted' }, certs.length > 1 ? `latest of ${certs.length} certificates` : 'from its certificate'),
       h('span', { class: 'right' },
         h('button', { class: 'btn xs primary', title: latest.filename, onclick: () => openDoc(latest.document_id) }, 'Open COA'),
+        h('button', { class: 'btn xs', title: `Copy ${latest.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(latest.document_id, latest.filename) }, 'Copy'),
         h('button', { class: 'btn xs', onclick: () => coaDialog(latest.document_id) }, 'Edit'))),
     h('div', { class: 'ts-lead' },
       sulfur ? h('div', { class: 'ts-hero', title: 'Sulfur on the latest certificate' },
@@ -336,12 +347,25 @@ function specsCard(t, certs, latest) {
           class: `num ${i === 0 ? 'latest' : ''}`, title: `${c.filename}\nClick to check or change this certificate`,
           onclick: () => coaDialog(c.document_id),
         }, fmtDate(c.sample_date, true), h('div', { class: 'lab' }, c.lab || (i === 0 ? 'latest' : '')))))),
-        h('tbody', {}, specs.map((s) => h('tr', { class: s.key === 'sulfur' ? 'key-spec' : '' },
-          h('th', {}, s.label, s.unit ? h('span', { class: 'unit' }, ` ${s.unit}`) : null),
-          certs.map((c, i) => {
-            const v = c.specs.find((x) => specId(x) === specId(s));
-            return h('td', { class: `num ${i === 0 ? 'latest' : ''}` }, v ? v.value : h('span', { class: 'muted' }, '—'));
-          })))))));
+        h('tbody', {}, specs.map((s) => {
+          const isTempRow = isTempSpecLabel(s.key || s.label) || certs.some((c) => {
+            const hit = c.specs.find((x) => specId(x) === specId(s));
+            return hit && Boolean(parseTempSpec(hit.value, hit.unit));
+          });
+          return h('tr', { class: s.key === 'sulfur' ? 'key-spec' : '' },
+            h('th', {}, s.label, (!isTempRow && s.unit) ? h('span', { class: 'unit' }, ` ${s.unit}`) : null),
+            certs.map((c, i) => {
+              const v = c.specs.find((x) => specId(x) === specId(s));
+              if (!v) return h('td', { class: `num ${i === 0 ? 'latest' : ''}` }, h('span', { class: 'muted' }, '—'));
+              const tp = parseTempSpec(v.value, v.unit);
+              if (tp) {
+                return h('td', { class: `num ${i === 0 ? 'latest' : ''}`, title: `${v.label}: ${tp.summaryText}` },
+                  tp.primaryValue, ' ', h('span', { class: 'temp-unit' }, tp.primaryUnit),
+                  h('span', { class: 'temp-alt' }, tp.altText));
+              }
+              return h('td', { class: `num ${i === 0 ? 'latest' : ''}` }, v.value, (isTempRow && v.unit) ? ` ${v.unit}` : null);
+            }));
+        })))));
 }
 
 // ---------------------------------------------------------------- history
@@ -385,10 +409,12 @@ function historyPanel(t, latest) {
         class: `coa-row ${first ? 'day-first' : ''}`, title: 'Check or change this certificate', onclick: () => coaDialog(c.document_id),
       }, dateCell,
         h('td', {}, h('span', { class: 'coa-tag' }, '◆ COA')),
-        h('td', { colspan: 4 }, h('b', {}, 'Sampled'), c.lab ? ` · ${c.lab}` : '', c.specs.length ? ` · ${specLine(c, 5)}` : ' · no specs entered',
+        h('td', { colspan: 4 }, h('b', {}, 'Sampled'), c.lab ? ` · ${c.lab}` : '', c.specs.length ? [' · ', ...specLine(c, 5)] : ' · no specs entered',
           c.document_id === latest?.document_id ? h('span', { class: 'pill ok coa-current' }, 'current') : null),
         balCell,
-        h('td', { colspan: 3 }, h('button', { class: 'btn xs', onclick: (e) => { e.stopPropagation(); openDoc(c.document_id); } }, 'Open'))));
+        h('td', { colspan: 3 },
+          h('button', { class: 'btn xs', onclick: (e) => { e.stopPropagation(); openDoc(c.document_id); } }, 'Open'), ' ',
+          h('button', { class: 'btn xs', title: `Copy ${c.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: (e) => { e.stopPropagation(); copyDoc(c.document_id, c.filename); } }, 'Copy'))));
       continue;
     }
     const m = r.m;

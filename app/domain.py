@@ -5,13 +5,14 @@ full in-memory snapshot loaded per request.
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from . import lists
+from . import lists, platts_specs
 from .constants import (
     FINAL_REPORT, INCOTERM_INFO, PRE_GAUGE_STAGES, SEA_INCOTERMS, SEA_TO_ANY_INCOTERM, STAGES, contract_bbl,
     default_bbl_per_unit, grade_family,
@@ -58,6 +59,8 @@ class Dataset:
     term_months: dict[tuple[str, str], dict] = field(default_factory=dict)  # per-month overrides, by (term_stem, YYYY-MM)
     done: dict[tuple[int, str], dict] = field(default_factory=dict)  # To Do lines ticked off by hand, by (movement, line)
     units: dict[int, list[dict]] = field(default_factory=dict)  # per-delivery vessels & barges, by movement_id
+    tank_coas: dict[str, dict] = field(default_factory=dict)  # latest COA per shore tank_id (with parsed specs_list)
+    platts_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for Platts SELL moves
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -86,8 +89,21 @@ def load(conn) -> Dataset:
         units[u["movement_id"]].append(u)
     unassigned = []
     # A certificate filed on the COAs tab or against a delivery vessel/barge is already filed, not waiting.
-    filed_coas = {r["document_id"] for r in rows("SELECT document_id FROM coas")}
+    try:
+        coa_rows = rows("SELECT * FROM coas ORDER BY sample_date DESC, id DESC")
+    except sqlite3.OperationalError:
+        coa_rows = []
+    filed_coas = {r["document_id"] for r in coa_rows}
     filed_coas.update(u["document_id"] for u in unit_rows if u.get("document_id") is not None)
+    tank_coas: dict[str, dict] = {}
+    for r in coa_rows:
+        tid = r.get("tank_id")
+        if tid and tid not in tank_coas:
+            try:
+                sp = json.loads(r.get("specs") or "[]")
+            except (TypeError, ValueError):
+                sp = []
+            tank_coas[tid] = {**r, "specs_list": sp if isinstance(sp, list) else []}
     for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
         if d["movement_id"] is not None:
             docs[d["movement_id"]].append(d)
@@ -114,6 +130,7 @@ def load(conn) -> Dataset:
         term_months=term_months,
         done=done,
         units=units,
+        tank_coas=tank_coas,
         tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
         movements=movements,
         deals=deals,
@@ -408,6 +425,14 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
                 "action": {"type": "provisional_leg", **suggestion} if suggestion else None,
             })
 
+        # Platts outbound delivery spec check (upcoming deals only: flags when assigned tank/blend/barge is off-spec)
+        pcheck = platts_specs.evaluate_movement(ds, m, today)
+        if pcheck is not None:
+            ds.platts_checks[mid] = pcheck
+            bw = pcheck.get("board_warning")
+            if bw:
+                warns.append(bw)
+
         # Open paperwork
         if paperwork_since <= day < today:
             missing = paperwork_gaps(ds, m)
@@ -660,10 +685,16 @@ TODO_TEXT = {
     "report": "File the inspector's final report",
 }
 PAPERWORK_KEYS = {"Linkage": "linkage", "Actual bbl": "actuals", FINAL_REPORT: "report"}
-# Deal legs ticked as having a price adjustment: the box on the leg, the To Do key, and what the line calls it.
-ADJUSTMENTS = (("api_slider", "api_adj", "API"), ("visc_slider", "visc_adj", "viscosity"))
+# Deal legs ticked as having a price adjustment: the box on the leg, the To Do key, what the line calls it, and its hint.
 ADJUSTMENT_HINT = ("Work it out on the Adjustments tab from the final inspection figures. "
                    "HELM keeps no prices, so tick this line off once it is settled.")
+FLASH_ADJUSTMENT_HINT = ("Work it out from the final inspection figures. "
+                         "HELM keeps no prices, so tick this line off once it is settled.")
+ADJUSTMENTS = (
+    ("api_slider", "api_adj", "API", ADJUSTMENT_HINT),
+    ("visc_slider", "visc_adj", "viscosity", ADJUSTMENT_HINT),
+    ("flash_slider", "flash_adj", "flash point", FLASH_ADJUSTMENT_HINT),
+)
 TODO_GROUPS = ("overdue", "today", "tomorrow", "week", "later", "closeout")
 
 
@@ -685,7 +716,7 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
     with the incoterm saying whose job each is and when (COA the day before laycan, ...), needed by the laycan
     unless the incoterm rule gives a date; and its tank-limit and not-balanced flags.
     A movement whose date has passed: what is left to close it out (the paperwork rule), and, for each deal leg
-    ticked as having an API or viscosity slider, working out that adjustment. Nothing about an adjustment is stored,
+    ticked as having an API, viscosity or flash point slider, working out that adjustment. Nothing about an adjustment is stored,
     so that line only goes when it is ticked off (or the box on the leg is unticked). Like the paperwork, it is
     left alone for movements before `since`.
 
@@ -703,7 +734,7 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
         lines: list[tuple] = []  # key, text, whose job, needed by, severity, detail, line
         flags = [(w["code"], w["title"], "us", day, w["severity"], w["detail"],
                   f"tank_limit:{w['tank_id']}:{w['severity']}" if w["code"] == "tank_limit" else w["code"])
-                 for w in warns if w["code"] in ("tank_limit", "unbalanced")]
+                 for w in warns if w["code"] in ("tank_limit", "unbalanced", "platts_spec")]
         if day < today:
             lines += flags  # only not-balanced: a tank limit is flagged from today on
             for w in warns:
@@ -713,8 +744,8 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
             if day >= since:
                 for d in ds.deals.get(mid, []):
                     whom = f" with {d['counterparty']}" if d.get("counterparty") else ""
-                    lines += [(key, f"Work out the {name} adjustment{whom}", "us", day, None, ADJUSTMENT_HINT,
-                               f"{key}:leg{d['id']}") for box, key, name in ADJUSTMENTS if d.get(box)]
+                    lines += [(key, f"Work out the {name} adjustment{whom}", "us", day, None, hint,
+                               f"{key}:leg{d['id']}") for box, key, name, hint in ADJUSTMENTS if d.get(box)]
         elif m["stage"] != "Actualized":
             laycan = parse_date(m.get("window_start")) or day
             bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
@@ -794,6 +825,17 @@ def movement_summary(ds: Dataset, m: dict, warnings: list[dict]) -> dict:
     units = ds.units.get(m["id"], [])
     s["unit_count"] = len(units)
     s["unit_coa_count"] = sum(1 for u in units if u.get("specs") and u["specs"] != "[]")
+    pcheck = ds.platts_checks.get(m["id"])
+    s["platts_status"] = (
+        {
+            "status": pcheck["status"],
+            "profile_code": pcheck["profile_code"],
+            "profile_short": pcheck["profile_short"],
+            "primary_source": pcheck["primary_source"],
+            "tooltip": pcheck["tooltip"],
+        }
+        if pcheck else None
+    )
     s["warnings"] = warnings
     return s
 

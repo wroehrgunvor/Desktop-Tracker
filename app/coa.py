@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 
 from .constants import API_MAX, API_MIN, INSPECTORS, api_from_sg, sg_from_api
 from .domain import effective_bbl, parse_date
@@ -40,6 +41,8 @@ SPECS = {
     "sulfur": ("Sulfur", "wt%", (0, 10)),
     "flash": ("Flash point", "", (-40, 700)),
     "pour": ("Pour point", "", (-80, 200)),
+    "cloud": ("Cloud point", "", (-80, 200)),
+    "aniline": ("Aniline point", "", (-40, 400)),
     "water": ("Water", "vol%", (0, 100)),
     "bsw": ("BS&W", "vol%", (0, 100)),
     "sediment": ("Sediment", "wt%", (0, 10)),
@@ -98,6 +101,8 @@ _ALIASES = {
     "sulphur": "sulfur",
     "flash": "flash",
     "pour": "pour",
+    "cloud": "cloud",
+    "aniline": "aniline",
     "bs&w": "bsw",
     "bsw": "bsw",
     "sed": "sediment",
@@ -147,6 +152,8 @@ _NAMES = [
     ("sulfur", r"\bsul(?:f|ph)ur\b"),
     ("flash", r"\bflash\s*point\b|\bflash\b(?=.*\b(?:PMCC|COC|closed|open)\b)"),
     ("pour", r"\bpour\s*point\b"),
+    ("cloud", r"\bcloud\s*point\b"),
+    ("aniline", r"\baniline\s*point\b"),
     ("sediment", r"\bsediment\b|\bTS[PEA]\b"),
     ("water", r"\bwater\b"),
     ("ash", r"\bash\b"),
@@ -163,9 +170,9 @@ _NAMES = [
     ("iron", r"\biron\b"),
     ("potassium", r"\bpotassium\b"),
     ("copper", r"\bcopper\b"),
-    ("chlorides", r"\b(?:organic|total)\s+(?:halogens?\s+as\s+)?chlorides?(?:\s+concentration|\s+content)?\b"),
+    ("chlorides", r"\b(?:organic|total)\s+(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
     ("nitrogen", r"\bnitrogen\b"),
-    ("tan", r"\bacid\s+number\b|\bTAN\b"),
+    ("tan", r"\bacid\s*(?:number\b|no\.?\b|#)|\bTAN\b"),
     ("ccai", r"\bCCAI\b|calculated\s+carbon\s+aromaticity\s+index"),
 ]
 _NAME_RES = [(key, re.compile(pattern, re.I)) for key, pattern in _NAMES]
@@ -215,16 +222,16 @@ _TRAILING_ZERO_LATAM = re.compile(rf"({_UNIT_TOKEN_PAT}\s+[<>≤≥]?\s*-?\d[\d,
 _NOISE_PRE = _TEST_TEMPS + [
     re.compile(r"[⁽(]\s*\d+(?:\s*,\s*\d+)*\s*[⁾)]"),  # footnote markers like ⁽⁵⁾, ⁽¹¹⁾, ⁽12⁾
     re.compile(r"\b(?:ASTM|ISO|IP|EN|UOP|IEC|DIN|GOST|API\s+MPMS)\b[\s\-:]*[A-Z]{0,2}\s*\d+(?:[\-/.:]\d+)*[a-z]?\d*(?:-\d+[a-z0-9]*)?", re.I),
-    re.compile(r"\bD\s?-?\d{2,5}(?:[\-/]\d+)?[a-z]?\b"),
+    re.compile(r"\bD\s?-?\d{2,5}(?:[\-/]\d+)?[a-z]{0,2}\b", re.I),
     re.compile(r"[<>≤≥]?\s*-?\d[\d,]*\.?\d*\s*(?:max|min)(?:imum)?\b\.?", re.I),
     re.compile(r"\b(?:max|min)(?:imum)?\b\.?\s*:?\s*[<>≤≥]?\s*-?\d[\d,]*\.?\d*", re.I),
 ]
 _NOISE_POST = [
-    re.compile(r"\([^()\d]*[A-Za-z][^()]{0,12}\)"),   # (T), (S), (Na), (Al+Si), (H2S), (PMCC), (procedure B)
+    re.compile(r"\([^()]*[A-Za-z%][^()]{0,20}\)"),     # (T), (Al+Si), (PMCC), (procedure B), (5g), (10% residue)
     re.compile(r"\bH2S\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|g\s*/\s*cm[3³]", re.I),
 ]
 _NUMBER = re.compile(r"(?<![\w.])([<>≤≥]?\s*-?\d[\d,]*\.?\d*)(?![\d/]|\.\d)")
-_TEMP_VALUE_SPECS = {"flash", "pour"}
+_TEMP_VALUE_SPECS = {"flash", "pour", "cloud", "aniline"}
 _MGKG_SPECS = {
     "vanadium", "sodium", "alsi", "aluminium", "silicon", "calcium",
     "zinc", "phosphorus", "nickel", "iron", "potassium", "copper", "chlorides", "nitrogen",
@@ -286,18 +293,26 @@ _D7845_ROW_RE = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9,\-+()/ ]{2,48}?)\s+(mg/kg|ppmw?)\s+([<>≤≥]?\s*\d[\d,]*(?:\.\d+)?)\s*$",
     re.I,
 )
+_D7845_METHOD_NOISE_RE = re.compile(r"\b(?:ASTM|ISO|IP|EN)\b[\s\-]*\d|\bD[\s\-]?\d{3,5}\b", re.I)
 
 
 def _read_d7845_positives(lines: list[str], existing_keys: set[str]) -> list[dict]:
     """For ASTM D7845 GC-MS contaminant screens, surface positive compound detections (ignoring <50 non-detects)."""
     positives = []
     seen = set(existing_keys)
+    in_d7845 = False
     for line in lines:
+        if not in_d7845:
+            if _D7845_HEADER_RE.search(line):
+                in_d7845 = True
+            continue
+        if _spec_on(line):
+            continue
         m = _D7845_ROW_RE.match(line)
         if not m:
             continue
         compound, unit, raw_val = m.group(1).strip(), m.group(2), re.sub(r"\s+", "", m.group(3))
-        if raw_val.startswith(("<", "≤")):
+        if raw_val.startswith(("<", "≤")) or _D7845_METHOD_NOISE_RE.search(compound):
             continue
         key = "x_" + re.sub(r"[^a-z0-9]+", "_", compound.lower()).strip("_")
         if not key or key in seen or len(seen) >= MAX_SPECS:
@@ -312,16 +327,115 @@ def _read_d7845_positives(lines: list[str], existing_keys: set[str]) -> list[dic
     return positives
 
 
+_LEVEL_WORDS = {"upper", "middle", "mid", "lower", "suction", "top", "bottom"}
+_COMP_WORDS = {"comp", "composite", "average", "avg"}
+_RESULT_PRIMARY = {"result", "results", "actual", "observed", "found"}
+_RESULT_WORDS = _RESULT_PRIMARY | {"value", "values"}
+_SPEC_WORDS = {
+    "min", "minimum", "max", "maximum",
+    "spec", "specs", "specification", "specifications",
+    "limit", "limits", "guarantee", "guaranteed", "target", "typical",
+}
+_HDR_ANCHOR_WORDS = {
+    "test", "tests", "testing", "analysis", "analyses", "property", "properties",
+    "parameter", "parameters", "determination", "method", "methods", "unit", "units", "uom",
+}
+_SUBHDR_ALLOWED = _LEVEL_WORDS | _COMP_WORDS | _RESULT_WORDS | _SPEC_WORDS
+_HDR_PROSE_RE = re.compile(
+    r"\b(?:the|are|is|was|were|be|been|this|that|these|with|from|into|within|only|not|shall|may|"
+    r"must|apply|defined|performed|scope|sample|samples|barge|vessel|tank|after|before)\b|^\s*notes?\s*:",
+    re.I,
+)
+
+
+def _update_table_layout(
+    line: str, result_first: bool, level_cols: int, level_avg_idx: int | None, saw_result_only_hdr: bool
+) -> tuple[bool, int, int | None, bool]:
+    """Track whether the active COA table places Result(s) before or after Spec/Min/Max columns."""
+    words = re.findall(r"[A-Za-z]+", line.lower())
+    if not words or len(line) > 130:
+        return result_first, level_cols, level_avg_idx, False
+    if not re.search(r"\d", line) and set(words) <= _SUBHDR_ALLOWED:
+        if len(words) == 1 and words[0] in _COMP_WORDS:
+            return result_first, 0, None, False
+        if sum(w in _LEVEL_WORDS for w in words) >= 2:
+            lvl_tokens = [w for w in words if w in (_LEVEL_WORDS | _COMP_WORDS)]
+            avg_idx = next((idx for idx, w in enumerate(lvl_tokens) if w in _COMP_WORDS), None)
+            rf = result_first
+            if any(w in _SPEC_WORDS for w in words):
+                first_lvl = next(idx for idx, w in enumerate(words) if w in (_LEVEL_WORDS | _COMP_WORDS))
+                first_spec = next(idx for idx, w in enumerate(words) if w in _SPEC_WORDS)
+                rf = first_lvl < first_spec
+            return rf, len(lvl_tokens), avg_idx, False
+        if any(w in (_COMP_WORDS | _RESULT_WORDS) for w in words) and any(w in _SPEC_WORDS for w in words):
+            first_res = next(idx for idx, w in enumerate(words) if w in (_COMP_WORDS | _RESULT_WORDS))
+            first_spec = next(idx for idx, w in enumerate(words) if w in _SPEC_WORDS)
+            return first_res < first_spec, 0, None, False
+        if all(w in _SPEC_WORDS for w in words):
+            return (True if saw_result_only_hdr else result_first), level_cols, level_avg_idx, False
+    if (
+        not _HDR_PROSE_RE.search(line)
+        and not line.endswith(".")
+        and any(w in _HDR_ANCHOR_WORDS for w in words)
+        and any(w in (_RESULT_WORDS | _COMP_WORDS | _LEVEL_WORDS) for w in words)
+    ):
+        if sum(w in _LEVEL_WORDS for w in words) >= 2:
+            lvl_tokens = [w for w in words if w in (_LEVEL_WORDS | _COMP_WORDS)]
+            lc, avg_idx = len(lvl_tokens), next((idx for idx, w in enumerate(lvl_tokens) if w in _COMP_WORDS), None)
+        else:
+            lc, avg_idx = 0, None
+        res_vocab = _RESULT_PRIMARY if any(w in _RESULT_PRIMARY for w in words) else (_RESULT_WORDS | _COMP_WORDS | _LEVEL_WORDS)
+        if any(w in _SPEC_WORDS for w in words):
+            first_res = next(idx for idx, w in enumerate(words) if w in res_vocab)
+            first_spec = next(idx for idx, w in enumerate(words) if w in _SPEC_WORDS)
+            return first_res < first_spec, lc, avg_idx, False
+        return False, lc, avg_idx, True
+    return result_first, level_cols, level_avg_idx, False
+
+
+def _mean_value(vals: list[str]) -> str:
+    if len(set(vals)) == 1 or any(v.startswith(("<", ">")) for v in vals):
+        return vals[0]
+    nums = [Decimal(v.replace(",", "")) for v in vals]
+    dp = max((len(v.split(".")[1]) if "." in v else 0) for v in vals)
+    avg = sum(nums) / Decimal(len(nums))
+    quant = Decimal(10) ** (-dp) if dp > 0 else Decimal(1)
+    return str(avg.quantize(quant, rounding=ROUND_HALF_UP))
+
+
+def _pick_row_value(
+    values: list[str], result_first: bool, level_cols: int, level_avg_idx: int | None
+) -> str | None:
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    if level_cols >= 2 and len(values) >= level_cols:
+        lvl_vals = values[:level_cols] if (result_first or len(values) == level_cols) else values[-level_cols:]
+        if level_avg_idx is not None and level_avg_idx < len(lvl_vals):
+            return lvl_vals[level_avg_idx]
+        return _mean_value(lvl_vals)
+    return values[0] if result_first else values[-1]
+
+
 def read_specs(text: str) -> list[dict]:
     """Specs found in a certificate's text. Handles "name ... result" on one line and one cell per line."""
     lines = [line.strip() for line in text.splitlines()]
     found: dict[str, dict] = {}
+    result_first = False
+    level_cols = 0
+    level_avg_idx: int | None = None
+    saw_result_only_hdr = False
     for i, line in enumerate(lines):
         if not line or len(line) > 220:
             continue
         hit = _spec_on(line)
         if not hit:
+            result_first, level_cols, level_avg_idx, saw_result_only_hdr = _update_table_layout(
+                line, result_first, level_cols, level_avg_idx, saw_result_only_hdr
+            )
             continue
+        saw_result_only_hdr = False
         key, name_end = hit
         if key == "h2s":
             if not re.search(r"\bIP\s*570\b|\bliquid\b|mg\s*/\s*kg", line, re.I):
@@ -337,7 +451,7 @@ def read_specs(text: str) -> list[dict]:
         if not keep_temps and unit in ("°C", "°F"):
             unit = None
         values = _numbers(line[name_end:], bounds, keep_temps=keep_temps)
-        value = values[-1] if values else None  # the result is normally the last column
+        value = _pick_row_value(values, result_first, level_cols, level_avg_idx)
         if value is None:
             # One cell per line: the result follows, after any method / unit / "typical" / "**" cells.
             seen = 0
@@ -750,6 +864,95 @@ def is_censored(value) -> bool:
     return bool(value is not None and re.match(r"^\s*[<>≤≥]", str(value)))
 
 
+_TEMP_UNIT_C_RE = re.compile(r"^\s*(?:°\s*C|deg\.?\s*C|degrees?\s*C|celsius|C)\s*$", re.I)
+_TEMP_UNIT_F_RE = re.compile(r"^\s*(?:°\s*F|deg\.?\s*F|degrees?\s*F|fahrenheit|F)\s*$", re.I)
+_INLINE_TEMP_VAL_RE = re.compile(
+    r"^\s*(?P<prefix>[<>≤≥])?\s*(?P<num>-?\d[\d,]*\.?\d*)\s*(?:(?P<deg>°|deg\.?|degrees?)\s*(?P<u1>[CF])|(?P<u2>[CF]))\s*$",
+    re.I,
+)
+
+
+def normalize_temp_unit(unit: str | None) -> str | None:
+    """Normalize any Celsius/Fahrenheit spelling ('C', '°C', 'deg F', 'F'...) to '°C' or '°F', else None."""
+    if not unit:
+        return None
+    if _TEMP_UNIT_C_RE.match(unit):
+        return "°C"
+    if _TEMP_UNIT_F_RE.match(unit):
+        return "°F"
+    return None
+
+
+def c_to_f(c: float) -> float:
+    return c * 9.0 / 5.0 + 32.0
+
+
+def f_to_c(f: float) -> float:
+    return (f - 32.0) * 5.0 / 9.0
+
+
+def format_temp_num(val: float) -> str:
+    rounded = round(val, 1)
+    if rounded == 0:
+        rounded = 0.0
+    return f"{int(rounded)}" if rounded.is_integer() else f"{rounded:.1f}"
+
+
+def temp_pair(value, unit: str | None = None) -> dict | None:
+    """For a temperature spec in °C or °F, return both scales (preserving < / > prefixes and raw primary string)."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    norm_u = normalize_temp_unit(unit)
+    prefix = ""
+    num_txt = raw
+    m_inline = _INLINE_TEMP_VAL_RE.match(raw)
+    if m_inline:
+        prefix = m_inline.group("prefix") or ""
+        num_txt = m_inline.group("num")
+        inline_scale = (m_inline.group("u1") or m_inline.group("u2") or "").upper()
+        if not norm_u and inline_scale in ("C", "F"):
+            norm_u = f"°{inline_scale}"
+    else:
+        m_pre = re.match(r"^\s*([<>≤≥])\s*(.*)$", raw)
+        if m_pre:
+            prefix, num_txt = m_pre.group(1), m_pre.group(2).strip()
+    if norm_u not in ("°C", "°F"):
+        return None
+    try:
+        num = float(num_txt.replace(",", ""))
+    except ValueError:
+        return None
+    if norm_u == "°C":
+        c_num, f_num = num, c_to_f(num)
+        c_str = f"{prefix}{num_txt}"
+        f_str = f"{prefix}{format_temp_num(f_num)}"
+        alt_u = "°F"
+        primary_text = f"{c_str} °C"
+        alt_text = f"{f_str} °F"
+    else:
+        f_num, c_num = num, f_to_c(num)
+        f_str = f"{prefix}{num_txt}"
+        c_str = f"{prefix}{format_temp_num(c_num)}"
+        alt_u = "°C"
+        primary_text = f"{f_str} °F"
+        alt_text = f"{c_str} °C"
+    return {
+        "primary_unit": norm_u,
+        "alt_unit": alt_u,
+        "primary_text": primary_text,
+        "alt_text": alt_text,
+        "censored": bool(prefix),
+        "prefix": prefix,
+        "c": c_str,
+        "f": f_str,
+        "c_num": round(c_num, 2),
+        "f_num": round(f_num, 2),
+    }
+
+
 def api_and_sg(specs: list[dict]) -> tuple[float | None, float | None, str | None]:
     """(api, sg, api_source) worked out from a unit's specs list (using API directly, or deriving from SG)."""
     by_key = {s.get("key"): s.get("value") for s in (specs or []) if isinstance(s, dict)}
@@ -836,17 +1039,22 @@ def composite_summary(units: list[dict]) -> dict:
         comp_api = round(api_from_sg(comp_sg), 2)
         comp_sg = round(comp_sg, 4)
 
-    # All uncensored numeric specs
+    # All uncensored numeric specs (temperature specs convert °C <-> °F instead of mixing raw numbers)
     buckets: dict[str, list[tuple[float, float | None, str, str]]] = {}
+    temp_buckets_c: dict[str, list[tuple[float, float | None, str]]] = {}
     for u in units:
         w = unit_vol(u)
         for s in (u.get("specs") or []):
             if is_censored(s.get("value")):
                 continue
+            key = s["key"]
+            tp = temp_pair(s.get("value"), s.get("unit"))
+            if tp is not None and not tp["censored"]:
+                temp_buckets_c.setdefault(key, []).append((tp["c_num"], w, tp["primary_unit"]))
+                continue
             num = spec_number(s.get("value"))
             if num is None:
                 continue
-            key = s["key"]
             buckets.setdefault(key, []).append((num, w, s.get("label") or key, s.get("unit") or ""))
 
     stats: dict[str, dict] = {}
@@ -875,6 +1083,40 @@ def composite_summary(units: list[dict]) -> dict:
             "count": len(vals),
             "weighted": use_vol,
         }
+
+    # Unit-aware temperature stats (both °C and °F, never averaging raw °C with raw °F)
+    for key, t_items in temp_buckets_c.items():
+        vals_c = [c for c, _, _ in t_items]
+        vals_f = [c_to_f(c) for c in vals_c]
+        use_vol = all(w is not None for _, w, _ in t_items)
+        weights = [w if use_vol else 1.0 for _, w, _ in t_items]
+        w_sum = sum(weights) or 1.0
+        raw_avg_c = sum(v * w for v, w in zip(vals_c, weights)) / w_sum
+        avg_c = round(raw_avg_c, 1)
+        avg_f = round(c_to_f(raw_avg_c), 1)
+        min_c, max_c = round(min(vals_c), 1), round(max(vals_c), 1)
+        min_f, max_f = round(min(vals_f), 1), round(max(vals_f), 1)
+        f_count = sum(1 for _, _, u_str in t_items if u_str == "°F")
+        pref_unit = "°F" if f_count > len(t_items) / 2 else "°C"
+        label = SPECS[key][0] if key in SPECS else key
+        stats[key] = {
+            "key": key,
+            "label": label,
+            "unit": pref_unit,
+            "avg": avg_f if pref_unit == "°F" else avg_c,
+            "min": min_f if pref_unit == "°F" else min_c,
+            "max": max_f if pref_unit == "°F" else max_c,
+            "avg_c": avg_c,
+            "min_c": min_c,
+            "max_c": max_c,
+            "avg_f": avg_f,
+            "min_f": min_f,
+            "max_f": max_f,
+            "count": len(vals_c),
+            "weighted": use_vol,
+        }
+        stats[f"_{key}_c"] = {"avg": avg_c, "min": min_c, "max": max_c, "count": len(vals_c), "weighted": use_vol}
+        stats[f"_{key}_f"] = {"avg": avg_f, "min": min_f, "max": max_f, "count": len(vals_f), "weighted": use_vol}
 
     # Ensure derived API appears in stats if units only gave SG (or vice versa)
     if comp_api is not None and "api" not in stats:
@@ -933,6 +1175,8 @@ def clean_specs(raw) -> list[dict]:
         if not isinstance(item, dict):
             raise ValueError("Each spec needs a name and a value")
         label = " ".join(str(item.get("label") or "").split())[:60]
+        if not label and item.get("key") in SPECS:
+            label = SPECS[item["key"]][0]
         value = " ".join(str(item.get("value") if item.get("value") is not None else "").split())[:40]
         unit = " ".join(str(item.get("unit") or "").split())[:20]
         if not label and not value:
@@ -948,11 +1192,24 @@ def clean_specs(raw) -> list[dict]:
             raise ValueError(f"{SPECS[key][0] if key in SPECS else label} is listed twice")
         seen.add(key)
         default_unit = SPECS[key][1] if key in SPECS else ""
+        final_unit = unit or default_unit
+        # Normalize temperature units ('f' -> '°F', 'c' -> '°C') or inline '208 F' / '>110 °C' on temperature specs
+        norm_t = normalize_temp_unit(final_unit)
+        if norm_t and (key in _TEMP_VALUE_SPECS or key.startswith("x_") or re.search(r"[°]|deg", final_unit, re.I)):
+            final_unit = norm_t
+        m_in = _INLINE_TEMP_VAL_RE.match(value)
+        if m_in and (key in _TEMP_VALUE_SPECS or not final_unit):
+            # Only treat bare single-letter C/F inside value as a unit when it's a known temp spec or has °/deg
+            if key in _TEMP_VALUE_SPECS or m_in.group("deg"):
+                value = f"{m_in.group('prefix') or ''}{m_in.group('num')}"
+                scale = (m_in.group("u1") or m_in.group("u2") or "").upper()
+                if not final_unit and scale in ("C", "F"):
+                    final_unit = f"°{scale}"
         out.append({
             "key": key,
             "label": SPECS[key][0] if key in SPECS else label,
             "value": value,
-            "unit": unit or default_unit,
+            "unit": final_unit,
         })
     if len(out) > MAX_SPECS:
         raise ValueError(f"At most {MAX_SPECS} specs per certificate")

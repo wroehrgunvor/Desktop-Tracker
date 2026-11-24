@@ -84,6 +84,13 @@ export function colorKeyBody() {
         h('div', { class: 'ck-chips' }, PRE_GAUGE.concat(['Gauged', 'Actualized']).map((s) => h('span', { class: `pill stage stage-${s}` }, stageName(s))))),
       group('Deal side',
         h('div', { class: 'ck-chips' }, h('span', { class: 'side side-BUY' }, 'BUY'), h('span', { class: 'side side-SELL' }, 'SELL'), h('span', { class: 'side side-INTERNAL' }, 'INT'))),
+      group('Deal indicators (right of Movement)',
+        h('div', { class: 'ck-chips' },
+          h('span', { class: 'ind-tag platts-tag', title: 'Platts window deal' }, 'Platts'),
+          h('span', { class: 'ind-tag platts-tag fail', title: 'Upcoming Platts outbound deal marked to go out of an off-spec tank or barge' }, 'Platts !'),
+          h('span', { class: 'ind-tag adj-tag', title: 'API gravity price slider' }, 'A'),
+          h('span', { class: 'ind-tag adj-tag', title: 'Viscosity price slider' }, 'V'),
+          h('span', { class: 'ind-tag adj-tag', title: 'Flash point price slider' }, 'F'))),
       h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are HELM\'s own. ',
         Object.values(state.meta.added || {}).some((list) => list.length) ? 'Entries added in Settings are slate grey.' : null)));
 }

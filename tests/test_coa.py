@@ -100,6 +100,104 @@ class ReaderTest(unittest.TestCase):
             "sulfur": ("2.87", "wt%"), "flash": (">200", "°F"), "vanadium": ("128", "mg/kg"),
         })
 
+    def test_result_before_spec_and_nmk_shore_tank_levels(self):
+        nmk_tank = """Sample Source File No.:
+Movement Type: Sample ID:
+Client: Date Sampled:
+Location: Date Reported:
+Product: Client Reference:
+     Test Method Unit Result
+Upper Middle Lower Suction Min Max
+API Gravity  ISO 12185 API @ 60°F 14.6 14.6 14.6 14.6
+Density  ISO 12185 Kg/m³ @15°C 968.1 968.1 968.2 968.2 991.0
+Sulfur ISO 8754 Weight% 0.810 0.800 0.807 0.814 0.500
+COMP
+Viscosity, Kinematic D-445 CST @ 50°C 24.80 380.0
+Pour Point ISO 3016 °F 43 86
+Flash Point D-93B °F >220 140
+Water by Distillation ISO 3733 volume% 0.10
+Ash  ISO 6245 weight% 0.042 0.50
+TSA ISO 10307 weight% 0.13 0.10
+TSP  ISO 10307 weight% 0.17 0.10
+Micro Carbon Residue  ISO 10370 weight% 4.8 18.0
+Total Clorides D-7536 PPM 105.1
+Vanadium IP-501 PPM 13 350
+Sodium IP-501 PPM 28 100
+Aluminum IP-501 PPM 14
+Silicon IP-501 PPM 12
+Aluminum+Silicon Calculation PPM 26 60
+Calcium IP-501 PPM 42 30
+Zinc IP-501 PPM 12 15
+Phosphorus IP-501 PPM 18 15.0
+Total Acid #  ISO 6619 mg KOH/g 0.35 2.50
+H2S, Liquid IP-570 mg / kg <2 2.00
+CCAI 866 870
+BOSTCO - La Porte, TX
+Fuel Oil
+46342
+TBN
+www.nmkresources.com
+CERTIFICATE OF ANALYSIS
+ST 30-2
+Sample & Analysis
+Customer Co
+004-26-01418
+P2611-167
+11/16/26
+     Test Method Unit Result
+Marine Fuel Contaminants D-7845 Modified
+1,1-Dichloroethene mg/kg <50
+Benzene mg/kg 78
+Naphthalene mg/kg 6784
+"""
+        got = coa.propose("004-26-1418-COA-ST 30-2- SAMPLE_AND_ANALYSIS.pdf", nmk_tank, TANKS, date(2026, 11, 24))
+        self.assertEqual((got["tank_id"], got["sample_date"], got["date_source"], got["lab"]),
+                         ("30-2", "2026-11-16", "sample date", "NMK"))
+        self.assertEqual(values(got["specs"]), {
+            "api": ("14.6", "°API"),
+            "density": ("968.2", "kg/m³"),
+            "visc50": ("24.80", "cSt"),
+            "sulfur": ("0.808", "wt%"),
+            "flash": (">220", "°F"),
+            "pour": ("43", "°F"),
+            "water": ("0.10", "vol%"),
+            "sediment": ("0.13", "wt%"),
+            "ash": ("0.042", "wt%"),
+            "carbon": ("4.8", "wt%"),
+            "vanadium": ("13", "mg/kg"),
+            "sodium": ("28", "mg/kg"),
+            "alsi": ("26", "mg/kg"),
+            "aluminium": ("14", "mg/kg"),
+            "silicon": ("12", "mg/kg"),
+            "calcium": ("42", "mg/kg"),
+            "zinc": ("12", "mg/kg"),
+            "phosphorus": ("18", "mg/kg"),
+            "h2s": ("<2", "mg/kg"),
+            "tan": ("0.35", "mg KOH/g"),
+            "ccai": ("866", ""),
+            "chlorides": ("105.1", "mg/kg"),
+            "x_benzene": ("78", "mg/kg"),
+            "x_naphthalene": ("6784", "mg/kg"),
+        })
+
+        # Single-line Result-before-Spec vs Spec-before-Result without inline "min"/"max" words on rows
+        res_before_spec = """Test   Method   Unit   Results   Min   Max
+Sulfur   ASTM D4294   wt%   0.47   0.10   0.50
+Flash Point   ASTM D93   °F   205   140
+Viscosity @ 50°C   ASTM D445   cSt   312.4   380.0
+"""
+        self.assertEqual(values(coa.read_specs(res_before_spec)), {
+            "visc50": ("312.4", "cSt"), "sulfur": ("0.47", "wt%"), "flash": ("205", "°F"),
+        })
+        spec_before_res = """Method   Test   Min   Max   Result   Units
+ASTM D4294   Sulfur   0.10   0.50   0.47   wt%
+ASTM D93   Flash Point   140      205   °F
+ASTM D445   Viscosity @ 50°C      380.0   312.4   cSt
+"""
+        self.assertEqual(values(coa.read_specs(spec_before_res)), {
+            "visc50": ("312.4", "cSt"), "sulfur": ("0.47", "wt%"), "flash": ("205", "°F"),
+        })
+
     def test_date_tank_and_lab(self):
         text = "Certificate\nReport date: 12 Nov 2026\nTested on behalf of Gunvor"
         self.assertEqual(coa.find_sample_date(text, TODAY), (date(2026, 11, 12), "report date"))

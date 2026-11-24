@@ -202,6 +202,7 @@ function render() {
     renderFields(),
     renderDeliveryUnits(),
     renderDeals(),
+    renderPlattsCheck(),
     renderTankLegs(),
     renderChecklist(),
     renderDocuments())].filter(Boolean));
@@ -610,9 +611,9 @@ function renderDeals() {
     const adjSource = (m.unit_composite && (m.unit_composite.api != null || m.unit_composite.visc50 != null))
       ? { ...m.unit_composite, name: `Composite (${m.unit_composite.with_specs})` }
       : (m.delivery_units || []).find((u) => u.api != null || u.visc != null) || null;
-    const sliderBox = (f, label, what) => h('label', {
+    const sliderBox = (f, label, what, hasCalc = true) => h('label', {
       class: 'check-label',
-      title: `${what}. The board shows a tag on the leg, and once it has moved the To Do tab asks for the adjustment to be worked out (Adjustments tab).`,
+      title: `${what}. The board shows a tag on the leg, and once it has moved the To Do tab asks for the adjustment to be worked out${hasCalc ? ' (Adjustments tab)' : ''}.`,
     },
       h('input', { type: 'checkbox', checked: !!d[f], dataset: { key: k(f) }, onchange: (e) => save(`/deals/${d.id}`, { [f]: e.target.checked }) }),
       label);
@@ -660,11 +661,27 @@ function renderDeals() {
           'Platts')),
         field('Notes', textInput(k('notes'), d.notes, saveDeal(d, 'notes')))),
       h('div', { class: 'leg-extra' },
+        d.is_platts_window && d.side === 'SELL' ? h('div', {
+          class: 'f',
+          title: 'Platts specification profile checked against outbound shore tank and loaded barge/vessel COAs',
+        },
+          h('label', {}, 'Platts spec'),
+          (() => {
+            const autoName = d.grade === 'HSFO' ? 'USGC HSFO'
+              : d.grade === 'CUTTERSTOCK' ? 'USGC LCO'
+              : 'USGC 0.5% MF';
+            const specOpts = (meta.platts_specs || []).map((p) => [p.code, `${p.name} (${p.symbols})`]);
+            const sel = h('select', { dataset: { key: k('platts_spec') }, class: 'platts-spec-sel' },
+              options(specOpts, d.platts_spec || '', { blank: true, blankLabel: `Auto (${autoName})` }));
+            sel.addEventListener('change', () => save(`/deals/${d.id}`, { platts_spec: sel.value || null }));
+            return sel;
+          })()) : null,
         h('div', { class: 'f' },
           h('label', {}, 'Price adjustment'),
           h('div', { class: 'leg-checks' },
             sliderBox('api_slider', 'API slider', 'This deal has an API (gravity) price adjustment'),
             sliderBox('visc_slider', 'Viscosity slider', 'This deal has a viscosity price adjustment'),
+            sliderBox('flash_slider', 'Flash slider', 'This deal has a flash point price adjustment', false),
             (d.api_slider || d.visc_slider) && adjSource
               ? h('button', {
                   class: 'btn xs',
@@ -780,6 +797,72 @@ function renderDeals() {
         h('button', { class: 'btn xs', onclick: () => add('SELL') }, '+ Sell'),
         h('button', { class: 'btn xs', title: 'Tank-to-tank transfer or other non-commercial leg', onclick: () => add('INTERNAL') }, '+ Internal'))),
     content);
+}
+
+function renderPlattsCheck() {
+  const pc = current?.platts_check;
+  if (!pc || !pc.legs?.length) return null;
+
+  const badgeInfo = {
+    fail: ['danger', '✗ Off-spec'],
+    warn: ['warn', '⚠ Check specs'],
+    ok: ['ok', '✓ Within Platts limits'],
+    pending: ['', 'Waiting on COA'],
+  }[pc.status] || ['', pc.status];
+
+  const statusLabel = {
+    ok: 'OK',
+    warn: 'Near limit',
+    slider: 'Slider',
+    fail: 'OFF-SPEC',
+  };
+
+  const blocks = pc.legs.map((lc) => {
+    const hasShore = lc.rows.some((r) => r.shore_reading != null);
+    const hasLoaded = lc.rows.some((r) => r.loaded_reading != null);
+    const cpTag = lc.counterparty ? ` → ${lc.counterparty}` : '';
+    const srcText = [
+      lc.shore_label ? `Shore: ${lc.shore_label}` : null,
+      lc.loaded_label ? `Loaded: ${lc.loaded_label}` : null,
+    ].filter(Boolean).join(' · ');
+
+    return h('div', { class: 'platts-card-block' },
+      h('div', { class: 'platts-card-head' },
+        h('div', {},
+          h('div', { class: 'platts-card-title' }, `${lc.profile_name} (${lc.profile_symbols})${cpTag}`),
+          h('div', { class: 'platts-card-basis' }, srcText || lc.profile_basis)),
+        lc.is_override ? h('span', { class: 'pill', title: 'Explicit Platts assessment selected on deal leg' }, 'Override') : null),
+      lc.alerts?.length
+        ? h('div', { class: 'platts-alerts' }, lc.alerts.map((a) => h('div', { class: `platts-alert ${a.severity}` }, a.text)))
+        : null,
+      lc.rows.length
+        ? h('table', { class: 'sub platts-table' },
+            h('thead', {}, h('tr', {},
+              h('th', {}, 'Parameter'),
+              h('th', {}, 'Platts limit'),
+              hasShore ? h('th', { title: lc.shore_label || 'Outbound shore tank / blend COA' }, 'Shore / Blend') : null,
+              hasLoaded ? h('th', { title: lc.loaded_label || 'Loaded vessel / barge COA' }, 'Barge / Vessel') : null,
+              h('th', {}, 'Status'))),
+            h('tbody', {}, lc.rows.map((r) => h('tr', {
+              class: r.status === 'fail' ? 'row-fail' : r.status === 'warn' ? 'row-warn' : '',
+              title: r.note || null,
+            },
+              h('td', {}, r.label),
+              h('td', { class: 'muted' }, r.limit),
+              hasShore ? h('td', { class: 'val' }, r.shore_reading || '—') : null,
+              hasLoaded ? h('td', { class: 'val' }, r.loaded_reading || '—') : null,
+              h('td', {}, h('span', { class: `platts-st ${r.status}`, title: r.note || null }, statusLabel[r.status] || r.status))))))
+        : (!lc.alerts?.length
+            ? h('div', { class: 'muted small' }, 'Assign an outbound shore tank with a filed COA (or add a barge/vessel COA) to verify Platts specs.')
+            : null));
+  });
+
+  return h('div', { class: 'section' },
+    h('header', {},
+      'Platts spec check',
+      h('div', { class: 'right' },
+        h('span', { class: `pill ${badgeInfo[0]}` }, badgeInfo[1]))),
+    h('div', { class: 'content' }, blocks));
 }
 
 function renderTankLegs() {

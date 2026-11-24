@@ -322,8 +322,8 @@ class ListsUpgradeTest(TempHome):
 
     @staticmethod
     def with_new_columns(rows):
-        """What `everything` gives once deal_legs has the columns it gained since: API, sliders, and quota month."""
-        return {**rows, "deal_legs": [r + (None, 0, 0, None) for r in rows["deal_legs"]]}
+        """What `everything` gives once deal_legs has the columns it gained since: API, sliders, quota month, flash slider, platts_spec."""
+        return {**rows, "deal_legs": [r + (None, 0, 0, None, 0, None) for r in rows["deal_legs"]]}
 
     def test_upgrade_keeps_every_row_and_what_points_at_it(self):
         path = self.make_schema_6("schema6.db")

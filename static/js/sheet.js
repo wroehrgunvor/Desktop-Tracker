@@ -101,21 +101,77 @@ const tankEdge = (i, n) => `${i === 0 ? 'tank-first' : ''} ${i === n - 1 ? 'tank
 function dealText(m, between = '  /  ') {
   return m.deals.map((d) => [d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side), d.counterparty,
     fmtQty(d.contract_qty, d.contract_unit), d.grade, d.incoterm, d.trade_number,
-    d.api_slider && '· API slider', d.visc_slider && '· viscosity slider'].filter(Boolean).join(' ')).join(between);
+    d.is_platts_window && '· Platts',
+    d.api_slider && '· API slider', d.visc_slider && '· viscosity slider', d.flash_slider && '· flash point slider'].filter(Boolean).join(' ')).join(between);
+}
+
+const legWord = (d) => [d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side), d.counterparty].filter(Boolean).join(' ');
+
+function sliderWords(d) {
+  const names = [d.api_slider && 'API', d.visc_slider && 'viscosity', d.flash_slider && 'flash point'].filter(Boolean);
+  if (!names.length) return '';
+  return names.length === 1 ? `${names[0]} slider`
+    : `${names.slice(0, -1).join(', ')} & ${names[names.length - 1]} sliders`;
+}
+
+/** Readable summary of deal indicators on a movement (for hover text and the status bar). */
+function moveIndicatorText(m) {
+  const multi = m.deals.length > 1;
+  const platts = m.deals.filter((d) => d.is_platts_window);
+  const sliders = m.deals.filter((d) => d.api_slider || d.visc_slider || d.flash_slider);
+  const parts = [];
+  if (platts.length) {
+    parts.push(multi ? `Platts deal (${platts.map(legWord).join(', ')})` : 'Platts deal');
+  }
+  if (sliders.length) {
+    if (multi) {
+      parts.push(sliders.map((d) => `${sliderWords(d)} (${legWord(d)})`).join(', '));
+    } else {
+      const w = sliderWords(sliders[0]);
+      parts.push(w.charAt(0).toUpperCase() + w.slice(1));
+    }
+  }
+  return parts.join(' · ');
+}
+
+/** Compact deal indicators pinned to the far right of the Movement column: Platts and A/V/F price sliders. */
+function moveIndicators(m) {
+  const multi = m.deals.length > 1;
+  const platts = m.deals.filter((d) => d.is_platts_window);
+  const sliders = m.deals.filter((d) => d.api_slider || d.visc_slider || d.flash_slider);
+  if (!platts.length && !sliders.length) return null;
+  const tags = [];
+  if (platts.length) {
+    const who = multi ? ` (${platts.map(legWord).join(', ')})` : '';
+    const ps = m.platts_status;
+    const isOffSpec = ps?.status === 'fail';
+    const toneCls = isOffSpec ? ' fail' : '';
+    const label = isOffSpec ? 'Platts !' : 'Platts';
+    const baseTip = `Platts window deal${who}: loadport sales need terminal nomination 72 h before laycan`;
+    const tip = ps?.tooltip ? `${baseTip}\n\n${ps.tooltip}` : baseTip;
+    tags.push(h('span', {
+      class: `ind-tag platts-tag${toneCls}`,
+      title: tip,
+    }, label));
+  }
+  if (sliders.length) {
+    const letters = [
+      sliders.some((d) => d.api_slider) && 'A',
+      sliders.some((d) => d.visc_slider) && 'V',
+      sliders.some((d) => d.flash_slider) && 'F',
+    ].filter(Boolean);
+    const tip = multi
+      ? `${sliders.map((d) => `${legWord(d)}: ${sliderWords(d)}`).join('\n')}\nPrice adjustment to work out once moved`
+      : `${sliderWords(sliders[0]).replace(/^./, (c) => c.toUpperCase())}: this deal has a price adjustment to work out once it has moved`;
+    tags.push(h('span', { class: 'ind-tag adj-tag', title: tip }, letters.join('+')));
+  }
+  return h('span', { class: 'move-inds' }, tags);
 }
 
 // Every deal leg gets its own line: side, incoterm, counterparty, then the quantity and the grade's colour in
 // columns of their own at the right, so a buy can be checked against its sell at a glance. The server lists
 // buys before sells unless the legs were dragged into another order (wireReorder in initSheet).
 // The grade's name is in the tooltip and in the line under the grid.
-/** A small tag on a leg whose deal has a price slider: A (API), V (viscosity) or A+V. The column is narrow, so letters. */
-function adjTag(d) {
-  if (!d.api_slider && !d.visc_slider) return null;
-  const names = [d.api_slider && 'API slider', d.visc_slider && 'Viscosity slider'].filter(Boolean);
-  return h('span', { class: 'adj-tag', title: `${names.join(' and ')}: this deal has a price adjustment to work out once it has moved` },
-    [d.api_slider && 'A', d.visc_slider && 'V'].filter(Boolean).join('+'));
-}
-
 function dealCell(col, m) {
   if (!m.deals.length) return cell(col, 'deal', ph('add deal'));
   const multi = m.deals.length > 1;
@@ -126,13 +182,10 @@ function dealCell(col, m) {
       title: incotermTip(d.incoterm) || null,
     }, d.incoterm || ''),
     h('span', { class: 'cp' }, d.counterparty || (d.side === 'INTERNAL' ? 'Internal' : '—')),
-    adjTag(d),
     h('span', { class: 'qty' }, d.contract_qty != null ? fmtQty(d.contract_qty, d.contract_unit) : ''),
     h('span', { class: d.grade ? `gdot grade-word grade-word-${slug(d.grade)}` : 'gdot' }))),
   dealText(m, '\n') + (multi ? '\nDrag a line up or down to change the order' : ''));
 }
-
-const legWord = (d) => [d.side === 'INTERNAL' ? 'Internal' : sentenceCase(d.side), d.counterparty].filter(Boolean).join(' ');
 
 /** Until a movement has its linkage number, the Linkage cell shows its deal legs' trade numbers in grey, shortened
  *  to the part the desk goes by: one per leg, in line with the leg in the Deal cell. The full numbers are in the
@@ -155,6 +208,7 @@ function flagText(w) {
     const hit = /,\s*([\d,]+)\s+(over|under)/i.exec(w.detail || '');
     if (tank && hit) return hit[2].toLowerCase() === 'over' ? `${tank} +${hit[1]} over` : `${tank} −${hit[1]} low`;
   }
+  if (w.code === 'platts_spec') return w.short || 'Platts spec';
   if (w.code === 'unbalanced') return `≠ ${fmtNum(w.gap_bbl)}`; // how many barrels apart the two sides are
   if (w.code === 'unallocated') return 'No tank';
   if (w.code === 'paperwork') { // the column is headed "To do", so the chip only names what is missing
@@ -205,11 +259,18 @@ function moveRow(m, today) {
       // Whole cells are filled, as in the sheet: one colour family per column.
       case 'movement_type': // "Transfer" fits the column
         return cell(col, `fill ${type}`, m.movement_type === 'TANK TRANSFER' ? 'Transfer' : sentenceCase(m.movement_type), sentenceCase(m.movement_type));
-      case 'description':
-        // a description typed on several lines (Alt Enter) shows them one above the other, like the deal legs
+      case 'description': {
+        // a description typed on several lines (Alt Enter) shows them one above the other, like the deal legs;
+        // deal indicators (Platts, A/V/F sliders) sit pinned to the far right edge of the Movement column.
+        const inds = moveIndicators(m);
+        const textNode = lines.length > 1
+          ? h('div', { class: 'desc-lines' }, lines.map((s) => h('div', { class: 't' }, s)))
+          : h('span', { class: 't' }, lines[0] || ph('describe the movement'));
+        const indTip = moveIndicatorText(m);
         return cell(col, `desc ${lines.length > 1 ? 'multi' : ''}`,
-          lines.length > 1 ? lines.map((s) => h('div', { class: 't' }, s)) : h('span', { class: 't' }, lines[0] || ph('describe the movement')),
-          [lines.join('\n'), m.window_start ? `Window ${fmtWindow(m.window_start, m.window_end)}` : null].filter(Boolean).join('\n'));
+          inds ? [textNode, inds] : textNode,
+          [lines.join('\n'), m.window_start ? `Window ${fmtWindow(m.window_start, m.window_end)}` : null, indTip].filter(Boolean).join('\n'));
+      }
       case 'deal': return dealCell(col, m);
       // the sheet colours the transport cell by movement type; yellow still wins while it is to be filled in
       case 'transport': return cell(col, open.transport ? 'todo' : type, m.transport || ph('TBN'), m.transport);
@@ -317,6 +378,11 @@ function barValue(m, col) {
       : `planned ${fmtSigned(l.planned_bbl, 2)}`)).join(' + ');
   }
   if (col.key === 'deal') return dealText(m) || 'no deal legs yet — Enter opens the movement to add them';
+  if (col.key === 'description') {
+    const desc = (m.description || '').replace(/\n/g, ' ⏎ ') || 'empty';
+    const inds = moveIndicatorText(m);
+    return inds ? `${desc}  ·  ${inds}` : desc;
+  }
   if (col.key === 'flags') return m.warnings.map((w) => w.detail).join(' · ') || 'nothing to do';
   if (col.key === 'move_date') return fmtDay(m.move_date);
   if (col.key === 'linkage' && !linkageList(m.linkage).length) { // no linkage yet: the trade numbers, in full

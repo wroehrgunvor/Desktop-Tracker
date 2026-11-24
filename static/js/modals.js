@@ -131,7 +131,7 @@ export function helpModal() {
         h('h4', {}, 'Adjustments'),
         h('div', { class: 'help-text' }, 'The ', h('b', {}, 'Adjustments'), ' tab converts between barrels and metric tons at any API gravity, and works out an API adjustment ',
           '(price × actual SG ÷ contract SG) or a viscosity adjustment (a slider in $/bbl per cSt on average + premium). It is a calculator: nothing typed there is saved. ',
-          'Tick ', h('b', {}, 'API slider'), ' or ', h('b', {}, 'Viscosity slider'), ' on a deal leg to tag it on the board (a purple A, V or A+V beside the quantity); once it has moved, To Do asks for the adjustment to be worked out.')),
+          'Tick ', h('b', {}, 'Platts'), ', ', h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on a deal leg to show an indicator on the right side of the Movement column (', h('b', {}, 'Platts'), ' and purple ', h('b', {}, 'A'), ', ', h('b', {}, 'V'), ', ', h('b', {}, 'F'), ' or combinations); once moved, To Do asks for any slider adjustment to be worked out.')),
       h('div', {},
         h('h4', {}, 'Keys in the schedule'),
         key('↑ ↓ ← →', 'Move the cell cursor'),
