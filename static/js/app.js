@@ -1,4 +1,5 @@
-import { get, post, upload } from './api.js';
+import { get, post, upload, CLIENT } from './api.js';
+import { initBus, onBus } from './bus.js';
 import { state, loadMeta, refreshBoard, on } from './state.js';
 import { toast, isTyping, fmtDateTime } from './util.js';
 import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate, addMovement } from './board.js';
@@ -10,10 +11,11 @@ import { initTodo, showTodo } from './todo.js';
 import { initTerms, showTerms, focusTerm } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker } from './coas.js';
 import { initAdjust, applyToAdjust } from './adjust.js';
+import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout } from './charybdis.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust'];
+const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust', 'charybdis'];
 
 function setView(view) {
   state.view = view;
@@ -26,6 +28,7 @@ function setView(view) {
   if (view === 'todo') showTodo();
   if (view === 'terms') showTerms();
   if (view === 'coas') showCoas();
+  if (view === 'charybdis') showCharybdis();
 }
 
 // ---------------------------------------------------------------- backup status (the button that also backs up)
@@ -134,13 +137,15 @@ function onKey(e) {
   const onButton = (e.key === 'Enter' || e.key === ' ') && e.target.closest?.('button, a, summary');
   if (state.view === 'board' && !onButton && boardKey(e)) { e.preventDefault(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === '?') { e.preventDefault(); helpModal(); return; }
+  if (isCharybdisPopout()) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('todo');
   if (e.key === '4') return setView('terms');
   if (e.key === '5') return setView('coas');
   if (e.key === '6') return setView('adjust');
-  if (e.key === '?') { e.preventDefault(); helpModal(); return; }
+  if (e.key === '7') return setView('charybdis');
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
     if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
@@ -158,6 +163,10 @@ async function boot() {
     document.body.innerHTML = `<div class="empty">Cannot reach the HELM server: ${err.message}</div>`;
     return;
   }
+  const popout = isCharybdisPopout();
+  if (popout) document.body.classList.add('charybdis-popout');
+  initBus(CLIENT, popout ? 'charybdis' : 'main');
+
   initBoard();
   initDrawer();
   initProjection();
@@ -165,6 +174,27 @@ async function boot() {
   initTerms();
   initCoas();
   initAdjust();
+  initCharybdis();
+
+  onBus('mutated', ({ path }) => {
+    if (path?.startsWith('/tanks') || path?.startsWith('/lists')) loadMeta().catch(() => {});
+    if (!document.querySelector('.cell-editing')) refreshBoard().catch(() => {});
+  });
+  onBus('open-movement-main', ({ movementId }) => {
+    if (!popout && movementId) {
+      window.focus();
+      setView('board');
+      showOnBoard(movementId);
+      openDrawer(movementId);
+    }
+  });
+  onBus('open-adjust-main', (payload) => {
+    if (!popout && payload) {
+      window.focus();
+      setView('adjust');
+      applyToAdjust(payload);
+    }
+  });
 
   document.getElementById('tabs').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');
@@ -178,12 +208,16 @@ async function boot() {
   const picker = document.getElementById('read-files');
   document.getElementById('btn-read').onclick = () => picker.click();
   picker.onchange = () => { const files = [...picker.files]; picker.value = ''; if (files.length) readFiles(files); };
-  wireAreaDrop(document.querySelector('main'), readFiles);
+  wireAreaDrop(document.querySelector('main'), (files) => {
+    if (state.view === 'charybdis') return; // Charybdis handles its own spot COA drops
+    readFiles(files);
+  });
   document.addEventListener('keydown', onKey);
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
   document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
   document.addEventListener('open-adjust', (e) => { setView('adjust'); applyToAdjust(e.detail); });
   document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });
+  document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, setView));
   document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
   // Dropping a file outside a dropzone must not navigate the app window away.
   window.addEventListener('dragover', (e) => e.preventDefault());
@@ -192,6 +226,8 @@ async function boot() {
   on('board', (b) => {
     const c = document.getElementById('unassigned-count');
     c.textContent = b.unassigned_docs ? String(b.unassigned_docs) : '';
+    const bc = document.getElementById('charybdis-count');
+    if (bc) bc.textContent = b.potential_blends_count ? String(b.potential_blends_count) : '';
     refreshBackup();
   });
 
@@ -203,7 +239,8 @@ async function boot() {
     if (performance.now() - bootedAt < 4000 && state.view === 'board' && !isDrawerOpen()) scrollToToday();
   });
   const deep = location.hash.slice(1);
-  if (VIEWS.includes(deep)) setView(deep);
+  if (popout) setView('charybdis');
+  else if (VIEWS.includes(deep)) setView(deep);
   else if (/^m\d+$/.test(deep)) { const id = Number(deep.slice(1)); showOnBoard(id); openDrawer(id); }
   else if (/^read\d+$/.test(deep)) readDocument(Number(deep.slice(4)));
   else if (deep === 'help') helpModal();
@@ -211,9 +248,13 @@ async function boot() {
   setInterval(refreshBackup, 5000);
   startLive(); // while HELM is shared: the other person's changes, and who is online
   if (!isRemote()) {
-    // Tells the launcher this PC's window is still open.
-    setInterval(() => post('/heartbeat').catch(() => {}), 15000);
-    post('/heartbeat').catch(() => {});
+    // Tells the launcher this PC's window is still open (and whether a detached pop-out is live).
+    const hbPath = popout ? '/heartbeat?popout=1' : '/heartbeat';
+    setInterval(() => post(hbPath).catch(() => {}), 15000);
+    post(hbPath).catch(() => {});
+    window.addEventListener('pagehide', () => {
+      if (navigator.sendBeacon) navigator.sendBeacon(`/api/heartbeat/bye?client=${encodeURIComponent(CLIENT)}`, CLIENT);
+    });
   }
   setInterval(() => { if (document.visibilityState === 'visible' && !document.querySelector('.modal-backdrop') && !isDrawerOpen()) refreshBoard().catch(() => {}); }, 60000);
 }

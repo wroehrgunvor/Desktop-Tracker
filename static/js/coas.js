@@ -591,7 +591,13 @@ function renderUnitsView() {
   }, options([['BUY', 'Buy'], ['SELL', 'Sell']], filters.side, { blank: true, blankLabel: 'All sides' }));
   const typeSel = h('select', {
     onchange: (e) => { filters.unitType = e.target.value; renderUnitsView(); },
-  }, options([['BARGE', 'Barges'], ['VESSEL', 'Vessels']], filters.unitType, { blank: true, blankLabel: 'All carriers' }));
+  }, options([
+    ['BARGE', 'Barges'],
+    ['VESSEL', 'Vessels'],
+    ['RAIL', 'Rail'],
+    ['TRUCK', 'Trucks'],
+    ['TRANSFER', 'Transfers'],
+  ], filters.unitType, { blank: true, blankLabel: 'All carriers' }));
   const fromInp = h('input', {
     type: 'date', value: filters.dateFrom, title: 'Sample / delivery date from',
     onchange: (e) => { filters.dateFrom = e.target.value; renderUnitsView(); },
@@ -1198,10 +1204,18 @@ export async function unitCoaDialog({
     }
 
     const byLabel = new Map(catalog.map((c) => [c.label.toLowerCase(), c]));
+    const moveDefaultCarrier = (mt) => {
+      const up = (mt || '').toUpperCase();
+      if (up === 'VESSEL') return 'VESSEL';
+      if (up === 'RAIL') return 'RAIL';
+      if (up === 'TRUCK') return 'TRUCK';
+      if (up === 'TANK TRANSFER') return 'TRANSFER';
+      return 'BARGE';
+    };
     const initCarrier = editingUnit?.unit_type
       || readInfo?.unit_type
       || defaultType
-      || (movement?.movement_type === 'VESSEL' ? 'VESSEL' : 'BARGE');
+      || moveDefaultCarrier(movement?.movement_type);
     const singleCand = !editingUnit && movement && (movement.transport_unit_candidates || []).length === 1
       ? movement.transport_unit_candidates[0]
       : '';
@@ -1236,10 +1250,16 @@ export async function unitCoaDialog({
       },
     });
 
-    const carrierSel = h('select', {}, options([['BARGE', 'Barge'], ['VESSEL', 'Vessel']], initCarrier));
+    const carrierSel = h('select', {}, options([
+      ['BARGE', 'Barge'],
+      ['VESSEL', 'Vessel'],
+      ['RAIL', 'Rail'],
+      ['TRUCK', 'Truck'],
+      ['TRANSFER', 'Tank Transfer'],
+    ], initCarrier));
     const nameInp = h('input', {
       type: 'text', value: initName, maxlength: 80, list: 'unit-coa-names',
-      placeholder: 'e.g. KIRBY 28150 or MT NORD',
+      placeholder: 'e.g. KIRBY 28150, MT NORD, UTLX 640211, or Blend → 100-16',
       oninput: () => updateRelinkNote(),
     });
     const volInp = h('input', {

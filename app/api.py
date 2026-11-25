@@ -18,17 +18,17 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import coa, config, db, domain, export_xlsx, intake, lists, mailread, platts_specs, sharing, vault
+from . import blending, coa, config, db, domain, export_xlsx, intake, lists, mailread, platts_specs, sharing, vault
 from .backup import BackupEngine
 from .constants import (
-    API_MAX, API_MIN, INCOTERM_INFO, SIDES, STAGES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, linkage_list,
-    parse_term,
+    API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, INCOTERM_INFO, SIDES, STAGES,
+    UNIT_TYPES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, default_unit_type, linkage_list, parse_term,
 )
 
 log = logging.getLogger("tracker.api")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 NO_DIRTY_PREFIXES = ("/api/backup", "/api/export", "/api/heartbeat", "/api/settings",
-                     "/api/documents/auto-match", "/api/session", "/api/host/")
+                     "/api/documents/auto-match", "/api/session", "/api/host/", "/api/charybdis/calc/")
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 engine = BackupEngine(exporter=lambda: export_xlsx.write_snapshot())
@@ -48,6 +48,7 @@ async def lifespan(app: FastAPI):
     with db.session() as conn:
         db.init_db(conn)
     app.state.last_heartbeat = time.monotonic()
+    app.state.live_windows = {}
     if not os.environ.get("FOT_NO_AUTO_BACKUP"):
         engine.start()
     yield
@@ -83,6 +84,8 @@ def _change_kind(method: str, path: str) -> str:
         return "delete"
     if path.startswith(("/api/tanks/", "/api/lists/")):
         return "tanks"  # other windows reload the tanks and the drop-down lists as well as the schedule
+    if path.startswith("/api/blends"):
+        return "blend"
     return "update"
 
 
@@ -221,7 +224,7 @@ FIELDS = {
     },
     "delivery_units": {
         "movement_id": ("int", None, False),
-        "unit_type": _enum(("VESSEL", "BARGE"), False),
+        "unit_type": _enum(UNIT_TYPES, False),
         "name": ("text", None, False),
         "volume_bbl": ("float", None, True),
         "sample_date": ("date", None, True),
@@ -401,8 +404,36 @@ def health():
 
 
 @app.post("/api/heartbeat")
-def heartbeat(request: Request):
-    request.app.state.last_heartbeat = time.monotonic()
+def heartbeat(request: Request, popout: int = 0):
+    now = time.monotonic()
+    request.app.state.last_heartbeat = now
+    cid = request.headers.get("x-fot-client", "")[:40] or request.query_params.get("client", "")[:40]
+    if cid:
+        wins = getattr(request.app.state, "live_windows", None)
+        if wins is None:
+            wins = {}
+            request.app.state.live_windows = wins
+        wins[cid] = {"ts": now, "popout": bool(popout)}
+        stale = [
+            k for k, v in wins.items()
+            if now - (v["ts"] if isinstance(v, dict) else float(v)) > 60
+        ]
+        for k in stale:
+            wins.pop(k, None)
+    return {"ok": True}
+
+
+@app.post("/api/heartbeat/bye")
+async def heartbeat_bye(request: Request):
+    cid = request.query_params.get("client", "")[:40]
+    if not cid:
+        try:
+            cid = (await request.body()).decode("utf-8", errors="ignore").strip()[:40]
+        except Exception:
+            cid = ""
+    wins = getattr(request.app.state, "live_windows", None)
+    if cid and isinstance(wins, dict):
+        wins.pop(cid, None)
     return {"ok": True}
 
 
@@ -479,9 +510,12 @@ def meta():
     merged = {name: list(spec[1]) + added[name] for name, spec in lists.LISTS.items()}
     return {
         "today": today().isoformat(),
-        "stages": STAGES, "sides": SIDES, "units": UNITS, **merged, "added": added, "tanks": tanks,
+        "stages": STAGES, "sides": SIDES, "units": UNITS, "unit_types": UNIT_TYPES,
+        **merged, "added": added, "tanks": tanks,
         "incoterm_info": INCOTERM_INFO,
         "platts_specs": platts_specs.PLATTS_PROFILE_META,
+        "blend_profiles": blending.BLEND_PROFILE_META,
+        "blend_custom_catalog": blending.CUSTOM_RULE_CATALOG,
         "default_bbl_per_unit": {
             u: {g: default_bbl_per_unit(u, g) for g in merged["grades"]} for u in UNITS
         },
@@ -567,6 +601,12 @@ def board():
     t = today()
     with db.session() as conn:
         ds = domain.load(conn)
+        try:
+            pot_blends_count = conn.execute(
+                "SELECT COUNT(*) FROM blends WHERE status IN ('potential', 'template')"
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            pot_blends_count = 0
     warnings, proj = domain.analyze(ds, t, config.load_settings())
     # End-of-day tank balances for every day shown on the board (the Excel T:Y running balance).
     eod = {}
@@ -589,7 +629,7 @@ def board():
         *(
             n
             for m in ds.movements.values()
-            if m["movement_type"] in ("VESSEL", "BARGE") and m.get("transport")
+            if m["movement_type"] in ("VESSEL", "BARGE", "RAIL", "TRUCK") and m.get("transport")
             for n in coa.split_transport_names(m["transport"])
         ),
     }, key=str.lower)
@@ -599,6 +639,7 @@ def board():
         "tanks": domain.tank_strip(ds, proj, t),
         "eod": eod,
         "unassigned_docs": len(ds.unassigned_docs),
+        "potential_blends_count": pot_blends_count,
         "counterparties": counterparties,
         "unit_names": unit_names,
         "term_stems": sorted({
@@ -2453,8 +2494,8 @@ def read_delivery_unit_coa(document_id: int, movement_id: int | None = None):
         cands = coa.split_transport_names(move_info.get("transport"))
         if len(cands) == 1:
             proposed["unit_name"] = cands[0]
-    if move_info and move_info["movement_type"] in ("VESSEL", "BARGE") and not proposed.get("unit_name"):
-        proposed["unit_type"] = move_info["movement_type"]
+    if move_info and not proposed.get("unit_name"):
+        proposed["unit_type"] = default_unit_type(move_info["movement_type"])
     return {
         "document": {k: doc[k] for k in ("id", "filename", "doc_type", "movement_id")},
         "movement_id": eff_mid,
@@ -2481,7 +2522,7 @@ def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
     with db.session() as conn:
         with _writing(conn):
             m = _movement_or_404(conn, movement_id)
-            payload.setdefault("unit_type", "VESSEL" if m["movement_type"] == "VESSEL" else "BARGE")
+            payload.setdefault("unit_type", default_unit_type(m["movement_type"]))
             if multi_names and isinstance(multi_names, list):
                 clean_list = [" ".join(str(x).split())[:80] for x in multi_names if str(x or "").strip()]
             else:
@@ -2580,7 +2621,7 @@ def seed_units_from_transport(movement_id: int):
             total_bbl = tank_bbl if tank_bbl > 0 else (max(deal_bbls) if deal_bbls else None)
             per_unit_bbl = round(total_bbl / len(to_add), 2) if (not existing and total_bbl and len(to_add) >= 1) else None
 
-            default_type = "VESSEL" if m["movement_type"] == "VESSEL" else "BARGE"
+            default_type = default_unit_type(m["movement_type"])
             next_order = conn.execute(
                 "SELECT COALESCE(MAX(sort_order), 0) FROM delivery_units WHERE movement_id = ?",
                 (movement_id,),
@@ -3000,6 +3041,1265 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
                 _touch(conn, mid)
         return {"movement_id": movement_id, "move_code": movement["move_code"], "created": p.mode == "new",
                 "applied": applied, "filed": bool(filing), "movement": movement_detail(conn, movement_id)}
+
+
+# --------------------------------------------------------------------------- Charybdis blending & potential blends
+
+_SHORTHAND_ALIASES = {
+    "api": ("api", "API gravity", "°API"),
+    "sg": ("sg", "Specific gravity", ""),
+    "dens": ("density", "Density @ 15°C", "kg/m³"),
+    "density": ("density", "Density @ 15°C", "kg/m³"),
+    "visc": ("visc50", "Viscosity @ 50°C", "cSt"),
+    "visc50": ("visc50", "Viscosity @ 50°C", "cSt"),
+    "visc50c": ("visc50", "Viscosity @ 50°C", "cSt"),
+    "v50": ("visc50", "Viscosity @ 50°C", "cSt"),
+    "visc40": ("visc40", "Viscosity @ 40°C", "cSt"),
+    "visc40c": ("visc40", "Viscosity @ 40°C", "cSt"),
+    "v40": ("visc40", "Viscosity @ 40°C", "cSt"),
+    "visc100": ("visc100", "Viscosity @ 100°C", "cSt"),
+    "visc100c": ("visc100", "Viscosity @ 100°C", "cSt"),
+    "v100": ("visc100", "Viscosity @ 100°C", "cSt"),
+    "s": ("sulfur", "Sulfur", "wt%"),
+    "sulf": ("sulfur", "Sulfur", "wt%"),
+    "sulfur": ("sulfur", "Sulfur", "wt%"),
+    "sulphur": ("sulfur", "Sulfur", "wt%"),
+    "flash": ("flash", "Flash point", "°F"),
+    "fp": ("flash", "Flash point", "°F"),
+    "pour": ("pour", "Pour point", "°F"),
+    "pp": ("pour", "Pour point", "°F"),
+    "cloud": ("cloud", "Cloud point", "°F"),
+    "aniline": ("aniline", "Aniline point", "°F"),
+    "alsi": ("alsi", "Aluminium + silicon", "mg/kg"),
+    "al+si": ("alsi", "Aluminium + silicon", "mg/kg"),
+    "catfines": ("alsi", "Aluminium + silicon", "mg/kg"),
+    "mcr": ("carbon", "Carbon residue", "wt%"),
+    "ccr": ("carbon", "Carbon residue", "wt%"),
+    "carbon": ("carbon", "Carbon residue", "wt%"),
+    "tsp": ("sediment", "Sediment", "wt%"),
+    "sed": ("sediment", "Sediment", "wt%"),
+    "sediment": ("sediment", "Sediment", "wt%"),
+    "water": ("water", "Water", "vol%"),
+    "bsw": ("bsw", "BS&W", "vol%"),
+    "bs&w": ("bsw", "BS&W", "vol%"),
+    "ash": ("ash", "Ash", "wt%"),
+    "v": ("vanadium", "Vanadium", "mg/kg"),
+    "vanadium": ("vanadium", "Vanadium", "mg/kg"),
+    "ni": ("nickel", "Nickel", "mg/kg"),
+    "nickel": ("nickel", "Nickel", "mg/kg"),
+    "na": ("sodium", "Sodium", "mg/kg"),
+    "sodium": ("sodium", "Sodium", "mg/kg"),
+    "fe": ("iron", "Iron", "mg/kg"),
+    "iron": ("iron", "Iron", "mg/kg"),
+    "ca": ("calcium", "Calcium", "mg/kg"),
+    "zn": ("zinc", "Zinc", "mg/kg"),
+    "p": ("phosphorus", "Phosphorus", "mg/kg"),
+    "asph": ("asphaltenes", "Asphaltenes", "wt%"),
+    "asphaltenes": ("asphaltenes", "Asphaltenes", "wt%"),
+    "h2s": ("h2s", "H2S", "mg/kg"),
+    "tan": ("tan", "Acid number", "mg KOH/g"),
+    "ccai": ("ccai", "CCAI", ""),
+}
+
+_SHORTHAND_TOKEN_RE = re.compile(
+    r"^\s*(?P<k>[A-Za-z0-9+&/ °]+?)\s*(?:[:=]\s*|\s+)(?P<v>[<>≤≥]?\s*[+-]?\d+(?:\.\d+)?)\s*(?P<u>°?\s*[CF]|wt%|vol%|ppm|mg/kg|cst|°api|kg/m3)?\s*$",
+    re.I,
+)
+
+
+def _parse_shorthand_specs(text: str) -> list[dict]:
+    """Parse analyst shorthand like 'API 21.4, Visc 50C 4.1, S 0.14, Flash 158F, Pour 15F, Al+Si 8'."""
+    by_key: dict[str, dict] = {}
+    for chunk in re.split(r"[,;\n\r|]+", text or ""):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        m = _SHORTHAND_TOKEN_RE.match(chunk)
+        if not m:
+            continue
+        raw_k = re.sub(r"[\s°@_.\-]+", "", m.group("k").lower())
+        entry = _SHORTHAND_ALIASES.get(raw_k) or _SHORTHAND_ALIASES.get(m.group("k").strip().lower())
+        if not entry:
+            continue
+        key, label, def_unit = entry
+        val = m.group("v").replace(" ", "")
+        raw_u = (m.group("u") or "").strip()
+        unit = def_unit
+        if raw_u:
+            up_u = raw_u.replace("°", "").strip().upper()
+            if up_u in ("C", "F"):
+                unit = f"°{up_u}"
+        by_key[key] = {"key": key, "label": label, "value": val, "unit": unit}
+    return list(by_key.values())
+
+
+def _tank_freshness_on(ds: domain.Dataset, tank_id: str, sample_date: str, target_iso: str, t: date) -> dict:
+    received_bbl = 0.0
+    scheduled_bbl = 0.0
+    moves = []
+    for m in ds.movements.values():
+        if m["is_potential"]:
+            continue
+        d_str = m["move_date"]
+        if not (sample_date < d_str <= target_iso):
+            continue
+        bbl = 0.0
+        for leg in ds.legs.get(m["id"], []):
+            if leg["tank_id"] == tank_id:
+                eff = domain.effective_bbl(leg)
+                if eff > 0:
+                    bbl += eff
+        if bbl > 0:
+            if d_str <= t.isoformat():
+                received_bbl += bbl
+            else:
+                scheduled_bbl += bbl
+            moves.append({"move_code": m["move_code"], "move_date": d_str, "bbl": round(bbl, 1)})
+    return {
+        "total_bbl": round(received_bbl + scheduled_bbl, 1),
+        "received_bbl": round(received_bbl, 1),
+        "scheduled_bbl": round(scheduled_bbl, 1),
+        "moves": moves,
+    }
+
+
+def _tank_context_map(ds: domain.Dataset, target_day: date, t: date) -> dict[str, dict]:
+    proj = domain.project(ds, max(target_day, t), include_potential=True)
+    proj_firm = domain.project(ds, max(target_day, t), include_potential=False)
+    out: dict[str, dict] = {}
+    for tk in ds.tanks:
+        tid = tk["id"]
+        bal = proj.balance(target_day, tid)
+        firm_bal = proj_firm.balance(target_day, tid)
+        coa_row = ds.tank_coas.get(tid)
+        specs = coa_row["specs_list"] if coa_row else []
+        fresh = _tank_freshness_on(ds, tid, coa_row["sample_date"], target_day.isoformat(), t) if coa_row else None
+        props = blending._extract_stream_props(specs) if specs else None
+        api_v, sg_v, _ = coa.api_and_sg(specs) if specs else (None, None, None)
+        by_k = {s.get("key"): s.get("value") for s in specs if isinstance(s, dict)}
+        out[tid] = {
+            **tk,
+            "projected_bbl": round(bal, 1),
+            "firm_bbl": round(firm_bal, 1),
+            "pumpable_bbl": round(max(0.0, bal - tk["min_circ"]), 1),
+            "ullage_bbl": round(max(0.0, tk["gross_safe_fill"] - bal), 1),
+            "limit_state": domain.limit_state(tk, bal),
+            "coa": {
+                "id": coa_row["id"],
+                "document_id": coa_row["document_id"],
+                "sample_date": coa_row["sample_date"],
+                "lab": coa_row.get("lab"),
+                "specs": specs,
+                "api": round(api_v if api_v is not None else props["api"], 2) if props else None,
+                "sg": round(sg_v if sg_v is not None else props["sg"], 4) if props else None,
+                "dens15": round(props["dens15"], 1) if props else None,
+                "visc50": props["visc50"] if props else coa.spec_number(by_k.get("visc50")),
+                "sulfur": coa.spec_number(by_k.get("sulfur")),
+                "flash_f": props["flash_f"] if props else None,
+                "pour_f": props["pour_f"] if props else None,
+                "alsi": coa.metals_breakdown(specs)["alsi_effective"],
+                "freshness": fresh,
+            } if coa_row else None,
+        }
+    return out
+
+
+@app.get("/api/charybdis/context")
+def charybdis_context(on: str | None = None):
+    """Live shore tanks, vessels/barges/rail/trucks, counterparty composites, and movements for Charybdis."""
+    t = today()
+    target_day = domain.parse_date(on) or t
+    with db.session() as conn:
+        ds = domain.load(conn)
+        tank_coas_hist = [
+            {
+                "id": r["id"],
+                "tank_id": r["tank_id"],
+                "sample_date": r["sample_date"],
+                "lab": r["lab"],
+                "filename": r["filename"],
+                "specs": json.loads(r["specs"] or "[]"),
+            }
+            for r in conn.execute(
+                "SELECT c.id, c.tank_id, c.sample_date, c.lab, c.specs, d.filename "
+                "FROM coas c JOIN documents d ON d.id = c.document_id "
+                "ORDER BY c.sample_date DESC, c.id DESC LIMIT 80"
+            )
+        ]
+
+    tanks_map = _tank_context_map(ds, target_day, t)
+    unit_records = export_xlsx.domain_unit_records(ds)
+    unit_records.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
+
+    # Also surface scheduled physical movements (e.g. upcoming RAIL, BARGE, VESSEL, TRUCK) that have no delivery_units yet
+    unit_move_ids = {r["movement_id"] for r in unit_records}
+    ununitized_moves = []
+    for mid, m in sorted(ds.movements.items(), key=lambda kv: (kv[1]["move_date"], kv[0]), reverse=True):
+        if mid in unit_move_ids or m["movement_type"] == "BOOKOUT":
+            continue
+        if m["stage"] == "Actualized" and m["move_date"] < (t - timedelta(days=30)).isoformat():
+            continue
+        m_deals = ds.deals.get(mid, [])
+        m_tlegs = ds.legs.get(mid, [])
+        vol_est = sum(abs(domain.effective_bbl(l)) for l in m_tlegs) or sum(
+            domain.deal_bbl(d) or 0.0 for d in m_deals if d.get("side") != "INTERNAL"
+        )
+        cps = [d["counterparty"] for d in m_deals if d.get("counterparty")]
+        grades = [d["grade"] for d in m_deals if d.get("grade")]
+        sides = [d["side"] for d in m_deals if d.get("side")]
+        ununitized_moves.append({
+            "movement_id": mid,
+            "move_code": m["move_code"],
+            "move_date": m["move_date"],
+            "movement_type": m["movement_type"],
+            "unit_type": default_unit_type(m["movement_type"]),
+            "transport": m.get("transport") or "",
+            "description": m.get("description") or "",
+            "counterparty": " / ".join(dict.fromkeys(cps)),
+            "grade": "/".join(dict.fromkeys(grades)),
+            "side": "/".join(dict.fromkeys(sides)),
+            "is_potential": bool(m["is_potential"]),
+            "volume_bbl": round(vol_est, 1) if vol_est > 0 else None,
+        })
+
+    # Build Counterparty + Grade historical quality composites for TBN parcel planning
+    cp_groups: dict[tuple[str, str], list[dict]] = {}
+    for r in unit_records:
+        if not r.get("specs"):
+            continue
+        cp = (r.get("counterparty") or "").split("/")[0].strip()
+        gr = (r.get("grade") or "").split("/")[0].strip() or "ANY"
+        if cp:
+            cp_groups.setdefault((cp, gr), []).append(r)
+
+    cp_composites = []
+    for (cp, gr), grp in sorted(cp_groups.items(), key=lambda kv: (-len(kv[1]), kv[0][0].lower())):
+        comp_sp = platts_specs._composite_specs_from_units(grp)
+        if not comp_sp:
+            continue
+        summ = coa.composite_summary(grp)
+        cp_composites.append({
+            "key": f"{cp}::{gr}",
+            "counterparty": cp,
+            "grade": None if gr == "ANY" else gr,
+            "count": len(grp),
+            "label": f"{cp}{f' · {gr}' if gr != 'ANY' else ''} (avg of {len(grp)})",
+            "api": summ.get("api"),
+            "visc50": summ.get("visc50"),
+            "sulfur": summ.get("sulfur"),
+            "alsi": summ.get("alsi"),
+            "specs": comp_sp,
+        })
+
+    allocatable = []
+    for mid, m in sorted(ds.movements.items(), key=lambda kv: (kv[1]["move_date"], kv[1].get("sort_order") or 0, kv[0])):
+        if m["stage"] == "Actualized" or m["movement_type"] == "BOOKOUT":
+            continue
+        m_deals = ds.deals.get(mid, [])
+        m_tlegs = ds.legs.get(mid, [])
+        sell_legs = [d for d in m_deals if d["side"] == "SELL"]
+        deal_vol = sum(domain.deal_bbl(d) or 0.0 for d in (sell_legs or m_deals))
+        allocatable.append({
+            "id": mid,
+            "move_code": m["move_code"],
+            "move_date": m["move_date"],
+            "stage": m["stage"],
+            "is_potential": bool(m["is_potential"]),
+            "movement_type": m["movement_type"],
+            "location": m["location"],
+            "transport": m.get("transport"),
+            "description": m.get("description"),
+            "deal_bbl": round(deal_vol, 1) if deal_vol > 0 else None,
+            "deals": [
+                {
+                    "id": d["id"],
+                    "side": d["side"],
+                    "counterparty": d.get("counterparty"),
+                    "grade": d.get("grade"),
+                    "contract_qty": d.get("contract_qty"),
+                    "contract_unit": d.get("contract_unit"),
+                    "is_platts_window": bool(d.get("is_platts_window")),
+                    "platts_spec": d.get("platts_spec"),
+                    "api_slider": bool(d.get("api_slider")),
+                    "visc_slider": bool(d.get("visc_slider")),
+                    "flash_slider": bool(d.get("flash_slider")),
+                }
+                for d in m_deals
+            ],
+            "tank_legs": [
+                {"tank_id": l["tank_id"], "effective_bbl": domain.effective_bbl(l)}
+                for l in m_tlegs
+            ],
+        })
+
+    return {
+        "today": t.isoformat(),
+        "target_date": target_day.isoformat(),
+        "tanks": list(tanks_map.values()),
+        "delivery_units": unit_records[:160],
+        "ununitized_movements": ununitized_moves[:80],
+        "counterparty_composites": cp_composites[:40],
+        "allocatable_movements": allocatable,
+        "tank_coas_history": tank_coas_hist,
+        "profiles": blending.BLEND_PROFILE_META,
+        "custom_catalog": blending.CUSTOM_RULE_CATALOG,
+        "spec_catalog": coa.CATALOG,
+    }
+
+
+@app.get("/api/charybdis/from-movement/{movement_id}")
+def charybdis_from_movement(movement_id: int):
+    """Build an initial Charybdis blend workbench state from an existing scheduled movement."""
+    t = today()
+    with db.session() as conn:
+        _movement_or_404(conn, movement_id)
+        ds = domain.load(conn)
+    m = ds.movements[movement_id]
+    target_day = domain.parse_date(m["move_date"]) or t
+    tanks_map = _tank_context_map(ds, target_day, t)
+    m_deals = ds.deals.get(movement_id, [])
+    m_legs = ds.legs.get(movement_id, [])
+    m_units = ds.units.get(movement_id, [])
+
+    sell_deal = next((d for d in m_deals if d["side"] == "SELL"), None)
+    primary_deal = sell_deal or (m_deals[0] if m_deals else None)
+    profile_code = "USGC_MF_05"
+    if primary_deal:
+        profile_code, _, _ = platts_specs.resolve_profile(primary_deal)
+
+    is_transfer = m["movement_type"] == "TANK TRANSFER"
+    recv_tank_id = None
+    components = []
+
+    if is_transfer:
+        in_legs = [l for l in m_legs if domain.effective_bbl(l) > 0]
+        if in_legs:
+            recv_tank_id = in_legs[0]["tank_id"]
+            rt = tanks_map.get(recv_tank_id)
+            if rt and rt["projected_bbl"] > 0:
+                # Balance before this movement if on same day: approximate with current projected balance minus this leg
+                heel_bbl = max(0.0, rt["projected_bbl"] - domain.effective_bbl(in_legs[0]))
+                if heel_bbl > 0:
+                    components.append({
+                        "source_kind": "HEEL",
+                        "tank_id": recv_tank_id,
+                        "coa_id": rt["coa"]["id"] if rt.get("coa") else None,
+                        "label": f"Tank {recv_tank_id} Heel",
+                        "volume_bbl": round(heel_bbl, 1),
+                        "input_qty": round(heel_bbl, 1),
+                        "input_unit": "BBL",
+                        "is_fixed": True,
+                        "specs": rt["coa"]["specs"] if rt.get("coa") else [],
+                    })
+
+    for leg in m_legs:
+        eff = domain.effective_bbl(leg)
+        if eff < 0:
+            tk = tanks_map.get(leg["tank_id"])
+            components.append({
+                "source_kind": "TANK",
+                "tank_id": leg["tank_id"],
+                "coa_id": tk["coa"]["id"] if (tk and tk.get("coa")) else None,
+                "label": f"Tank {leg['tank_id']}",
+                "volume_bbl": round(abs(eff), 1),
+                "input_qty": round(abs(eff), 1),
+                "input_unit": "BBL",
+                "max_bbl": tk["pumpable_bbl"] if tk else None,
+                "is_fixed": False,
+                "specs": tk["coa"]["specs"] if (tk and tk.get("coa")) else [],
+            })
+
+    for u in m_units:
+        sp = json.loads(u["specs"] or "[]") if isinstance(u.get("specs"), str) else list(u.get("specs") or [])
+        if sp or not components:
+            vol = float(u["volume_bbl"] or 25000.0)
+            components.append({
+                "source_kind": u["unit_type"],
+                "delivery_unit_id": u["id"],
+                "label": u["name"],
+                "volume_bbl": round(vol, 1),
+                "input_qty": round(vol, 1),
+                "input_unit": "BBL",
+                "is_fixed": False,
+                "specs": sp,
+            })
+
+    target_vol = sum(c["volume_bbl"] for c in components)
+    if target_vol <= 0 and primary_deal:
+        target_vol = domain.deal_bbl(primary_deal) or 50000.0
+
+    return {
+        "name": f"{m['move_code']} · {m.get('description') or (primary_deal.get('counterparty') if primary_deal else 'Blend')}",
+        "blend_mode": "in_tank" if is_transfer else "inline_out",
+        "target_date": m["move_date"],
+        "location": m["location"],
+        "target_grade": primary_deal.get("grade") if primary_deal else "LSFO",
+        "spec_profile": profile_code,
+        "receiving_tank_id": recv_tank_id,
+        "include_heel": bool(recv_tank_id),
+        "target_total_bbl": round(target_vol, 1),
+        "movement_id": movement_id,
+        "move_code": m["move_code"],
+        "components": components,
+    }
+
+
+@app.post("/api/charybdis/calc/evaluate")
+def charybdis_evaluate(payload: dict = Body(...)):
+    """Stateless live blend calculation + optional 2-component mixing-ratio sensitivity sweep."""
+    t = today()
+    target_day = domain.parse_date(payload.get("target_date")) or t
+    recv_id = payload.get("receiving_tank_id")
+    recv_tank = None
+    if recv_id:
+        with db.session() as conn:
+            ds = domain.load(conn)
+        recv_tank = _tank_context_map(ds, target_day, t).get(recv_id)
+
+    comps = payload.get("components") or []
+    pred = blending.predict_blend(
+        comps,
+        model_config=payload.get("model_config"),
+        spec_profile=payload.get("spec_profile"),
+        custom_limits=payload.get("custom_limits"),
+        blend_mode=str(payload.get("blend_mode") or "in_tank"),
+        target_total_bbl=payload.get("target_total_bbl"),
+        sell_price_per_bbl=payload.get("sell_price_per_bbl"),
+        receiving_tank=recv_tank,
+        sliders=payload.get("sliders"),
+    )
+    sweep_cfg = payload.get("sweep")
+    sweep = None
+    if len(comps) >= 2:
+        idx_a = int(sweep_cfg.get("comp_a_idx", 0)) if isinstance(sweep_cfg, dict) else 0
+        idx_b = int(sweep_cfg.get("comp_b_idx", 1)) if isinstance(sweep_cfg, dict) else 1
+        if idx_a == idx_b:
+            idx_b = 1 if idx_a == 0 else 0
+        if 0 <= idx_a < len(comps) and 0 <= idx_b < len(comps):
+            sweep = blending.sweep_two_components(
+                comps,
+                comp_a_idx=idx_a,
+                comp_b_idx=idx_b,
+                total_bbl=payload.get("target_total_bbl"),
+                model_config=payload.get("model_config"),
+                spec_profile=payload.get("spec_profile"),
+                custom_limits=payload.get("custom_limits"),
+            )
+    return {**pred, "sweep": sweep}
+
+
+@app.post("/api/charybdis/calc/solve-ratio")
+def charybdis_solve_ratio(payload: dict = Body(...)):
+    """2-stream algebraic target solver (MechCodex / Refutas / OMS index inversion)."""
+    comps = payload.get("components") or []
+    try:
+        res = blending.solve_two_component_target(
+            comps,
+            comp_a_idx=int(payload.get("comp_a_idx", 0)),
+            comp_b_idx=int(payload.get("comp_b_idx", 1)),
+            target_key=str(payload.get("target_key") or "visc50"),
+            target_value=float(payload.get("target_value")),
+            total_bbl=payload.get("target_total_bbl"),
+            model_config=payload.get("model_config"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+    eval_out = charybdis_evaluate({**payload, "components": res["components"]})
+    return {**res, "evaluation_result": eval_out}
+
+
+@app.post("/api/charybdis/calc/optimize")
+def charybdis_optimize(payload: dict = Body(...)):
+    """Multi-stream LP optimizer (min_cost, min_cutter, max_heavy, min_sulfur_giveaway)."""
+    t = today()
+    target_day = domain.parse_date(payload.get("target_date")) or t
+    recv_id = payload.get("receiving_tank_id")
+    recv_tank = None
+    if recv_id:
+        with db.session() as conn:
+            ds = domain.load(conn)
+        recv_tank = _tank_context_map(ds, target_day, t).get(recv_id)
+
+    try:
+        opt = blending.optimize_blend(
+            payload.get("components") or [],
+            objective=str(payload.get("objective") or "min_cost"),
+            target_total_bbl=payload.get("target_total_bbl"),
+            min_total_bbl=payload.get("min_total_bbl"),
+            max_total_bbl=payload.get("max_total_bbl"),
+            whole_railcars=bool(payload.get("whole_railcars", True)),
+            model_config=payload.get("model_config"),
+            spec_profile=payload.get("spec_profile"),
+            custom_limits=payload.get("custom_limits"),
+            receiving_tank=recv_tank,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    new_comps = opt["prediction"]["components"]
+    eval_out = charybdis_evaluate({**payload, "components": new_comps})
+    return {
+        "status": opt["status"],
+        "objective": opt["objective"],
+        "message": opt["message"],
+        "violated_specs": opt["violated_specs"],
+        "binding_specs": opt["binding_specs"],
+        "evaluation_result": eval_out,
+    }
+
+
+@app.post("/api/charybdis/calc/parse-coa")
+async def charybdis_parse_coa(file: UploadFile = File(...)):
+    """Parse an ad-hoc spot offer COA (PDF, .msg, .eml, .xlsx, .txt) into stream specs without filing in vault."""
+    raw_bytes = await file.read()
+    fname = file.filename or "spot_coa.pdf"
+    suffix = Path(fname).suffix or ".pdf"
+    with tempfile.TemporaryDirectory(prefix="charybdis_coa_") as tmpdir:
+        tmp_path = Path(tmpdir) / f"upload{suffix}"
+        tmp_path.write_bytes(raw_bytes)
+        text = ""
+        sent = None
+        sender = ""
+        try:
+            msg = mailread.read(tmp_path)
+            if msg is not None:
+                text = msg.full_text()
+                sent = msg.sent if msg.is_mail else None
+                sender = msg.sender_email or ""
+        except Exception:
+            msg = None
+        if not text:
+            try:
+                text = vault.extract_text(tmp_path)
+            except Exception:
+                text = raw_bytes.decode("utf-8", errors="ignore")
+
+    with db.session() as conn:
+        tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
+    prop = coa.propose_unit(fname, text, tank_ids, today(), sent=sent, sender=sender)
+    specs = prop.get("specs") or []
+    if not specs:
+        specs = _parse_shorthand_specs(text)
+    label = prop.get("unit_name") or (f"Tank {prop['tank_id']}" if prop.get("tank_id") else Path(fname).stem[:40])
+    return {
+        "label": label,
+        "unit_type": prop.get("unit_type") or "ADHOC",
+        "volume_bbl": prop.get("volume_bbl"),
+        "sample_date": prop.get("sample_date"),
+        "lab": prop.get("lab"),
+        "specs": specs,
+    }
+
+
+@app.post("/api/charybdis/calc/parse-text")
+def charybdis_parse_text(payload: dict = Body(...)):
+    """Parse pasted lab text or quick shorthand ('API 21.4, Visc 50C 4.1, S 0.14, Flash 158F') into stream specs."""
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(422, "Paste COA text or shorthand figures first")
+    with db.session() as conn:
+        tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
+    prop = coa.propose_unit("pasted.txt", text, tank_ids, today())
+    by_key = {s["key"]: s for s in (prop.get("specs") or []) if s.get("key")}
+    for sh in _parse_shorthand_specs(text):
+        by_key.setdefault(sh["key"], sh)
+    specs = list(by_key.values())
+    if not specs:
+        raise HTTPException(422, "Could not recognize any COA specs — try e.g. 'API 21.4, Visc 50C 4.1, S 0.14, Flash 158F'")
+    return {
+        "label": str(payload.get("label") or "").strip() or prop.get("unit_name") or "Spot Parcel",
+        "volume_bbl": prop.get("volume_bbl"),
+        "specs": specs,
+    }
+
+
+# --------------------------------------------------------------------------- Saved Blends Library CRUD & Push
+
+def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> tuple[dict, list[dict]]:
+    cur = dict(existing or {})
+    name = " ".join(str(payload.get("name", cur.get("name") or "")).split())[:100]
+    if not name:
+        raise HTTPException(422, "Enter a name for this blend")
+
+    status = str(payload.get("status", cur.get("status") or "potential")).strip().lower()
+    if status not in BLEND_STATUSES:
+        raise HTTPException(422, f"Invalid blend status {status!r}")
+
+    blend_mode = str(payload.get("blend_mode", cur.get("blend_mode") or "in_tank")).strip().lower()
+    if blend_mode not in BLEND_MODES:
+        raise HTTPException(422, f"Invalid blend mode {blend_mode!r}")
+
+    raw_date = payload.get("target_date", cur.get("target_date"))
+    target_date = date.fromisoformat(str(raw_date)[:10]).isoformat() if raw_date else today().isoformat()
+
+    location = str(payload.get("location", cur.get("location") or "BOSTCO")).strip().upper() or "BOSTCO"
+    target_grade = str(payload.get("target_grade", cur.get("target_grade") or "")).strip().upper() or None
+
+    spec_profile = str(payload.get("spec_profile", cur.get("spec_profile") or "USGC_MF_05")).strip().upper()
+    if spec_profile not in blending.BLEND_PROFILES:
+        spec_profile = "USGC_MF_05"
+
+    custom_limits = blending.clean_custom_limits(
+        payload["custom_limits"] if "custom_limits" in payload else cur.get("custom_limits")
+    )
+    model_config = blending.clean_model_config(
+        payload["model_config"] if "model_config" in payload else cur.get("model_config")
+    )
+
+    recv_tank = payload.get("receiving_tank_id", cur.get("receiving_tank_id")) or None
+    if recv_tank:
+        _check_tank(conn, recv_tank)
+
+    include_heel = 1 if payload.get("include_heel", cur.get("include_heel", 1)) in (True, 1, "1", "true") else 0
+    pinned = 1 if payload.get("pinned", cur.get("pinned", 0)) in (True, 1, "1", "true") else 0
+
+    def opt_float(key):
+        val = payload[key] if key in payload else cur.get(key)
+        if val in (None, ""):
+            return None
+        return float(str(val).replace(",", ""))
+
+    target_total_bbl = opt_float("target_total_bbl")
+    sell_price = opt_float("sell_price_per_bbl")
+
+    movement_id = payload["movement_id"] if "movement_id" in payload else cur.get("movement_id")
+    if movement_id in ("", None):
+        movement_id = None
+    else:
+        movement_id = int(movement_id)
+        _movement_or_404(conn, movement_id)
+
+    actual_coa_id = payload["actual_coa_id"] if "actual_coa_id" in payload else cur.get("actual_coa_id")
+    actual_coa_id = int(actual_coa_id) if actual_coa_id not in (None, "") else None
+
+    notes = str(payload.get("notes", cur.get("notes") or "")).strip()[:4000] or None
+
+    raw_comps = payload.get("components")
+    cleaned_comps: list[dict] = []
+    if raw_comps is not None:
+        for idx, rc in enumerate(raw_comps):
+            sk = str(rc.get("source_kind") or "TANK").strip().upper()
+            if sk not in BLEND_SOURCE_KINDS:
+                sk = "ADHOC"
+            tid = rc.get("tank_id") or None
+            if tid:
+                _check_tank(conn, tid)
+            uid = int(rc["delivery_unit_id"]) if rc.get("delivery_unit_id") not in (None, "") else None
+            if uid is not None:
+                exists_u = conn.execute("SELECT 1 FROM delivery_units WHERE id = ?", (uid,)).fetchone()
+                if not exists_u:
+                    uid = None
+            coa_id = int(rc["coa_id"]) if rc.get("coa_id") not in (None, "") else None
+            lbl = " ".join(str(rc.get("label") or tid or f"Stream {idx + 1}").split())[:80]
+            i_unit = str(rc.get("input_unit") or "BBL").strip().upper()
+            if i_unit not in BLEND_UNITS:
+                i_unit = "BBL"
+            raw_sp = rc.get("specs") if "specs" in rc else rc.get("specs_snapshot")
+            try:
+                sp_clean = coa.clean_specs(blending._parse_specs_list(raw_sp))
+            except ValueError:
+                sp_clean = blending._parse_specs_list(raw_sp)
+
+            props = blending._extract_stream_props(sp_clean, model_config["censored_mode"])
+            vol_bbl = blending.resolve_component_bbl(rc, props, target_total_bbl)
+            i_qty = float(rc["input_qty"]) if rc.get("input_qty") not in (None, "") else vol_bbl
+
+            cleaned_comps.append({
+                "source_kind": sk,
+                "tank_id": tid,
+                "delivery_unit_id": uid,
+                "coa_id": coa_id,
+                "label": lbl,
+                "volume_bbl": round(vol_bbl, 2),
+                "input_qty": round(i_qty, 3),
+                "input_unit": i_unit,
+                "min_bbl": float(rc["min_bbl"]) if rc.get("min_bbl") not in (None, "") else None,
+                "max_bbl": float(rc["max_bbl"]) if rc.get("max_bbl") not in (None, "") else None,
+                "is_fixed": 1 if rc.get("is_fixed") in (True, 1, "1", "true") else 0,
+                "cost_per_bbl": float(rc["cost_per_bbl"]) if rc.get("cost_per_bbl") not in (None, "") else None,
+                "specs_snapshot": json.dumps(sp_clean, ensure_ascii=False),
+                "sort_order": idx + 1,
+                "_specs_list": sp_clean,
+            })
+
+    # Recompute predicted_specs whenever components or model settings are saved
+    eval_comps = cleaned_comps if raw_comps is not None else [
+        {**dict(r), "specs": json.loads(r["specs_snapshot"] or "[]")}
+        for r in conn.execute("SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (cur["id"],))
+    ]
+    pred = blending.predict_blend(
+        [{**c, "specs": c.get("_specs_list") or c.get("specs") or []} for c in eval_comps],
+        model_config=model_config,
+        spec_profile=spec_profile,
+        custom_limits=custom_limits,
+        blend_mode=blend_mode,
+        target_total_bbl=target_total_bbl,
+        sell_price_per_bbl=sell_price,
+    )
+
+    row_vals = {
+        "name": name,
+        "status": status,
+        "blend_mode": blend_mode,
+        "target_date": target_date,
+        "location": location,
+        "target_grade": target_grade,
+        "spec_profile": spec_profile,
+        "custom_limits": json.dumps(custom_limits, ensure_ascii=False),
+        "model_config": json.dumps(model_config, ensure_ascii=False),
+        "receiving_tank_id": recv_tank,
+        "include_heel": include_heel,
+        "target_total_bbl": target_total_bbl or round(pred["total_bbl"], 2),
+        "sell_price_per_bbl": sell_price,
+        "movement_id": movement_id,
+        "actual_coa_id": actual_coa_id,
+        "predicted_specs": json.dumps(pred["predicted_specs"], ensure_ascii=False),
+        "pinned": pinned,
+        "notes": notes,
+        **_stamp(),
+    }
+    return row_vals, cleaned_comps
+
+
+def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
+    bid = row["id"]
+    comp_rows = [
+        dict(r) for r in conn.execute(
+            "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (bid,)
+        )
+    ]
+    comps_out = []
+    drift_items = []
+    target_iso = row.get("target_date") or t.isoformat()
+
+    for cr in comp_rows:
+        sp = json.loads(cr["specs_snapshot"] or "[]")
+        tid = cr.get("tank_id")
+        drift = None
+        if tid and cr["source_kind"] in ("TANK", "HEEL"):
+            live_coa = ds.tank_coas.get(tid)
+            if live_coa:
+                fresh = _tank_freshness_on(ds, tid, live_coa["sample_date"], target_iso, t)
+                if cr.get("coa_id") and live_coa["id"] != cr["coa_id"]:
+                    drift = f"Tank {tid} has a newer COA ({live_coa['sample_date']})"
+                elif fresh["total_bbl"] > 0:
+                    drift = f"Tank {tid} received +{fresh['total_bbl']:,.0f} bbl since sample {live_coa['sample_date']}"
+                if drift:
+                    drift_items.append({"tank_id": tid, "reason": drift, "latest_coa_id": live_coa["id"]})
+        comps_out.append({
+            **cr,
+            "is_fixed": bool(cr["is_fixed"]),
+            "specs": sp,
+            "drift": drift,
+        })
+
+    model_cfg = blending.clean_model_config(row.get("model_config"))
+    custom_lim = blending.clean_custom_limits(row.get("custom_limits"))
+    recv_id = row.get("receiving_tank_id")
+    recv_tank = _tank_context_map(ds, domain.parse_date(target_iso) or t, t).get(recv_id) if recv_id else None
+
+    pred = blending.predict_blend(
+        comps_out,
+        model_config=model_cfg,
+        spec_profile=row.get("spec_profile"),
+        custom_limits=custom_lim,
+        blend_mode=row.get("blend_mode") or "in_tank",
+        target_total_bbl=row.get("target_total_bbl"),
+        sell_price_per_bbl=row.get("sell_price_per_bbl"),
+        receiving_tank=recv_tank,
+    )
+
+    mv = ds.movements.get(row["movement_id"]) if row.get("movement_id") else None
+    backcast = None
+    if row.get("actual_coa_id"):
+        c_row = conn.execute("SELECT id, tank_id, sample_date, lab, specs FROM coas WHERE id = ?", (row["actual_coa_id"],)).fetchone()
+        if c_row:
+            act_sp = json.loads(c_row["specs"] or "[]")
+            backcast = {
+                "coa_id": c_row["id"],
+                "tank_id": c_row["tank_id"],
+                "sample_date": c_row["sample_date"],
+                "lab": c_row["lab"],
+                "deltas": blending.compute_backcast_deltas(pred["predicted_specs"], act_sp),
+            }
+
+    return {
+        **row,
+        "include_heel": bool(row["include_heel"]),
+        "pinned": bool(row["pinned"]),
+        "custom_limits": custom_lim,
+        "model_config": model_cfg,
+        "predicted_specs": pred["predicted_specs"],
+        "headline": pred["headline"],
+        "evaluation": pred["evaluation"],
+        "economics": pred["economics"],
+        "hydraulics": pred["hydraulics"],
+        "total_bbl": pred["total_bbl"],
+        "total_mt": pred["total_mt"],
+        "profile": pred["profile"],
+        "components": pred["components"],
+        "raw_components": comps_out,
+        "drift_items": drift_items,
+        "has_drift": bool(drift_items),
+        "move_code": mv["move_code"] if mv else None,
+        "move_stage": mv["stage"] if mv else None,
+        "move_is_potential": bool(mv["is_potential"]) if mv else None,
+        "backcast": backcast,
+    }
+
+
+@app.get("/api/blends")
+def list_blends(status: str = ""):
+    t = today()
+    with db.session() as conn:
+        ds = domain.load(conn)
+        sql = "SELECT * FROM blends"
+        params: tuple = ()
+        if status and status in BLEND_STATUSES:
+            sql += " WHERE status = ?"
+            params = (status,)
+        sql += " ORDER BY pinned DESC, updated_at DESC, id DESC"
+        rows = [dict(r) for r in conn.execute(sql, params)]
+        return {"today": t.isoformat(), "blends": [_blend_view(conn, r, ds, t) for r in rows]}
+
+
+@app.get("/api/blends/{blend_id}")
+def get_blend(blend_id: int):
+    t = today()
+    with db.session() as conn:
+        row = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, f"Blend {blend_id} not found")
+        ds = domain.load(conn)
+        return _blend_view(conn, dict(row), ds, t)
+
+
+@app.post("/api/blends")
+def create_blend(payload: dict = Body(...)):
+    t = today()
+    with db.session() as conn:
+        with _writing(conn):
+            vals, comps = _clean_blend_payload(conn, payload)
+            vals["blend_code"] = domain.next_blend_code(conn, vals["target_date"])
+            bid = _insert(conn, "blends", vals)
+            for c in comps:
+                c_row = {k: v for k, v in c.items() if not k.startswith("_")}
+                c_row["blend_id"] = bid
+                _insert(conn, "blend_components", c_row)
+        ds = domain.load(conn)
+        row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (bid,)).fetchone())
+        return _blend_view(conn, row, ds, t)
+
+
+@app.put("/api/blends/{blend_id}")
+def update_blend(blend_id: int, payload: dict = Body(...)):
+    t = today()
+    with db.session() as conn:
+        with _writing(conn):
+            existing = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
+            if not existing:
+                raise HTTPException(404, f"Blend {blend_id} not found")
+            vals, comps = _clean_blend_payload(conn, payload, dict(existing))
+            _update(conn, "blends", blend_id, vals)
+            if "components" in payload:
+                conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (blend_id,))
+                for c in comps:
+                    c_row = {k: v for k, v in c.items() if not k.startswith("_")}
+                    c_row["blend_id"] = blend_id
+                    _insert(conn, "blend_components", c_row)
+        ds = domain.load(conn)
+        row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone())
+        return _blend_view(conn, row, ds, t)
+
+
+@app.post("/api/blends/{blend_id}/duplicate")
+def duplicate_blend(blend_id: int, payload: dict = Body(default={})):
+    t = today()
+    scale_bbl = float(payload["target_total_bbl"]) if payload.get("target_total_bbl") not in (None, "") else None
+    with db.session() as conn:
+        with _writing(conn):
+            src = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
+            if not src:
+                raise HTTPException(404, f"Blend {blend_id} not found")
+            src_d = dict(src)
+            old_comps = [dict(r) for r in conn.execute(
+                "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (blend_id,)
+            )]
+            old_tot = sum(float(c["volume_bbl"] or 0.0) for c in old_comps) or 1.0
+            ratio = (scale_bbl / old_tot) if (scale_bbl and scale_bbl > 0) else 1.0
+
+            new_vals = {
+                k: src_d[k]
+                for k in (
+                    "blend_mode", "target_date", "location", "target_grade", "spec_profile",
+                    "custom_limits", "model_config", "receiving_tank_id", "include_heel",
+                    "sell_price_per_bbl", "predicted_specs", "notes",
+                )
+            }
+            new_vals["name"] = str(payload.get("name") or f"{src_d['name']} (Copy)")[:100]
+            new_vals["status"] = "potential"
+            new_vals["target_total_bbl"] = round(scale_bbl if scale_bbl else (src_d["target_total_bbl"] or old_tot), 2)
+            new_vals["blend_code"] = domain.next_blend_code(conn, new_vals["target_date"] or t.isoformat())
+            new_vals["pinned"] = 0
+            new_vals.update(_stamp())
+            new_id = _insert(conn, "blends", new_vals)
+            for oc in old_comps:
+                nc = {k: oc[k] for k in oc if k not in ("id", "blend_id")}
+                nc["blend_id"] = new_id
+                nc["volume_bbl"] = round(float(oc["volume_bbl"] or 0.0) * ratio, 2)
+                if oc["input_unit"] != "PCT" and oc["input_qty"] is not None:
+                    nc["input_qty"] = round(float(oc["input_qty"]) * ratio, 3)
+                _insert(conn, "blend_components", nc)
+        ds = domain.load(conn)
+        row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (new_id,)).fetchone())
+        return _blend_view(conn, row, ds, t)
+
+
+@app.post("/api/blends/{blend_id}/refresh-live")
+def refresh_blend_live_specs(blend_id: int):
+    """Update a saved blend's component COA snapshots from today's latest shore tank and delivery unit COAs."""
+    t = today()
+    with db.session() as conn:
+        with _writing(conn):
+            row = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, f"Blend {blend_id} not found")
+            ds = domain.load(conn)
+            comps = [dict(r) for r in conn.execute(
+                "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (blend_id,)
+            )]
+            updated_comps = []
+            for c in comps:
+                sp = json.loads(c["specs_snapshot"] or "[]")
+                coa_id = c["coa_id"]
+                if c["tank_id"] and c["source_kind"] in ("TANK", "HEEL") and c["tank_id"] in ds.tank_coas:
+                    live_c = ds.tank_coas[c["tank_id"]]
+                    sp = live_c["specs_list"]
+                    coa_id = live_c["id"]
+                elif c["delivery_unit_id"]:
+                    u_row = conn.execute("SELECT specs FROM delivery_units WHERE id = ?", (c["delivery_unit_id"],)).fetchone()
+                    if u_row:
+                        sp = json.loads(u_row["specs"] or "[]")
+                updated_comps.append({
+                    **c,
+                    "coa_id": coa_id,
+                    "specs": sp,
+                })
+            vals, clean_c = _clean_blend_payload(conn, {"components": updated_comps}, dict(row))
+            _update(conn, "blends", blend_id, vals)
+            conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (blend_id,))
+            for c in clean_c:
+                c_row = {k: v for k, v in c.items() if not k.startswith("_")}
+                c_row["blend_id"] = blend_id
+                _insert(conn, "blend_components", c_row)
+        ds2 = domain.load(conn)
+        out_row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone())
+        return _blend_view(conn, out_row, ds2, t)
+
+
+@app.delete("/api/blends/{blend_id}")
+def delete_blend(blend_id: int):
+    with db.session() as conn:
+        with _writing(conn):
+            cur = conn.execute("DELETE FROM blends WHERE id = ?", (blend_id,))
+            if cur.rowcount == 0:
+                raise HTTPException(404, f"Blend {blend_id} not found")
+    return {"deleted": blend_id}
+
+
+@app.post("/api/charybdis/push")
+def charybdis_push_to_schedule(payload: dict = Body(...)):
+    """Save the blend (if needed) and push its physical tank legs / movement to HELM's main schedule.
+
+    Modes:
+      - 'potential_transfer' / 'firm_transfer': Creates a TANK TRANSFER movement (source tanks -, receiving tank +)
+        and attaches a TRANSFER delivery_unit carrying Charybdis's predicted post-blend specs.
+      - 'potential_outbound' / 'firm_outbound': Creates a BARGE / VESSEL / RAIL / TRUCK outbound movement with
+        SELL (or INTERNAL) deal leg and negative tank_legs for each shore tank stream.
+      - 'allocate_existing': Writes outbound shore-tank draws onto `target_movement_id`.
+      - 'two_step_platts': Schedules a prior-day TANK TRANSFER into `receiving_tank_id`, then allocates a clean
+        single-tank draw onto `target_movement_id` (satisfying Platts USGC 0.5%S Marine Fuel MOC hand-blend rules).
+    """
+    t = today()
+    mode = str(payload.get("push_mode") or "potential_transfer").strip().lower()
+    blend_data = dict(payload.get("blend") or {})
+    blend_id = payload.get("blend_id") or blend_data.get("id")
+
+    with db.session() as conn:
+        with _writing(conn):
+            # 1. Persist or update the blend record first so the schedule row and Charybdis stay linked
+            if blend_id:
+                existing = conn.execute("SELECT * FROM blends WHERE id = ?", (int(blend_id),)).fetchone()
+                if not existing:
+                    raise HTTPException(404, f"Blend {blend_id} not found")
+                vals, comps = _clean_blend_payload(conn, blend_data, dict(existing))
+                bid = int(blend_id)
+                _update(conn, "blends", bid, vals)
+                if "components" in blend_data:
+                    conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (bid,))
+                    for c in comps:
+                        cr = {k: v for k, v in c.items() if not k.startswith("_")}
+                        cr["blend_id"] = bid
+                        _insert(conn, "blend_components", cr)
+            else:
+                vals, comps = _clean_blend_payload(conn, blend_data)
+                vals["blend_code"] = domain.next_blend_code(conn, vals["target_date"])
+                bid = _insert(conn, "blends", vals)
+                for c in comps:
+                    cr = {k: v for k, v in c.items() if not k.startswith("_")}
+                    cr["blend_id"] = bid
+                    _insert(conn, "blend_components", cr)
+
+            b_row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (bid,)).fetchone())
+            c_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (bid,)
+            )]
+            tank_draws: dict[str, float] = {}
+            for cr in c_rows:
+                if cr["source_kind"] == "TANK" and cr["tank_id"] and float(cr["volume_bbl"] or 0.0) > 0:
+                    tank_draws[cr["tank_id"]] = tank_draws.get(cr["tank_id"], 0.0) + float(cr["volume_bbl"])
+
+            move_date = b_row["target_date"] or t.isoformat()
+            loc = b_row["location"] or "BOSTCO"
+            recv_tank = b_row.get("receiving_tank_id")
+            created_mid = None
+            secondary_mid = None
+
+            if mode in ("potential_transfer", "firm_transfer"):
+                if not recv_tank:
+                    raise HTTPException(422, "Choose a Receiving Shore Tank before pushing an In-Tank Transfer")
+                if not tank_draws:
+                    raise HTTPException(422, "Add at least one source Shore Tank stream with positive barrels to transfer")
+                # Exclude self-transfer if user also listed receiving tank as a TANK draw instead of HEEL
+                net_draws = {tid: v for tid, v in tank_draws.items() if tid != recv_tank}
+                if not net_draws:
+                    raise HTTPException(422, "Source tank(s) must differ from the receiving tank")
+                tot_xfer = round(sum(net_draws.values()), 2)
+                is_pot = 1 if mode == "potential_transfer" else 0
+                src_desc = " + ".join(f"{tid} ({v / 1000.0:g}kb)" for tid, v in net_draws.items())
+                mv_vals = clean("movements", {
+                    "move_date": move_date,
+                    "stage": "Booked",
+                    "is_potential": is_pot,
+                    "movement_type": "TANK TRANSFER",
+                    "location": loc,
+                    "description": f"Charybdis blend {b_row['blend_code']}: {src_desc} → {recv_tank}",
+                    "inspector": "N/A",
+                    "notes": f"Created from Charybdis ({b_row['name']})",
+                    "sort_order": _end_of_day(conn, move_date),
+                }, required=("move_date", "movement_type", "location"))
+                mv_vals["move_code"] = domain.next_move_code(conn, move_date)
+                mv_vals["updated_by"] = sharing.caller().name
+                created_mid = _insert(conn, "movements", mv_vals)
+                _insert(conn, "deal_legs", {
+                    "movement_id": created_mid,
+                    "side": "INTERNAL",
+                    "grade": b_row.get("target_grade") or "LSFO",
+                    "incoterm": "N/A",
+                    "contract_qty": round(tot_xfer / 1000.0, 3),
+                    "contract_unit": "KB",
+                    "est_bbl_per_unit": 1000.0,
+                })
+                for tid, v in net_draws.items():
+                    _insert(conn, "tank_legs", {"movement_id": created_mid, "tank_id": tid, "planned_bbl": -round(v, 2)})
+                _insert(conn, "tank_legs", {"movement_id": created_mid, "tank_id": recv_tank, "planned_bbl": tot_xfer})
+                # Attach predicted post-blend specs as a TRANSFER unit object!
+                _insert(conn, "delivery_units", {
+                    "movement_id": created_mid,
+                    "unit_type": "TRANSFER",
+                    "name": f"Blend → {recv_tank} ({b_row['blend_code']})",
+                    "volume_bbl": round(float(b_row["target_total_bbl"] or tot_xfer), 2),
+                    "sample_date": move_date if move_date <= t.isoformat() else None,
+                    "specs": b_row["predicted_specs"],
+                    "notes": f"Predicted blend quality from Charybdis ({b_row['name']})",
+                    "sort_order": 1,
+                    **_stamp(),
+                })
+                _touch(conn, created_mid)
+
+            elif mode in ("potential_outbound", "firm_outbound"):
+                if not tank_draws:
+                    raise HTTPException(422, "Add at least one Shore Tank stream to push an outbound tank draw")
+                is_pot = 1 if mode == "potential_outbound" else 0
+                mtype = str(payload.get("movement_type") or "BARGE").strip().upper()
+                if not lists.allowed("movement_types", mtype):
+                    mtype = "BARGE"
+                cp = str(payload.get("counterparty") or "").strip() or None
+                tot_out = round(sum(tank_draws.values()), 2)
+                mv_vals = clean("movements", {
+                    "move_date": move_date,
+                    "stage": "Booked",
+                    "is_potential": is_pot,
+                    "movement_type": mtype,
+                    "location": loc,
+                    "transport": str(payload.get("transport") or "TBN").strip() or "TBN",
+                    "description": f"{cp + ' · ' if cp else ''}{b_row['name']} ({b_row['blend_code']})",
+                    "sort_order": _end_of_day(conn, move_date),
+                }, required=("move_date", "movement_type", "location"))
+                mv_vals["move_code"] = domain.next_move_code(conn, move_date)
+                mv_vals["updated_by"] = sharing.caller().name
+                created_mid = _insert(conn, "movements", mv_vals)
+                prof_code = b_row.get("spec_profile")
+                in_platts = prof_code in platts_specs.PLATTS_PROFILES
+                _insert(conn, "deal_legs", {
+                    "movement_id": created_mid,
+                    "side": "SELL",
+                    "counterparty": cp,
+                    "grade": b_row.get("target_grade") or "LSFO",
+                    "incoterm": str(payload.get("incoterm") or "FOB").strip().upper(),
+                    "contract_qty": round(tot_out / 1000.0, 3),
+                    "contract_unit": "KB",
+                    "est_bbl_per_unit": 1000.0,
+                    "is_platts_window": 1 if (payload.get("is_platts_window") and in_platts) else 0,
+                    "platts_spec": prof_code if (payload.get("is_platts_window") and in_platts) else None,
+                })
+                for tid, v in tank_draws.items():
+                    _insert(conn, "tank_legs", {"movement_id": created_mid, "tank_id": tid, "planned_bbl": -round(v, 2)})
+                _touch(conn, created_mid)
+
+            elif mode == "allocate_existing":
+                target_mid = int(payload.get("target_movement_id") or 0)
+                _movement_or_404(conn, target_mid)
+                if not tank_draws:
+                    raise HTTPException(422, "Add at least one Shore Tank stream with positive barrels to allocate")
+                # Replace unactualized outbound tank legs on target movement
+                conn.execute(
+                    "DELETE FROM tank_legs WHERE movement_id = ? AND actual_bbl IS NULL AND COALESCE(planned_bbl, 0) <= 0",
+                    (target_mid,),
+                )
+                for tid, v in tank_draws.items():
+                    _insert(conn, "tank_legs", {
+                        "movement_id": target_mid,
+                        "tank_id": tid,
+                        "planned_bbl": -round(v, 2),
+                        "notes": f"Charybdis {b_row['blend_code']}",
+                    })
+                created_mid = target_mid
+                _touch(conn, target_mid)
+
+            elif mode == "two_step_platts":
+                # Step 1: Prior-day TANK TRANSFER into receiving_tank_id; Step 2: Single-tank draw on target (or newly created) outbound move
+                if not recv_tank:
+                    raise HTTPException(422, "Choose a Receiving Tank for the pre-load tank blend")
+                net_draws = {tid: v for tid, v in tank_draws.items() if tid != recv_tank}
+                if not net_draws:
+                    raise HTTPException(422, "Add at least one source tank distinct from the receiving tank")
+                load_vol = round(float(b_row["target_total_bbl"] or sum(net_draws.values())), 2)
+                raw_target = int(payload.get("target_movement_id") or 0)
+                if raw_target > 0:
+                    target_m = _movement_or_404(conn, raw_target)
+                    target_mid = raw_target
+                    out_date = target_m["move_date"]
+                    out_loc = target_m["location"]
+                    out_pot = int(bool(target_m["is_potential"]))
+                    out_code = target_m["move_code"]
+                else:
+                    m_type = str(payload.get("movement_type") or "BARGE").strip().upper()
+                    cp = str(payload.get("counterparty") or "").strip() or None
+                    out_date = move_date
+                    out_loc = loc
+                    out_pot = 1 if payload.get("is_potential", True) else 0
+                    out_vals = clean("movements", {
+                        "move_date": out_date,
+                        "stage": "Booked",
+                        "is_potential": out_pot,
+                        "movement_type": m_type,
+                        "location": out_loc,
+                        "description": str(payload.get("description") or f"{b_row['name']} ({b_row['blend_code']})").strip(),
+                        "transport": str(payload.get("transport") or "").strip() or None,
+                        "notes": b_row.get("notes"),
+                        "sort_order": _end_of_day(conn, out_date),
+                    }, required=("move_date", "movement_type", "location"))
+                    out_vals["move_code"] = domain.next_move_code(conn, out_date)
+                    out_vals["updated_by"] = sharing.caller().name
+                    target_mid = _insert(conn, "movements", out_vals)
+                    out_code = out_vals["move_code"]
+                    prof_code = b_row.get("spec_profile")
+                    in_platts = prof_code in platts_specs.PLATTS_PROFILES
+                    _insert(conn, "deal_legs", {
+                        "movement_id": target_mid,
+                        "side": "SELL",
+                        "counterparty": cp,
+                        "grade": b_row.get("target_grade") or "LSFO",
+                        "incoterm": str(payload.get("incoterm") or "FOB").strip().upper(),
+                        "contract_qty": round(load_vol / 1000.0, 3),
+                        "contract_unit": "KB",
+                        "est_bbl_per_unit": 1000.0,
+                        "is_platts_window": 1 if (payload.get("is_platts_window") and in_platts) else 0,
+                        "platts_spec": prof_code if (payload.get("is_platts_window") and in_platts) else None,
+                    })
+
+                xfer_day = (domain.parse_date(out_date) - timedelta(days=1)).isoformat()
+                tot_xfer = round(sum(net_draws.values()), 2)
+                mv_vals = clean("movements", {
+                    "move_date": xfer_day,
+                    "stage": "Booked",
+                    "is_potential": out_pot,
+                    "movement_type": "TANK TRANSFER",
+                    "location": out_loc,
+                    "description": f"Pre-blend for {out_code} ({b_row['blend_code']}) → {recv_tank}",
+                    "inspector": "N/A",
+                    "notes": "Pre-load in-tank blend to certify shore tank COA (Platts USGC 0.5%S MOC rule)",
+                    "sort_order": _end_of_day(conn, xfer_day),
+                }, required=("move_date", "movement_type", "location"))
+                mv_vals["move_code"] = domain.next_move_code(conn, xfer_day)
+                mv_vals["updated_by"] = sharing.caller().name
+                secondary_mid = _insert(conn, "movements", mv_vals)
+                _insert(conn, "deal_legs", {
+                    "movement_id": secondary_mid,
+                    "side": "INTERNAL",
+                    "grade": b_row.get("target_grade") or "LSFO",
+                    "incoterm": "N/A",
+                    "contract_qty": round(tot_xfer / 1000.0, 3),
+                    "contract_unit": "KB",
+                    "est_bbl_per_unit": 1000.0,
+                })
+                for tid, v in net_draws.items():
+                    _insert(conn, "tank_legs", {"movement_id": secondary_mid, "tank_id": tid, "planned_bbl": -round(v, 2)})
+                _insert(conn, "tank_legs", {"movement_id": secondary_mid, "tank_id": recv_tank, "planned_bbl": tot_xfer})
+                _insert(conn, "delivery_units", {
+                    "movement_id": secondary_mid,
+                    "unit_type": "TRANSFER",
+                    "name": f"{b_row['blend_code']} → {recv_tank}",
+                    "volume_bbl": tot_xfer,
+                    "sample_date": xfer_day,
+                    "lab": "CHARYBDIS PREDICTED",
+                    "specs": b_row["predicted_specs"],
+                    "notes": f"Predicted post-blend specs for {b_row['name']}",
+                    "sort_order": 1,
+                    **_stamp(),
+                })
+                _touch(conn, secondary_mid)
+
+                # Step 2: Single-tank outbound draw on target_mid
+                conn.execute(
+                    "DELETE FROM tank_legs WHERE movement_id = ? AND actual_bbl IS NULL AND COALESCE(planned_bbl, 0) <= 0",
+                    (target_mid,),
+                )
+                _insert(conn, "tank_legs", {
+                    "movement_id": target_mid,
+                    "tank_id": recv_tank,
+                    "planned_bbl": -load_vol,
+                    "notes": f"Single-tank load after {mv_vals['move_code']} ({b_row['blend_code']})",
+                })
+                created_mid = target_mid
+                _touch(conn, target_mid)
+            else:
+                raise HTTPException(422, f"Unknown push_mode {mode!r}")
+
+            _update(conn, "blends", bid, {
+                "movement_id": created_mid,
+                "status": "scheduled" if b_row["status"] == "potential" else b_row["status"],
+                **_stamp(),
+            })
+
+        ds = domain.load(conn)
+        updated_blend = _blend_view(conn, dict(conn.execute("SELECT * FROM blends WHERE id = ?", (bid,)).fetchone()), ds, t)
+        return {
+            "blend": updated_blend,
+            "movement": movement_detail(conn, created_mid),
+            "pre_blend_movement": movement_detail(conn, secondary_mid) if secondary_mid else None,
+        }
 
 
 # --------------------------------------------------------------------------- backup / export / settings

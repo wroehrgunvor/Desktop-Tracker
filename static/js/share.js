@@ -224,6 +224,7 @@ async function tick() {
       else if (theirs.length) {
         // Tank grades or limits were changed in Settings: the tank list itself is out of date too.
         if (theirs.some((c) => c.kind === 'tanks')) await loadMeta().catch(() => {});
+        if (theirs.some((c) => c.kind === 'blend')) emit('blend-change', theirs);
         absorb(theirs);
       }
     }

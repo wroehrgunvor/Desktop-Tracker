@@ -127,7 +127,10 @@ def main() -> int:
     app.state.port = port
     app.state.share_error = share_error
     app.state.stop_requested = False
+    app.state.live_windows = {}
 
+    server_file().parent.mkdir(parents=True, exist_ok=True)
+    server_file().write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0" if hosting else "127.0.0.1", port=port,
                                            log_level="warning", log_config=None, access_log=False,
                                            proxy_headers=False))
@@ -137,15 +140,27 @@ def main() -> int:
     while not server.started:
         if not thread.is_alive() or time.monotonic() > deadline:
             log.error("Server failed to start")
+            server_file().unlink(missing_ok=True)
             return 1
-        time.sleep(0.05)
-    server_file().write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
+        time.sleep(0.02)
     url = f"http://127.0.0.1:{port}/"
     log.info("Tracker serving %s (db %s)%s", url, settings["db_path"],
              f"; shared with other PCs at {sharing.addresses(port)['by_name']}" if hosting else "")
 
     def stopping() -> bool:
         return bool(app.state.stop_requested)
+
+    def active_popout_windows() -> bool:
+        now = time.monotonic()
+        wins = getattr(app.state, "live_windows", None)
+        if not isinstance(wins, dict):
+            return False
+        for k in [
+            cid for cid, entry in wins.items()
+            if now - (entry["ts"] if isinstance(entry, dict) else float(entry)) > HEARTBEAT_GRACE_S
+        ]:
+            wins.pop(k, None)
+        return any(isinstance(v, dict) and v.get("popout") for v in wins.values())
 
     try:
         proc = launch_window(url)
@@ -158,6 +173,10 @@ def main() -> int:
             app.state.last_heartbeat = time.monotonic()
             while time.monotonic() - app.state.last_heartbeat < HEARTBEAT_GRACE_S and not stopping():
                 time.sleep(3)
+        elif not stopping() and active_popout_windows():
+            log.info("Detached Charybdis pop-out window still open; watching window heartbeats")
+            while active_popout_windows() and not stopping():
+                time.sleep(1.5)
         if hosting and not stopping():
             # The other PC may still be working: stay up until "Quit tracker" (Settings) or Windows shuts down.
             log.info("Window closed; still sharing on port %s", port)

@@ -1219,3 +1219,14 @@ def next_move_code(conn, move_date) -> str:
         if tail.isdigit():
             best = max(best, int(tail))
     return f"{prefix}{best + 1:03d}"
+
+
+def next_blend_code(conn, ref_date) -> str:
+    d = parse_date(ref_date) or date.today()
+    prefix = f"BLD-{d:%y%m}-"
+    best = 0
+    for row in conn.execute("SELECT blend_code FROM blends WHERE blend_code LIKE ?", (prefix + "%",)):
+        tail = (row["blend_code"] or "")[len(prefix):]
+        if tail.isdigit():
+            best = max(best, int(tail))
+    return f"{prefix}{best + 1:03d}"

@@ -77,6 +77,11 @@ INCOTERM_INFO = {
     },
 }
 UNITS = ["BBL", "KB", "MT", "CARS"]
+UNIT_TYPES = ["VESSEL", "BARGE", "RAIL", "TRUCK", "TRANSFER"]
+BLEND_STATUSES = ["potential", "template", "scheduled", "executed", "archived"]
+BLEND_MODES = ["in_tank", "inline_out", "floating", "what_if"]
+BLEND_UNITS = ["BBL", "KB", "MT", "CARS", "PCT"]
+BLEND_SOURCE_KINDS = ["TANK", "HEEL", "VESSEL", "BARGE", "RAIL", "TRUCK", "TRANSFER", "COUNTERPARTY_AVG", "ADHOC"]
 FINAL_REPORT = "Final inspection report"
 INSPECTOR_UPDATE = "Inspector update"
 DOC_TYPES = ["Recap", "Nomination/T4", INSPECTOR_UPDATE, FINAL_REPORT, "COA", "NOR/SOF", "BOL", "COQ", "Invoice",
@@ -173,6 +178,20 @@ def contract_bbl(qty, unit, grade=None, factor=None):
 def grade_family(grade):
     """Tank grade bucket a commercial grade is stored in."""
     return "HSFO" if grade == "HSFO" else "LSFO"
+
+
+def default_unit_type(movement_type: str | None) -> str:
+    """Default delivery_units.unit_type for a movement's movement_type."""
+    mt = (movement_type or "").strip().upper()
+    if mt == "VESSEL":
+        return "VESSEL"
+    if mt == "RAIL":
+        return "RAIL"
+    if mt == "TRUCK":
+        return "TRUCK"
+    if mt == "TANK TRANSFER":
+        return "TRANSFER"
+    return "BARGE"
 
 
 def trade_core(trade_number):

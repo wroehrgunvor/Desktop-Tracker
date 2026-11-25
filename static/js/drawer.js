@@ -430,13 +430,28 @@ async function uploadCoaForUnit(m, files, targetUnit = null) {
   }
 }
 
+function defaultCarrierForMove(mtype) {
+  const mt = (mtype || '').toUpperCase();
+  if (mt === 'VESSEL') return 'VESSEL';
+  if (mt === 'RAIL') return 'RAIL';
+  if (mt === 'TRUCK') return 'TRUCK';
+  if (mt === 'TANK TRANSFER') return 'TRANSFER';
+  return 'BARGE';
+}
+
 function renderDeliveryUnits() {
   const m = current;
   const units = m.delivery_units || [];
   const cands = m.transport_unit_candidates || [];
-  const isMarine = m.movement_type === 'VESSEL' || m.movement_type === 'BARGE';
-  const defaultCarrier = m.movement_type === 'VESSEL' ? 'VESSEL' : 'BARGE';
-  const addLabel = defaultCarrier === 'VESSEL' ? '+ Add vessel' : '+ Add barge';
+  const isPhysical = m.movement_type !== 'BOOKOUT';
+  const defaultCarrier = defaultCarrierForMove(m.movement_type);
+  const addLabel = {
+    VESSEL: '+ Add vessel',
+    BARGE: '+ Add barge',
+    RAIL: '+ Add rail cut',
+    TRUCK: '+ Add truck',
+    TRANSFER: '+ Add transfer COA',
+  }[defaultCarrier] || '+ Add unit';
   const primaryCp = (m.deals || []).find((d) => d.counterparty)?.counterparty || '';
 
   const sectionPicker = h('input', {
@@ -544,18 +559,18 @@ function renderDeliveryUnits() {
 
   let emptyEl = null;
   if (!units.length) {
-    if (isMarine) {
+    if (isPhysical) {
       emptyEl = h('div', { class: 'dropzone compact unit-drop-empty', onclick: () => sectionPicker.click() },
         h('span', {},
           h('b', {}, 'Drop a COA / COQ file here'),
-          ` to add a ${defaultCarrier.toLowerCase()} & read its specs — or use `,
+          ` to add a ${defaultCarrier.toLowerCase()} object & read its specs — or use `,
           h('b', {}, addLabel),
           ' above to enter specs manually',
           cands.length ? ` (or seed ${cands.join(' / ')} from Transport)` : '',
           '.'));
       wireDrop(emptyEl, (files) => uploadCoaForUnit(m, files, null));
     } else {
-      emptyEl = h('div', { class: 'muted small' }, 'Add a vessel or barge object above if you need to track parcel COA quality on this movement.');
+      emptyEl = h('div', { class: 'muted small' }, 'Add a carrier / unit object above if you need to track parcel COA quality on this movement.');
     }
   }
 
@@ -570,8 +585,8 @@ function renderDeliveryUnits() {
 
   return h('div', { class: 'section' },
     h('header', {},
-      `Vessels & barges (${units.length})`,
-      units.length ? h('span', { class: 'small muted' }, 'cargo COA specs · synced with Transport') : null,
+      `Carriers & parcel COAs (${units.length})`,
+      units.length ? h('span', { class: 'small muted' }, 'vessel · barge · rail · truck · transfer specs') : null,
       h('div', { class: 'right' },
         cands.length
           ? h('button', {
@@ -588,10 +603,10 @@ function renderDeliveryUnits() {
             }, `${primaryCp} quality log →`)
           : null,
         units.length
-          ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new vessel or barge', onclick: () => sectionPicker.click() }, 'Read COA file…')
+          ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new unit', onclick: () => sectionPicker.click() }, 'Read COA file…')
           : null,
         h('button', {
-          class: `btn xs ${!units.length && !cands.length && isMarine ? 'primary' : ''}`,
+          class: `btn xs ${!units.length && !cands.length && isPhysical ? 'primary' : ''}`,
           onclick: () => openEditor(null, { defaultType: defaultCarrier }),
         }, addLabel))),
     content);
@@ -907,6 +922,11 @@ function renderTankLegs() {
           class: 'btn xs primary', title: 'Adds a planned leg from contract quantity × bbl per unit',
           onclick: () => save(`/movements/${m.id}/provisional-leg`, {}, 'POST'),
         }, `Assign ${fmtSigned(m.provisional.planned_bbl)} to ${m.provisional.tank_id}`) : null,
+        m.movement_type !== 'BOOKOUT' ? h('button', {
+          class: 'btn xs',
+          title: 'Model or optimize tank / barge / rail blending for this movement in Charybdis',
+          onclick: () => document.dispatchEvent(new CustomEvent('open-charybdis', { detail: { kind: 'movement', movementId: m.id } })),
+        }, 'Charybdis blend →') : null,
         h('button', { class: 'btn xs', onclick: () => save(`/movements/${m.id}/tank-legs`, { tank_id: defaultTank }, 'POST') }, '+ Tank leg'))),
     h('div', { class: 'content' },
       m.tank_legs.length

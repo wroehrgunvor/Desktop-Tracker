@@ -125,6 +125,11 @@ function toolbar(t) {
       onclick: () => openTank(x.id),
     }, h('span', { class: `grade-dot grade-${x.grade}` }), x.id, x.worst_breach ? h('span', { class: `breach-dot ${x.worst_breach.kind}` }) : null))),
     h('div', { class: 'spacer' }),
+    h('button', {
+      class: 'btn',
+      title: `Load Tank ${t.id} into Charybdis as a blend source or receiving tank`,
+      onclick: () => document.dispatchEvent(new CustomEvent('open-charybdis', { detail: { kind: 'tank', tankId: t.id } })),
+    }, 'Blend in Charybdis →'),
     h('span', { class: 'bar-label' }, 'Chart'),
     h('div', { class: 'group seg' }, RANGES.map((r) => h('button', {
       class: `toggle-pill ${range === r.key ? 'on' : ''}`,

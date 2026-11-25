@@ -149,7 +149,7 @@ export function helpModal() {
         key('/', 'Search'),
         key('T', 'Jump to today'),
         key('A', 'Show only movements that need action'),
-        key('1 2 3 4 5 6', 'Switch between the six views'),
+        key('1 2 3 4 5 6 7', 'Switch between the seven views (7 = Charybdis)'),
         key('?', 'This help'),
         key('Ctrl S', 'Back up to OneDrive now (always)'),
         h('h4', {}, 'Backups'),

@@ -647,11 +647,17 @@ _BARGE_PREFIXES = (
 _BARGE_PREFIX_SET = set(_BARGE_PREFIXES)
 _BARGE_PREFIX_ALT = "|".join(_BARGE_PREFIXES)
 
-# Matches "Vessel / Object: ...", "Barge: ...", "VESSEL\n:\nWEB - 222 & 224", but NOT "Vessel/Sample Point: 2026-GONZ-..."
+# Matches "Vessel / Object: ...", "Barge: ...", "Railcar: ...", "Truck: ...", "VESSEL\n:\nWEB - 222 & 224",
+# but NOT "Vessel/Sample Point: 2026-GONZ-..."
 _UNIT_LABEL_RE = re.compile(
-    r"\b(?P<kind>vessel\s*/\s*object|vessel\s*/\s*barge|barge\s*/\s*vessel|barge|vessel|ship)"
+    r"\b(?P<kind>vessel\s*/\s*object|vessel\s*/\s*barge|barge\s*/\s*vessel|rail\s*cars?|tank\s*cars?|"
+    r"tank\s*trucks?|trucks?|trailers?|tank\s*transfer|transfer|barge|vessel|ship)"
     r"(?!\s*/\s*sample)"
     r"\s*(?:name|id|no\.?|number)?\s*:\s*(?P<name>[^\n\r;|]{2,95}(?:\n\s*\(\d{5,8}\))?)",
+    re.I,
+)
+_RAILCAR_MARK_RE = re.compile(
+    r"\b(?P<mark>UTLX|GATX|TILX|NATX|PROX|SHPX|ACFX|CGTX|CBTX|FUNX|TAEX|UNPX)[\s\-]*(?P<num>\d{5,6})\b",
     re.I,
 )
 _UNIT_STOP_RE = re.compile(
@@ -752,8 +758,15 @@ def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str,
             if nxt and not re.match(r"^[A-Za-z ]+\s*:", nxt) and re.search(r"\(\d{5,8}\)|KIRBY|MMLP|WEB|EMS", nxt, re.I):
                 raw_val = f"{raw_val} {nxt}"
         unit_names, had_imo = _clean_labeled_unit(raw_val)
-        if unit_names and raw_kind == "BARGE":
-            unit_type = "BARGE"
+        if unit_names:
+            if "BARGE" in raw_kind and "VESSEL" not in raw_kind:
+                unit_type = "BARGE"
+            elif "RAIL" in raw_kind or "TANK CAR" in raw_kind:
+                unit_type = "RAIL"
+            elif "TRUCK" in raw_kind or "TRAILER" in raw_kind:
+                unit_type = "TRUCK"
+            elif "TRANSFER" in raw_kind:
+                unit_type = "TRANSFER"
 
     # If header also says "MT <NAME>" matching a bare vessel name (e.g. "REFERENCE NO. : ... MT CECH" + "VESSEL : CECH")
     if len(unit_names) == 1 and not _is_barge_name(unit_names[0]) and not unit_names[0].upper().startswith(("MT ", "M/T ", "MV ", "M/V ")):
@@ -795,13 +808,25 @@ def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str,
                 unit_names = [f"MT {' '.join(vm.group('vname').split()).upper()}"]
                 unit_type = "VESSEL"
                 break
+            rm = list(_RAILCAR_MARK_RE.finditer(where))
+            if rm:
+                cars = list(dict.fromkeys(f"{x.group('mark').upper()} {x.group('num')}" for x in rm))
+                unit_names = [f"{cars[0]} (+{len(cars) - 1} cars)" if len(cars) > 2 else " / ".join(cars)]
+                unit_type = "RAIL"
+                break
 
-    # 4. Decide BARGE vs VESSEL accurately (AmSpec & Camin print "Vessel / Object:" / "VESSEL :" even for barges!)
-    if unit_names and all(_is_barge_name(n) for n in unit_names):
+    # 4. Decide BARGE vs VESSEL vs RAIL/TRUCK/TRANSFER accurately
+    if unit_names and all(_RAILCAR_MARK_RE.fullmatch(n) for n in unit_names):
+        unit_type = "RAIL"
+    elif unit_names and all(_is_barge_name(n) for n in unit_names):
         unit_type = "BARGE"
     elif not unit_type:
         if had_imo or any(n.upper().startswith(("MT ", "M/T ", "MV ", "M/V ")) for n in unit_names):
             unit_type = "VESSEL"
+        elif re.search(r"\brail\s*cars?\b|\btank\s*cars?\b", head[:2500], re.I):
+            unit_type = "RAIL"
+        elif re.search(r"\btank\s*trucks?\b|\btrailer\b", head[:2500], re.I):
+            unit_type = "TRUCK"
         elif re.search(r"\bbarge\b|\binland\s+marine\b", head[:2500], re.I):
             unit_type = "BARGE"
         elif unit_names and re.search(r"\bvessel\b|\bship\b", f"{filename} {head[:1500]}", re.I):

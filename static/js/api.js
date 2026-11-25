@@ -1,5 +1,9 @@
+import { postBus } from './bus.js';
+
 /** One id per window, so the change feed can tell this window's own saves from everybody else's. */
 export const CLIENT = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+const QUIET_MUTATION_PREFIXES = ['/heartbeat', '/backup', '/export', '/session', '/charybdis/calc/'];
 
 let reloading = false;
 
@@ -30,6 +34,9 @@ export async function api(path, { method = 'GET', body, form } = {}) {
       setTimeout(() => location.reload(), 50);
     }
     throw err;
+  }
+  if (method !== 'GET' && !QUIET_MUTATION_PREFIXES.some((p) => path.startsWith(p))) {
+    postBus('mutated', { path, method }, CLIENT);
   }
   return data;
 }

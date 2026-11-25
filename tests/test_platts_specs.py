@@ -276,7 +276,7 @@ class PlattsSpecsTest(unittest.TestCase):
             self.assertEqual(db.pending_upgrades(conn), ["adjustments"])
             db.init_db(conn, safety_copy=True)
             self.assertEqual(db.pending_upgrades(conn), [])
-            self.assertEqual(db.get_meta(conn, "schema_version"), "14")
+            self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
             cols = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
             self.assertIn("platts_spec", cols)
         finally:

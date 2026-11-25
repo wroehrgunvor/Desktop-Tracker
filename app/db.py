@@ -10,7 +10,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config
-from .constants import SIDES, STAGES, TANK_SEED, UNITS
+from .constants import (
+    BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, SIDES, STAGES, TANK_SEED, UNIT_TYPES, UNITS,
+)
 
 log = logging.getLogger("tracker.db")
 
@@ -32,7 +34,9 @@ log = logging.getLogger("tracker.db")
 #     Additive empty table: created automatically on startup with no table-rebuild step.
 # 13: deal_legs.flash_slider (the deal has a flash point price adjustment). Additive column with default 0.
 # 14: deal_legs.platts_spec (optional Platts specification profile override on a Platts deal leg; NULL = auto from grade).
-SCHEMA_VERSION = 14
+# 15: delivery_units expands unit_type to ('VESSEL', 'BARGE', 'RAIL', 'TRUCK', 'TRANSFER'); Charybdis blending tables
+#     (blends + blend_components) added for potential blends, reusable recipes, scheduled blends, and lab backcasts.
+SCHEMA_VERSION = 15
 _active_path: Path | None = None
 
 
@@ -160,13 +164,13 @@ CREATE TABLE IF NOT EXISTS coas (
 );
 CREATE INDEX IF NOT EXISTS ix_coas_tank ON coas (tank_id, sample_date);
 
--- Per-delivery vessel and barge objects, carrying parcel volume and cargo quality specs (from a COA/COQ file or typed).
+-- Per-delivery vessel, barge, rail, truck and tank-transfer objects, carrying parcel volume and cargo quality specs.
 -- document_id is nullable (specs may be entered manually before/without a PDF) and not UNIQUE (one combined inspector
--- report can cover a 2-barge tow). Deleting a document nulls document_id while preserving verified specs.
+-- report can cover a 2-barge tow or rail cut). Deleting a document nulls document_id while preserving verified specs.
 CREATE TABLE IF NOT EXISTS delivery_units (
     id INTEGER PRIMARY KEY,
     movement_id INTEGER NOT NULL REFERENCES movements(id) ON DELETE CASCADE,
-    unit_type TEXT NOT NULL DEFAULT 'BARGE' CHECK (unit_type IN ('VESSEL', 'BARGE')),
+    unit_type TEXT NOT NULL DEFAULT 'BARGE' CHECK (unit_type IN {_in(UNIT_TYPES)}),
     name TEXT NOT NULL,
     volume_bbl REAL,
     sample_date TEXT,
@@ -224,6 +228,55 @@ CREATE TABLE IF NOT EXISTS todo_done (
     done_by TEXT,
     PRIMARY KEY (movement_id, line)
 );
+
+-- Charybdis Blending Module: saved potential blends, reusable percentage templates, scheduled blends, and post-blend lab backcasts.
+CREATE TABLE IF NOT EXISTS blends (
+    id INTEGER PRIMARY KEY,
+    blend_code TEXT UNIQUE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'potential' CHECK (status IN {_in(BLEND_STATUSES)}),
+    blend_mode TEXT NOT NULL DEFAULT 'in_tank' CHECK (blend_mode IN {_in(BLEND_MODES)}),
+    target_date TEXT,
+    location TEXT DEFAULT 'BOSTCO',
+    target_grade TEXT,
+    spec_profile TEXT DEFAULT 'USGC_MF_05',
+    custom_limits TEXT NOT NULL DEFAULT '{{}}',
+    model_config TEXT NOT NULL DEFAULT '{{}}',
+    receiving_tank_id TEXT REFERENCES tanks(id) ON DELETE SET NULL,
+    include_heel INTEGER NOT NULL DEFAULT 1,
+    target_total_bbl REAL,
+    sell_price_per_bbl REAL,
+    movement_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    actual_coa_id INTEGER,
+    predicted_specs TEXT NOT NULL DEFAULT '[]',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_blends_status ON blends (status, pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS ix_blends_movement ON blends (movement_id);
+
+CREATE TABLE IF NOT EXISTS blend_components (
+    id INTEGER PRIMARY KEY,
+    blend_id INTEGER NOT NULL REFERENCES blends(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL DEFAULT 'TANK' CHECK (source_kind IN {_in(BLEND_SOURCE_KINDS)}),
+    tank_id TEXT REFERENCES tanks(id) ON DELETE SET NULL,
+    delivery_unit_id INTEGER REFERENCES delivery_units(id) ON DELETE SET NULL,
+    coa_id INTEGER,
+    label TEXT NOT NULL,
+    volume_bbl REAL NOT NULL DEFAULT 0,
+    input_qty REAL,
+    input_unit TEXT NOT NULL DEFAULT 'BBL' CHECK (input_unit IN {_in(BLEND_UNITS)}),
+    min_bbl REAL,
+    max_bbl REAL,
+    is_fixed INTEGER NOT NULL DEFAULT 0,
+    cost_per_bbl REAL,
+    specs_snapshot TEXT NOT NULL DEFAULT '[]',
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_blend_components_blend ON blend_components (blend_id, sort_order, id);
 """
 
 
@@ -303,6 +356,9 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("terms")
     if _closed_lists(conn):
         steps.append("open_lists")
+    du_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'delivery_units'").fetchone()
+    if du_row and "'RAIL'" not in du_row[0]:
+        steps.append("unit_types")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -391,7 +447,7 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     # Rebuilding a table that other tables point at needs foreign keys off, and SQLite only lets that be
     # changed between transactions. They go back on whether the upgrade commits or not.
     foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
-    if "open_lists" in steps:
+    if "open_lists" in steps or "unit_types" in steps:
         conn.execute("PRAGMA foreign_keys = OFF")
     try:
         _run_upgrade(conn, steps)
@@ -432,6 +488,8 @@ def _run_upgrade(conn, steps: list[str]) -> None:
         if "open_lists" in steps:  # after the columns are in place: a rebuilt table has today's columns
             for table in _closed_lists(conn):
                 _rebuild(conn, table)
+        if "unit_types" in steps:
+            _rebuild(conn, "delivery_units")
         if "mt_single_tons" in steps:
             # 7 MT (thousand metric tons in schema 5) goes back to 7,000 MT; bbl per metric ton stays as it is.
             # 100 or more was typed in single tons while schema 5 was in use, so it is already right.
