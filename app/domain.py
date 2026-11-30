@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from . import lists, platts_specs
 from .constants import (
     FINAL_REPORT, INCOTERM_INFO, PRE_GAUGE_STAGES, SEA_INCOTERMS, SEA_TO_ANY_INCOTERM, STAGES, contract_bbl,
-    default_bbl_per_unit, grade_family,
+    default_bbl_per_unit, default_critical_heel, grade_family,
 )
 
 MISMATCH_TOL = 0.10
@@ -60,6 +60,7 @@ class Dataset:
     done: dict[tuple[int, str], dict] = field(default_factory=dict)  # To Do lines ticked off by hand, by (movement, line)
     units: dict[int, list[dict]] = field(default_factory=dict)  # per-delivery vessels & barges, by movement_id
     tank_coas: dict[str, dict] = field(default_factory=dict)  # latest COA per shore tank_id (with parsed specs_list)
+    tank_coas_by_tank: dict[str, list[dict]] = field(default_factory=dict)  # all COAs per tank_id (sample_date DESC, id DESC)
     platts_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for Platts SELL moves
     tank_by_id: dict[str, dict] = field(init=False)
 
@@ -96,14 +97,18 @@ def load(conn) -> Dataset:
     filed_coas = {r["document_id"] for r in coa_rows}
     filed_coas.update(u["document_id"] for u in unit_rows if u.get("document_id") is not None)
     tank_coas: dict[str, dict] = {}
+    tank_coas_by_tank: dict[str, list[dict]] = defaultdict(list)
     for r in coa_rows:
         tid = r.get("tank_id")
-        if tid and tid not in tank_coas:
+        if tid:
             try:
                 sp = json.loads(r.get("specs") or "[]")
             except (TypeError, ValueError):
                 sp = []
-            tank_coas[tid] = {**r, "specs_list": sp if isinstance(sp, list) else []}
+            entry = {**r, "specs_list": sp if isinstance(sp, list) else []}
+            tank_coas_by_tank[tid].append(entry)
+            if tid not in tank_coas:
+                tank_coas[tid] = entry
     for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
         if d["movement_id"] is not None:
             docs[d["movement_id"]].append(d)
@@ -131,7 +136,8 @@ def load(conn) -> Dataset:
         done=done,
         units=units,
         tank_coas=tank_coas,
-        tanks=rows("SELECT * FROM tanks ORDER BY sort_order"),
+        tank_coas_by_tank=dict(tank_coas_by_tank),
+        tanks=[{**r, "critical_heel": tank_critical_heel(r)} for r in rows("SELECT * FROM tanks ORDER BY sort_order")],
         movements=movements,
         deals=deals,
         legs=legs,
@@ -168,13 +174,22 @@ class Projection:
         return self.span.get((day, tank_id), (close, close))
 
 
-def project(ds: Dataset, end: date, include_potential=True, skip_gauge_ids=()) -> Projection:
+def project(
+    ds: Dataset,
+    end: date,
+    include_potential=True,
+    skip_gauge_ids=(),
+    exclude_movement_ids=(),
+) -> Projection:
     """Daily end-of-day balances. A gauge on day D replaces the book balance at EOD of D.
     Also the balance after each movement in the course of its day, taking the day's movements in their order."""
+    excl_moves = set(exclude_movement_ids) if exclude_movement_ids else set()
     deltas: dict[tuple[date, str], float] = defaultdict(float)
     moves: dict[date, list[tuple[int, dict[str, float]]]] = defaultdict(list)  # a day's movements, in order: net per tank
     dates: list[date] = []
     for m in ds.movements.values():  # loaded by date, then the order of the rows within the day
+        if m["id"] in excl_moves:
+            continue
         if m["is_potential"] and not include_potential:
             continue
         d = parse_date(m["move_date"])
@@ -235,6 +250,13 @@ def horizon(ds: Dataset, today: date, extra_days=LOOKAHEAD_DAYS) -> date:
         if d and d > last:
             last = d
     return max(last, today) + timedelta(days=extra_days)
+
+
+def tank_critical_heel(tank: dict) -> float:
+    """Unpumpable critical-zone floor (bbl). Falls back to 1k / 2k / 3k by tank size if unset."""
+    if tank.get("critical_heel") is not None:
+        return max(0.0, float(tank["critical_heel"]))
+    return default_critical_heel(tank["gross_safe_fill"], tank.get("min_circ"))
 
 
 def limit_state(tank: dict, bal: float) -> str | None:

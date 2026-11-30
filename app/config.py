@@ -8,12 +8,15 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import threading
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 APP_NAME = "FuelOilOpsTracker"
 _lock = threading.RLock()
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 DEFAULTS = {
     "db_path": "",
@@ -25,18 +28,47 @@ DEFAULTS = {
     "host_enabled": False,
     "host_port": 8765,
     "host_user_name": "",
-    "host_passcode_hash": "",  # never the passcode itself
-    "host_secret": "",         # signs the other PC's sign-in cookie
+    "host_passcode_hash": "",   # never the passcode itself
+    "admin_passcode_hash": "",  # optional separate admin passcode in server mode
+    "host_secret": "",          # signs sign-in cookies
 }
+
+
+def is_server_mode() -> bool:
+    """True when running as a headless multi-user server rather than a desktop app on a user's PC."""
+    return os.environ.get("FOT_SERVER_MODE", "").strip().lower() in _TRUE_VALUES
+
+
+def now_local() -> datetime:
+    """Current naive timestamp in the configured desk timezone (or host OS local time)."""
+    tz_name = os.environ.get("FOT_TIMEZONE", "").strip()
+    if tz_name:
+        try:
+            return datetime.now(ZoneInfo(tz_name)).replace(tzinfo=None)
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.now()
+
+
+def today_local() -> date:
+    return now_local().date()
+
+
+def admin_names_from_env() -> set[str]:
+    raw = os.environ.get("FOT_ADMINS", "")
+    return {" ".join(part.split()).lower() for part in raw.split(",") if part.strip()}
 
 
 def app_home() -> Path:
     base = os.environ.get("FOT_HOME")
     if base:
         home = Path(base)
-    else:
+    elif sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         home = Path(local) / APP_NAME
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        home = Path(xdg) / APP_NAME
     home.mkdir(parents=True, exist_ok=True)
     return home
 
@@ -96,15 +128,16 @@ def load_settings() -> dict:
             data["cloud_root"] = str(detect_cloud_root())
             changed = True
         if not data["paperwork_since"]:
-            data["paperwork_since"] = date.today().replace(day=1).isoformat()
+            data["paperwork_since"] = today_local().replace(day=1).isoformat()
             changed = True
         if changed or not f.exists():
             _write_json_atomic(f, data)
-        # Environment overrides (used by tests) are never persisted.
+        # Environment overrides (used by tests and server deployments) are never persisted.
         if os.environ.get("FOT_DB_PATH"):
             data["db_path"] = os.environ["FOT_DB_PATH"]
-        if os.environ.get("FOT_CLOUD_ROOT"):
-            data["cloud_root"] = os.environ["FOT_CLOUD_ROOT"]
+        storage_override = os.environ.get("FOT_CLOUD_ROOT") or os.environ.get("FOT_STORAGE_ROOT")
+        if storage_override:
+            data["cloud_root"] = storage_override
         return data
 
 
@@ -120,7 +153,7 @@ def save_settings(updates: dict) -> dict:
         db_path = Path(str(merged["db_path"]).strip()).expanduser()
         if not db_path.suffix:
             raise ValueError("Database path must point to a .db file")
-        if is_inside_onedrive(db_path):
+        if not is_server_mode() and is_inside_onedrive(db_path):
             raise ValueError("The live database must stay on local disk, not inside OneDrive")
         merged["db_path"] = str(db_path)
 
@@ -147,6 +180,7 @@ def save_settings(updates: dict) -> dict:
             raise ValueError("The sharing port must be between 1024 and 65535")
         merged["host_port"] = port
         merged["host_user_name"] = str(merged["host_user_name"] or "").strip()[:40]
+        merged["admin_passcode_hash"] = str(merged.get("admin_passcode_hash") or "")
         if merged["host_enabled"]:
             if not merged["host_user_name"]:
                 raise ValueError("Enter your name before sharing HELM")
@@ -154,6 +188,8 @@ def save_settings(updates: dict) -> dict:
                 raise ValueError("Set a passcode before sharing HELM")
             if not merged["host_secret"]:
                 merged["host_secret"] = secrets.token_hex(32)
+        elif (merged["host_passcode_hash"] or merged["admin_passcode_hash"]) and not merged["host_secret"]:
+            merged["host_secret"] = secrets.token_hex(32)
 
         persisted = {k: merged[k] for k in DEFAULTS}
         _write_json_atomic(_settings_file(), persisted)

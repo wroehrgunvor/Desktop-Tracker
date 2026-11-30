@@ -5,12 +5,14 @@
   background: var(--accent-soft); border: 1px solid #bfdbfe; font-size: 12.5px; color: var(--text);
 }
 .adj-layout { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; align-items: start; }
+.adj-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .adj-body { padding: 9px 12px 11px; }
 .adj-row { display: grid; grid-template-columns: minmax(0, 1fr) 190px; align-items: center; gap: 8px; padding: 2px 0; }
 .adj-row > label { font-size: 13px; color: var(--text); }
 .adj-in { display: flex; gap: 6px; align-items: center; }
 .adj-in input { flex: 1 1 0; min-width: 0; width: 0; }
 .adj-in select { flex: none; width: 62px; }
+.adj-in select.adj-dens-unit { width: 72px; }
 .adj-in .btn { flex: none; white-space: nowrap; }
 .adj-panel input.bad { border-color: var(--danger); background: var(--danger-soft); }
 .adj-note { font-size: 12px; color: var(--muted); padding: 4px 0 0; }

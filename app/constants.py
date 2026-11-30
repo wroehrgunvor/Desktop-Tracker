@@ -100,6 +100,20 @@ TANK_SEED = [
     ("200-7", "HSFO", 192116, 186500, 32600, 24000, 12000, 5000),
 ]
 
+
+def default_critical_heel(gross_safe_fill: float, min_circ: float | None = None) -> float:
+    """Default unpumpable critical-zone floor by shore tank capacity (~1k for 30k tanks, ~2k for 100k, ~3k for 200k)."""
+    g = float(gross_safe_fill or 0.0)
+    if g < 50_000:
+        val = 1000.0
+    elif g < 150_000:
+        val = 2000.0
+    else:
+        val = 3000.0
+    if min_circ is not None and float(min_circ) >= 0:
+        val = min(val, float(min_circ))
+    return val
+
 LINKAGE_RE = re.compile(r"\d{6}FUO")
 _LINKAGE_RUN = re.compile(r"(?:\d{6}FUO\s+)+\d{6}FUO")
 

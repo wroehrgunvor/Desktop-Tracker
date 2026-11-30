@@ -41,7 +41,7 @@ PLATTS_PROFILES: dict[str, dict] = {
             {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt", "min": 30.0, "max": 380.0,
              "guard_min": 33.0, "guard_max": 360.0, "slider": "visc_slider", "short": "Visc"},
             {"key": "density_api", "label": "Density / API", "max_density": 991.0, "guard_density": 989.0,
-             "min_api": 11.3, "guard_api": 11.8, "slider": "api_slider", "short": "API/Dens"},
+             "min_api": 11.2, "guard_api": 11.7, "slider": "api_slider", "short": "API/Dens"},
             {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.8,
              "slider": "flash_slider", "short": "Flash"},
             {"key": "pour", "label": "Pour point", "kind": "temp", "max_c": 30.0, "guard_max_c": 26.7, "short": "Pour"},
@@ -59,10 +59,10 @@ PLATTS_PROFILES: dict[str, dict] = {
     },
     "USGC_HSFO": {
         "code": "USGC_HSFO",
-        "name": "USGC HSFO / RMG 380",
-        "short_name": "USGC HSFO",
-        "symbols": "PUAFZ00 / PUBDM00",
-        "basis": "ISO 8217:2010 RMG 380 · max 3.50% S · max 991 kg/m³",
+        "name": "USGC / USAC HSFO · RMG 380",
+        "short_name": "USGC/USAC HSFO",
+        "symbols": "PUAFZ00 / PUBDM00 / PUAAX00",
+        "basis": "ISO 8217:2010 RMG 380 · max 3.50% S · min 11.2 °API (max 991 kg/m³)",
         "forbid_hand_blend": False,
         "require_tsp": False,
         "check_ulo": True,
@@ -71,7 +71,7 @@ PLATTS_PROFILES: dict[str, dict] = {
             {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt", "max": 380.0,
              "guard_max": 360.0, "slider": "visc_slider", "short": "Visc"},
             {"key": "density_api", "label": "Density / API", "max_density": 991.0, "guard_density": 989.0,
-             "min_api": 11.3, "guard_api": 11.8, "slider": "api_slider", "short": "API/Dens"},
+             "min_api": 11.2, "guard_api": 11.7, "slider": "api_slider", "short": "API/Dens"},
             {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.8,
              "slider": "flash_slider", "short": "Flash"},
             {"key": "pour", "label": "Pour point", "kind": "temp", "max_c": 30.0, "guard_max_c": 26.7, "short": "Pour"},
@@ -201,6 +201,16 @@ def _f_to_c(f: float) -> float:
     return (f - 32.0) * 5.0 / 9.0
 
 
+def dens15_from_sg60(sg: float) -> float:
+    """Convert Specific Gravity 60/60°F (15.56°C) to Density @ 15.0°C in vacuum (kg/m³, ASTM D1250)."""
+    return float(sg) * 999.016 + 0.378
+
+
+def sg60_from_dens15(dens_kgm3: float) -> float:
+    """Convert Density @ 15.0°C in vacuum (kg/m³) to Specific Gravity 60/60°F (ASTM D1250)."""
+    return (float(dens_kgm3) - 0.378) / 999.016
+
+
 def _parse_specs_list(raw) -> list[dict]:
     if isinstance(raw, list):
         return [x for x in raw if isinstance(x, dict)]
@@ -243,7 +253,30 @@ def _parse_reading(value, unit: str | None = None) -> tuple[str, float, str] | N
 
 def _extract_normalized(specs: list[dict]) -> dict:
     """Extract normalized readings from a COA specs list for evaluation and display."""
-    by_key = {s.get("key"): s for s in _parse_specs_list(specs) if s.get("key")}
+    parsed_list = _parse_specs_list(specs)
+    overridden_keys = {s.get("key") for s in parsed_list if s.get("key") and s.get("_override")}
+    by_key = {s.get("key"): s for s in parsed_list if s.get("key")}
+    if "api" in overridden_keys:
+        for dep in ("sg", "density"):
+            if dep not in overridden_keys:
+                by_key.pop(dep, None)
+    elif "sg" in overridden_keys:
+        for dep in ("api", "density"):
+            if dep not in overridden_keys:
+                by_key.pop(dep, None)
+    elif "density" in overridden_keys:
+        for dep in ("api", "sg"):
+            if dep not in overridden_keys:
+                by_key.pop(dep, None)
+    if "alsi" in overridden_keys:
+        for dep in ("aluminium", "silicon"):
+            if dep not in overridden_keys:
+                by_key.pop(dep, None)
+    if "visc50" in overridden_keys:
+        for dep in ("visc40", "visc100", "visc"):
+            if dep not in overridden_keys:
+                by_key.pop(dep, None)
+
     out: dict[str, dict] = {}
 
     for key, row in by_key.items():
@@ -254,7 +287,7 @@ def _extract_normalized(specs: list[dict]) -> dict:
         unit = (row.get("unit") or "").strip()
         out[key] = {"op": op, "num": num, "scale": scale, "unit": unit, "raw": str(row.get("value")).strip()}
 
-    # Derive API / SG when only one is given
+    # Derive API / SG / Density@15C when only one is given (ASTM D1250 60°F <-> 15.0°C)
     api_r = out.get("api")
     sg_r = out.get("sg")
     dens_r = out.get("density")
@@ -271,10 +304,13 @@ def _extract_normalized(specs: list[dict]) -> dict:
     if api_val is None and sg_val is not None:
         api_val = round(api_from_sg(sg_val), 2)
     elif api_val is None and dens_kgm3 is not None:
-        # 15°C kg/m³ -> approx SG 60/60°F (within ~0.0004 on fuel oil)
-        api_val = round(api_from_sg(dens_kgm3 / 999.0), 2)
+        api_val = round(api_from_sg(sg60_from_dens15(dens_kgm3)), 2)
     if sg_val is None and api_val is not None and API_MIN <= api_val <= API_MAX:
         sg_val = round(sg_from_api(api_val), 5)
+    elif sg_val is None and dens_kgm3 is not None:
+        sg_val = round(sg60_from_dens15(dens_kgm3), 5)
+    if dens_kgm3 is None and sg_val is not None:
+        dens_kgm3 = round(dens15_from_sg60(sg_val), 1)
 
     out["_api_val"] = api_val
     out["_sg_val"] = sg_val

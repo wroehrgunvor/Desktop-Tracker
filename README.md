@@ -390,7 +390,8 @@ transaction: all of them or none.
 
 | Path | What it does |
 |---|---|
-| `run_tracker.bat`, `run_tracker.pyw` | Launcher: starts the server, opens the window, stops on close |
+| `run_tracker.bat`, `run_tracker.pyw` | Desktop launcher: starts the local server, opens the Edge app window, stops on close |
+| `run_server.py`, `Dockerfile`, `docker-compose.yml` | Headless multi-user server launcher (`FOT_SERVER_MODE=1`) and container deployment |
 | `make_shortcut.py` | Makes the HELM shortcuts with the icon and taskbar identity |
 | `importer.py` | One-time import of the Terminal sheet of the old workbook (opened read-only) |
 | `app/api.py` | Every request the screens make |
@@ -421,6 +422,45 @@ transaction: all of them or none.
 
 Tests and experiments must not touch the live database. Set `FOT_HOME`, `FOT_DB_PATH` and `FOT_CLOUD_ROOT` to
 temporary folders, as the unit tests do, and work on a copy taken through the backup API.
+
+---
+
+## Running on a Company Server
+
+HELM can run on a Linux Docker host, a Linux VM, or a Windows Server VM (`FOT_SERVER_MODE=1`) while keeping local
+desktop mode (`run_tracker.bat`) intact.
+
+### Quick start (Docker Compose)
+
+1. Copy `.env.example` to `.env` and set `FOT_PASSCODE` (plus an optional `FOT_ADMIN_PASSCODE` if you want Settings,
+   Tank limits, Lists, and Backup Restore restricted to admins).
+2. Migrate existing data (optional): copy `Backups/tracker_latest.db` to `./data/db/tracker.db` and copy `Documents/`
+   into `./data/storage/Documents/`. Because document paths are stored relative to the storage root, every filed PDF,
+   `.msg` email, and COA works without path changes.
+3. Start the server:
+   ```bash
+   docker compose up -d --build
+   ```
+4. Put your internal HTTPS reverse proxy (Nginx, IIS, Caddy) in front of `127.0.0.1:8765` with max upload body size
+   set to `50M` (`client_max_body_size 50M`). Health checks can poll `GET /api/health`.
+
+### Quick start (Bare Linux or Windows VM without Docker)
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt          # Windows: .venv\Scripts\pip install -r requirements.txt
+python run_server.py --set-passcode "your-team-passcode" --set-admin-passcode "your-admin-passcode"
+python run_server.py --host 127.0.0.1 --port 8765
+```
+
+- **Keep `--workers 1`:** `run_server.py` pins Uvicorn to a single worker process because the live change feed,
+  backup engine, and sign-in guard coordinate state in memory alongside SQLite WAL.
+- **Keep `tracker.db` on local SSD:** Live SQLite WAL files must sit on local VM disk, never on an SMB/NFS network share.
+  `FOT_STORAGE_ROOT` (`Documents/`, `Backups/`, and `Fuel Oil Schedule - Latest.xlsx`) can live on either a backed-up
+  local volume or a mounted corporate file share.
+- **Pushing updates:** Commit and push to your server repo, then run `git pull && docker compose up -d --build` (or
+  restart the VM service). Startup automatically snapshots `tracker.db` into `PreUpgrade/` before any schema upgrade,
+  and open browser tabs automatically refresh once no cell is mid-edit.
 
 ### Known limits
 

@@ -30,6 +30,8 @@ from .platts_specs import (
     _format_limit,
     _parse_specs_list,
     _vbi_from_cst,
+    dens15_from_sg60,
+    sg60_from_dens15,
 )
 
 # --------------------------------------------------------------------------- Expanded Americas & Custom Profiles
@@ -135,7 +137,7 @@ EXTRA_PROFILES: dict[str, dict] = {
             {"key": "sulfur", "label": "Sulfur", "unit": "wt%", "max": 1.60, "guard_max": 1.52, "short": "S"},
             {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt", "max": 380.0, "guard_max": 360.0, "short": "Visc"},
             {"key": "density_api", "label": "Density / API", "max_density": 991.0, "guard_density": 989.0,
-             "min_api": 11.3, "guard_api": 11.8, "short": "API/Dens"},
+             "min_api": 11.2, "guard_api": 11.7, "short": "API/Dens"},
             {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.8, "short": "Flash"},
             {"key": "pour", "label": "Pour point", "kind": "temp", "max_c": 30.0, "guard_max_c": 26.7, "short": "Pour"},
             {"key": "water", "label": "Water", "unit": "vol%", "max": 0.50, "guard_max": 0.40, "short": "Water"},
@@ -215,10 +217,22 @@ BLEND_PROFILE_META = [
 ]
 
 DEFAULT_MODEL_CONFIG = {
-    "visc_basis": "vol",       # 'vol' (Classic Refutas / OMS) | 'mass' (ASTM D7152)
-    "flash_method": "ethyl",   # 'ethyl' (x=-0.06) | 'texaco' (x=-0.07) | 'min'
-    "pour_method": "ethyl",    # 'ethyl' (x=0.08) | 'generic' (1/12.8852) | 'max'
-    "censored_mode": "at_limit",  # 'at_limit' (<0.05 -> 0.05) | 'half_limit' (<0.05 -> 0.025)
+    "visc_basis": "vol",             # 'vol' (Classic Refutas / OMS) | 'mass' (ASTM D7152) | 'linear' (Linear Vol Avg)
+    "walther_slope": 3.5,            # ASTM D341 slope B when extrapolating Visc 40°C / 100°C -> 50°C
+    "flash_method": "ethyl",         # 'ethyl' (x=-0.06) | 'texaco' (x=-0.07) | 'min' | 'custom'
+    "flash_exponent": -0.06,         # Custom Rankine exponent when flash_method == 'custom'
+    "pour_method": "ethyl",          # 'ethyl' (x=0.08) | 'generic' (1/12.8852) | 'max' | 'custom'
+    "pour_exponent": 0.08,           # Custom Rankine exponent when pour_method == 'custom'
+    "censored_mode": "at_limit",     # 'at_limit' (<0.05 -> 0.05) | 'half_limit' (<0.05 -> 0.025) | 'zero' (<0.05 -> 0)
+    "missing_spec_mode": "normalize",  # 'normalize' (avg over streams w/ data) | 'zero_trace' (unreported trace specs = 0)
+    "shrinkage_pct": 0.0,            # Volumetric shrinkage/expansion % (-5.0 .. +5.0)
+    "auto_shrinkage": False,         # Auto API-spread hydrocarbon shrinkage (API MPMS Ch 12.3)
+    "drain_floor_mode": "critical_heel",  # 'critical_heel' (1-3 kb) | 'min_circ'
+    "visc_bias_cst": 0.0,            # Calibration bias on Visc @ 50°C (cSt)
+    "sulfur_bias_wt": 0.0,           # Calibration bias on Sulfur (wt%)
+    "api_bias": 0.0,                 # Calibration bias on API (°API)
+    "flash_bias_f": 0.0,             # Calibration bias on Flash (°F)
+    "pour_bias_f": 0.0,              # Calibration bias on Pour (°F)
 }
 
 CUSTOM_RULE_CATALOG = {
@@ -231,6 +245,7 @@ CUSTOM_RULE_CATALOG = {
     "flash": {"label": "Flash point", "kind": "temp", "short": "Flash"},  # bounds entered in °F by default
     "pour": {"label": "Pour point", "kind": "temp", "short": "Pour"},     # bounds entered in °F by default
     "aniline": {"label": "Aniline point", "kind": "temp", "short": "Aniline"},
+    "cloud": {"label": "Cloud point", "kind": "temp", "short": "Cloud"},
     "alsi": {"label": "Al + Si (cat fines)", "unit": "mg/kg", "short": "Al+Si"},
     "water": {"label": "Water", "unit": "vol%", "short": "Water"},
     "bsw": {"label": "BS&W", "unit": "vol%", "short": "BS&W"},
@@ -247,6 +262,18 @@ CUSTOM_RULE_CATALOG = {
 }
 
 
+def _clean_float(val: Any, default: float, lo: float, hi: float) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(n):
+        return default
+    return max(lo, min(hi, n))
+
+
 def clean_model_config(raw: Any) -> dict:
     if isinstance(raw, str):
         try:
@@ -256,14 +283,28 @@ def clean_model_config(raw: Any) -> dict:
     if not isinstance(raw, dict):
         raw = {}
     out = dict(DEFAULT_MODEL_CONFIG)
-    if raw.get("visc_basis") in ("vol", "mass"):
+    if raw.get("visc_basis") in ("vol", "mass", "linear"):
         out["visc_basis"] = raw["visc_basis"]
-    if raw.get("flash_method") in ("ethyl", "texaco", "min"):
+    out["walther_slope"] = _clean_float(raw.get("walther_slope"), 3.5, 1.0, 8.0)
+    if raw.get("flash_method") in ("ethyl", "texaco", "min", "custom"):
         out["flash_method"] = raw["flash_method"]
-    if raw.get("pour_method") in ("ethyl", "generic", "max"):
+    out["flash_exponent"] = _clean_float(raw.get("flash_exponent"), -0.06, -0.50, -0.01)
+    if raw.get("pour_method") in ("ethyl", "generic", "max", "custom"):
         out["pour_method"] = raw["pour_method"]
-    if raw.get("censored_mode") in ("at_limit", "half_limit"):
+    out["pour_exponent"] = _clean_float(raw.get("pour_exponent"), 0.08, 0.01, 0.50)
+    if raw.get("censored_mode") in ("at_limit", "half_limit", "zero"):
         out["censored_mode"] = raw["censored_mode"]
+    if raw.get("missing_spec_mode") in ("normalize", "zero_trace"):
+        out["missing_spec_mode"] = raw["missing_spec_mode"]
+    out["shrinkage_pct"] = _clean_float(raw.get("shrinkage_pct"), 0.0, -5.0, 5.0)
+    out["auto_shrinkage"] = bool(raw.get("auto_shrinkage"))
+    if raw.get("drain_floor_mode") in ("critical_heel", "min_circ"):
+        out["drain_floor_mode"] = raw["drain_floor_mode"]
+    out["visc_bias_cst"] = _clean_float(raw.get("visc_bias_cst"), 0.0, -200.0, 200.0)
+    out["sulfur_bias_wt"] = _clean_float(raw.get("sulfur_bias_wt"), 0.0, -5.0, 5.0)
+    out["api_bias"] = _clean_float(raw.get("api_bias"), 0.0, -10.0, 10.0)
+    out["flash_bias_f"] = _clean_float(raw.get("flash_bias_f"), 0.0, -50.0, 50.0)
+    out["pour_bias_f"] = _clean_float(raw.get("pour_bias_f"), 0.0, -50.0, 50.0)
     return out
 
 
@@ -340,7 +381,24 @@ def build_effective_profile(profile_code: str | None, custom_limits: dict | None
 
 # --------------------------------------------------------------------------- Physics & Quality Index Helpers
 
-def walther_visc_at_temp(v1: float, t1_c: float, t_target_c: float, v2: float | None = None, t2_c: float | None = None) -> float:
+def _d7152_index(v: float) -> float:
+    """ASTM D7152 MacCoull viscosity blending transform W = log10(log10(v + 0.7))."""
+    return math.log10(math.log10(max(float(v), 0.21) + 0.7))
+
+
+def _cst_from_d7152(w_idx: float) -> float:
+    """Inverse ASTM D7152 viscosity blending transform v = 10^(10^W) - 0.7."""
+    return max(0.25, (10.0 ** (10.0 ** float(w_idx))) - 0.7)
+
+
+def walther_visc_at_temp(
+    v1: float,
+    t1_c: float,
+    t_target_c: float,
+    v2: float | None = None,
+    t2_c: float | None = None,
+    default_slope: float = 3.5,
+) -> float:
     """ASTM D341 Walther viscosity-temperature equation: log10(log10(v + 0.7)) = A - B * log10(T_K)."""
     def w(v: float) -> float:
         return math.log10(math.log10(max(v, 0.21) + 0.7))
@@ -356,33 +414,44 @@ def walther_visc_at_temp(v1: float, t1_c: float, t_target_c: float, v2: float | 
         w2 = w(v2)
         b_slope = (w1 - w2) / (math.log10(tk2) - math.log10(tk1))
     else:
-        # Typical petroleum distillate / fuel oil Walther slope B ~ 3.5
-        b_slope = 3.5
+        b_slope = default_slope
     wt = w1 - b_slope * (math.log10(tkt) - math.log10(tk1))
     return inv_w(wt)
 
 
-def flash_index(flash_f: float, method: str = "ethyl") -> float:
+def flash_index(flash_f: float, method: str = "ethyl", custom_exp: float | None = None) -> float:
     """OMS Scaled Rankine Flash Point Index (pp. 34-35). Scale = 600 °R prevents float underflow."""
-    x = -0.07 if method == "texaco" else -0.06
+    if method == "custom" and custom_exp is not None:
+        x = custom_exp
+    else:
+        x = -0.07 if method == "texaco" else -0.06
     r = max(flash_f + 460.0, 480.0)
     return (r / 600.0) ** (1.0 / x)
 
 
-def flash_from_index(idx: float, method: str = "ethyl") -> float:
-    x = -0.07 if method == "texaco" else -0.06
+def flash_from_index(idx: float, method: str = "ethyl", custom_exp: float | None = None) -> float:
+    if method == "custom" and custom_exp is not None:
+        x = custom_exp
+    else:
+        x = -0.07 if method == "texaco" else -0.06
     return 600.0 * (max(idx, 1e-12) ** x) - 460.0
 
 
-def pour_index(pour_f: float, method: str = "ethyl") -> float:
+def pour_index(pour_f: float, method: str = "ethyl", custom_exp: float | None = None) -> float:
     """OMS Scaled Rankine Pour / Cloud Point Index (pp. 36-38). Scale = 500 °R."""
-    x = (1.0 / 12.8852) if method == "generic" else 0.08
+    if method == "custom" and custom_exp is not None:
+        x = custom_exp
+    else:
+        x = (1.0 / 12.8852) if method == "generic" else 0.08
     r = max(pour_f + 460.0, 360.0)
     return (r / 500.0) ** (1.0 / x)
 
 
-def pour_from_index(idx: float, method: str = "ethyl") -> float:
-    x = (1.0 / 12.8852) if method == "generic" else 0.08
+def pour_from_index(idx: float, method: str = "ethyl", custom_exp: float | None = None) -> float:
+    if method == "custom" and custom_exp is not None:
+        x = custom_exp
+    else:
+        x = (1.0 / 12.8852) if method == "generic" else 0.08
     return 500.0 * (max(idx, 1e-12) ** x) - 460.0
 
 
@@ -398,12 +467,15 @@ def _reading_num(norm: dict, key: str, censored_mode: str = "at_limit") -> float
     if not r:
         return None
     val = float(r["num"])
-    if r.get("op") == "<" and censored_mode == "half_limit":
-        return val * 0.5
+    if r.get("op") == "<":
+        if censored_mode == "half_limit":
+            return val * 0.5
+        if censored_mode == "zero":
+            return 0.0
     return val
 
 
-def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit") -> dict:
+def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walther_slope: float = 3.5) -> dict:
     """Normalize a stream's COA specs and derive SG, API, Density@15C, Visc@50C (with Walther fallback), Flash & Pour."""
     specs = _parse_specs_list(specs_raw)
     norm = _extract_normalized(specs)
@@ -424,13 +496,13 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit") -> di
     api = norm.get("_api_val")
     dens = norm.get("_dens_kgm3")
     if sg is None and dens is not None:
-        sg = round(dens / 999.0, 5)
+        sg = round(sg60_from_dens15(dens), 5)
     if sg is None:
         sg = 0.955  # fallback fuel-oil SG if completely untyped
     if api is None:
         api = round(api_from_sg(sg), 2)
     if dens is None:
-        dens = round(sg * 999.0, 1)
+        dens = round(dens15_from_sg60(sg), 1)
 
     # Viscosity resolution at 50°C
     v50 = _reading_num(norm, "visc50", censored_mode)
@@ -440,14 +512,14 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit") -> di
     visc_note = None
     if v50 is None or v50 <= 0.2:
         if v40 and v40 > 0.2 and v100 and v100 > 0.2:
-            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0, v100, 100.0), 2)
+            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0, v100, 100.0, default_slope=walther_slope), 2)
             visc_note = f"Walther exact from 40°C ({v40:g}) & 100°C ({v100:g})"
         elif v40 and v40 > 0.2:
-            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0), 2)
-            visc_note = f"Walther est. from 40°C ({v40:g} cSt)"
+            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0, default_slope=walther_slope), 2)
+            visc_note = f"Walther est. from 40°C ({v40:g} cSt, B={walther_slope:g})"
         elif v100 and v100 > 0.2:
-            v50 = round(walther_visc_at_temp(v100, 100.0, 50.0), 2)
-            visc_note = f"Walther est. from 100°C ({v100:g} cSt)"
+            v50 = round(walther_visc_at_temp(v100, 100.0, 50.0, default_slope=walther_slope), 2)
+            visc_note = f"Walther est. from 100°C ({v100:g} cSt, B={walther_slope:g})"
         elif v_generic and v_generic > 0.2:
             v50 = v_generic
             visc_note = "Assumed @ 50°C"
@@ -479,7 +551,12 @@ def resolve_component_bbl(comp: dict, props: dict, target_total_bbl: float | Non
     if unit == "KB":
         return qty * 1000.0
     if unit == "CARS":
-        return qty * default_bbl_per_unit("CARS", None)
+        car_bbl = (
+            float(comp["bbl_per_unit"])
+            if comp.get("bbl_per_unit") not in (None, "", 0) and float(comp["bbl_per_unit"]) > 0
+            else default_bbl_per_unit("CARS", None)
+        )
+        return qty * car_bbl
     if unit == "MT":
         api_v = max(API_MIN, min(API_MAX, float(props["api"])))
         return qty * bbl_per_mt(api_v)
@@ -700,7 +777,7 @@ def predict_blend(
     enriched = []
     for idx, comp in enumerate(components or []):
         raw_specs_list = _parse_specs_list(comp.get("specs") if comp.get("specs") is not None else comp.get("specs_snapshot"))
-        props = _extract_stream_props(raw_specs_list, cfg["censored_mode"])
+        props = _extract_stream_props(raw_specs_list, cfg["censored_mode"], walther_slope=cfg["walther_slope"])
         vol = resolve_component_bbl(comp, props, target_total_bbl)
         api_clamped = max(API_MIN, min(API_MAX, float(props["api"])))
         mt = vol / bbl_per_mt(api_clamped) if vol > 0 else 0.0
@@ -767,6 +844,7 @@ def predict_blend(
             },
             "economics": None,
             "hydraulics": None,
+            "coverage": {},
             "profile": {
             **{k: profile[k] for k in ("code", "name", "short_name", "symbols", "basis")},
             "envelope": _profile_envelope(profile),
@@ -776,42 +854,79 @@ def predict_blend(
 
     blended_specs: list[dict] = []
     alerts: list[dict] = []
+    coverage: dict[str, float] = {
+        "api": 100.0,
+        "sg": 100.0,
+        "density": 100.0,
+    }
 
-    # 1. Volumetric SG, API & Density @ 15°C
-    b_sg = sum(c["volume_bbl"] * c["sg"] for c in active) / total_vol
-    b_api = round(api_from_sg(b_sg), 2)
-    b_dens = round(sum(c["volume_bbl"] * c["dens15"] for c in active) / total_vol, 1)
+    # 1. Volumetric SG, API, Shrinkage & Density @ 15°C
+    gross_vol = total_vol
+    eff_shrink_pct = float(cfg["shrinkage_pct"] or 0.0)
+    if cfg["auto_shrinkage"] and len(active) >= 2:
+        # API MPMS Ch 12.3 hydrocarbon gravity-difference shrinkage correlation (continuous split around mean API)
+        mean_api = sum(c["volume_bbl"] * c["api"] for c in active) / gross_vol
+        light_pool = [c for c in active if c["api"] > mean_api + 0.5]
+        heavy_pool = [c for c in active if c["api"] <= mean_api + 0.5]
+        light_vol = sum(c["volume_bbl"] for c in light_pool)
+        heavy_vol = sum(c["volume_bbl"] for c in heavy_pool)
+        if 0 < light_vol < gross_vol and heavy_vol > 0:
+            c_pct = 100.0 * light_vol / gross_vol
+            light_api = sum(c["volume_bbl"] * c["api"] for c in light_pool) / light_vol
+            heavy_api = sum(c["volume_bbl"] * c["api"] for c in heavy_pool) / heavy_vol
+            d_api = abs(light_api - heavy_api)
+            if d_api > 1.0:
+                eff_shrink_pct = round(4.86e-8 * c_pct * ((100.0 - c_pct) ** 0.819) * (d_api ** 2.28), 3)
+
+    if abs(eff_shrink_pct) > 1e-6:
+        total_vol = max(1e-3, gross_vol * (1.0 - eff_shrink_pct / 100.0))
+
+    b_sg = total_mass / total_vol
+    b_api = round(api_from_sg(b_sg) + float(cfg["api_bias"] or 0.0), 2)
+    if abs(float(cfg["api_bias"] or 0.0)) > 1e-6:
+        b_sg = sg_from_api(b_api)
+    b_dens = round(dens15_from_sg60(b_sg), 1) if (abs(eff_shrink_pct) > 1e-6 or abs(float(cfg["api_bias"] or 0.0)) > 1e-6) else round(
+        sum(c["volume_bbl"] * c["dens15"] for c in active) / gross_vol, 1
+    )
     blended_specs.append({"key": "api", "label": "API gravity", "value": f"{b_api:g}", "unit": "°API"})
     blended_specs.append({"key": "sg", "label": "Specific gravity", "value": f"{round(b_sg, 4):g}", "unit": ""})
     blended_specs.append({"key": "density", "label": "Density @ 15°C", "value": f"{b_dens:g}", "unit": "kg/m³"})
 
-    # 2. Kinematic Viscosity @ 50°C (Refutas VBI vs Naive Linear) + 40°C / 100°C
-    visc_weights = (
-        [(c["volume_bbl"], c["visc50"]) for c in active if c["visc50"] is not None]
-        if cfg["visc_basis"] == "vol"
-        else [(c["volume_bbl"] * c["sg"], c["visc50"]) for c in active if c["visc50"] is not None]
-    )
+    # 2. Kinematic Viscosity @ 50°C (Refutas +0.8 VBI vs ASTM D7152 +0.7 Mass VBI vs Linear) + 40°C / 100°C
+    visc_streams = [c for c in active if c["visc50"] is not None]
     b_visc50 = None
     b_vbi50 = None
     b_visc50_linear = None
-    if visc_weights:
-        w_sum = sum(w for w, _ in visc_weights) or 1.0
-        b_vbi50 = sum(w * _vbi_from_cst(v) for w, v in visc_weights) / w_sum
-        b_visc50 = round(_cst_from_vbi(b_vbi50), 2)
-        v_only = [(c["volume_bbl"], c["visc50"]) for c in active if c["visc50"] is not None]
-        vv_sum = sum(v for v, _ in v_only) or 1.0
-        b_visc50_linear = round(sum(v * cst for v, cst in v_only) / vv_sum, 2)
+    if visc_streams:
+        vv_sum = sum(c["volume_bbl"] for c in visc_streams) or 1.0
+        coverage["visc50"] = round(100.0 * vv_sum / gross_vol, 1)
+        b_visc50_linear = round(sum(c["volume_bbl"] * c["visc50"] for c in visc_streams) / vv_sum, 2)
+        if cfg["visc_basis"] == "mass":
+            mw_sum = sum(c["volume_bbl"] * c["sg"] for c in visc_streams) or 1.0
+            w_idx = sum((c["volume_bbl"] * c["sg"]) * _d7152_index(c["visc50"]) for c in visc_streams) / mw_sum
+            raw_v50 = _cst_from_d7152(w_idx)
+            b_vbi50 = _vbi_from_cst(raw_v50)
+        elif cfg["visc_basis"] == "linear":
+            b_vbi50 = sum(c["volume_bbl"] * _vbi_from_cst(c["visc50"]) for c in visc_streams) / vv_sum
+            raw_v50 = b_visc50_linear
+        else:
+            b_vbi50 = sum(c["volume_bbl"] * _vbi_from_cst(c["visc50"]) for c in visc_streams) / vv_sum
+            raw_v50 = _cst_from_vbi(b_vbi50)
+        b_visc50 = round(max(0.3, raw_v50 + float(cfg["visc_bias_cst"] or 0.0)), 2)
         blended_specs.append({"key": "visc50", "label": "Viscosity @ 50°C", "value": f"{round(b_visc50, 1):g}", "unit": "cSt"})
 
     for vkey, vlbl in (("visc40", "Viscosity @ 40°C"), ("visc100", "Viscosity @ 100°C")):
-        vw = (
-            [(c["volume_bbl"], c["_props"][vkey]) for c in active if c["_props"][vkey] is not None]
-            if cfg["visc_basis"] == "vol"
-            else [(c["volume_bbl"] * c["sg"], c["_props"][vkey]) for c in active if c["_props"][vkey] is not None]
-        )
-        if vw and len(vw) == len(active):
-            ws = sum(w for w, _ in vw) or 1.0
-            bv = round(_cst_from_vbi(sum(w * _vbi_from_cst(v) for w, v in vw) / ws), 2)
+        v_sub = [c for c in active if c["_props"][vkey] is not None]
+        if v_sub and len(v_sub) == len(active):
+            if cfg["visc_basis"] == "mass":
+                ms = sum(c["volume_bbl"] * c["sg"] for c in v_sub) or 1.0
+                bv = round(_cst_from_d7152(sum((c["volume_bbl"] * c["sg"]) * _d7152_index(c["_props"][vkey]) for c in v_sub) / ms), 2)
+            elif cfg["visc_basis"] == "linear":
+                vs = sum(c["volume_bbl"] for c in v_sub) or 1.0
+                bv = round(sum(c["volume_bbl"] * c["_props"][vkey] for c in v_sub) / vs, 2)
+            else:
+                vs = sum(c["volume_bbl"] for c in v_sub) or 1.0
+                bv = round(_cst_from_vbi(sum(c["volume_bbl"] * _vbi_from_cst(c["_props"][vkey]) for c in v_sub) / vs), 2)
             blended_specs.append({"key": vkey, "label": vlbl, "value": f"{bv:g}", "unit": "cSt"})
 
     for c in active:
@@ -824,6 +939,11 @@ def predict_blend(
             })
 
     # 3. Gravimetric (mass-weighted) properties
+    zero_trace_keys = {
+        "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+        "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
+        "chlorides", "h2s",
+    }
     headline_vals: dict[str, float | None] = {
         "api": b_api,
         "sg": round(b_sg, 4),
@@ -831,16 +951,25 @@ def predict_blend(
         "visc50": b_visc50,
         "vbi50": round(b_vbi50, 3) if b_vbi50 is not None else None,
         "visc50_linear": b_visc50_linear,
+        "gross_bbl": round(gross_vol, 2),
+        "shrinkage_pct": round(eff_shrink_pct, 3),
+        "shrinkage_bbl": round(gross_vol - total_vol, 2),
     }
     for k, lbl, unit, dp in MASS_SPEC_DEFS:
-        pts = [
-            (c["volume_bbl"] * c["sg"], _reading_num(c["_props"]["norm"], k, cfg["censored_mode"]))
+        raw_pts = [
+            (c["volume_bbl"], c["volume_bbl"] * c["sg"], _reading_num(c["_props"]["norm"], k, cfg["censored_mode"]))
             for c in active
         ]
-        pts = [(w, val) for w, val in pts if val is not None]
+        pts = [(v, w, val) for v, w, val in raw_pts if val is not None]
         if pts:
-            ms = sum(w for w, _ in pts) or 1.0
-            avg = round(sum(w * val for w, val in pts) / ms, dp)
+            cov_v = sum(v for v, _, _ in pts)
+            is_zero_diluted = cfg["missing_spec_mode"] == "zero_trace" and k in zero_trace_keys and total_mass > 0
+            coverage[k] = 100.0 if is_zero_diluted else round(100.0 * cov_v / gross_vol, 1)
+            denom = total_mass if is_zero_diluted else (sum(w for _, w, _ in pts) or 1.0)
+            avg_raw = sum(w * val for _, w, val in pts) / denom
+            if k == "sulfur" and abs(float(cfg["sulfur_bias_wt"] or 0.0)) > 1e-6:
+                avg_raw = max(0.0, avg_raw + float(cfg["sulfur_bias_wt"]))
+            avg = round(avg_raw, dp)
             blended_specs.append({"key": k, "label": lbl, "value": f"{avg:g}", "unit": unit})
             headline_vals[k] = avg
 
@@ -849,14 +978,18 @@ def predict_blend(
         pts = [(c["volume_bbl"], _reading_num(c["_props"]["norm"], k, cfg["censored_mode"])) for c in active]
         pts = [(v, val) for v, val in pts if val is not None]
         if pts:
-            vs = sum(v for v, _ in pts) or 1.0
-            avg = round(sum(v * val for v, val in pts) / vs, dp)
+            cov_v = sum(v for v, _ in pts)
+            is_zero_diluted = cfg["missing_spec_mode"] == "zero_trace" and k in ("water", "bsw") and gross_vol > 0
+            coverage[k] = 100.0 if is_zero_diluted else round(100.0 * cov_v / gross_vol, 1)
+            denom_v = gross_vol if is_zero_diluted else (cov_v or 1.0)
+            avg = round(sum(v * val for v, val in pts) / denom_v, dp)
             blended_specs.append({"key": k, "label": lbl, "value": f"{avg:g}", "unit": unit})
             headline_vals[k] = avg
 
     aniline_pts = [(c["volume_bbl"], c["_props"]["aniline_f"]) for c in active if c["_props"]["aniline_f"] is not None]
     if aniline_pts:
         vs = sum(v for v, _ in aniline_pts) or 1.0
+        coverage["aniline"] = round(100.0 * vs / gross_vol, 1)
         b_an_f = round(sum(v * val for v, val in aniline_pts) / vs, 1)
         blended_specs.append({"key": "aniline", "label": "Aniline point", "value": f"{b_an_f:g}", "unit": "°F"})
         headline_vals["aniline_f"] = b_an_f
@@ -864,12 +997,14 @@ def predict_blend(
     # 5. Flash Point (OMS Scaled Index vs Conservative Min)
     flash_pts = [(c["volume_bbl"], c["flash_f"]) for c in active if c["flash_f"] is not None]
     if flash_pts:
+        vs = sum(v for v, _ in flash_pts) or 1.0
+        coverage["flash"] = round(100.0 * vs / gross_vol, 1)
         if cfg["flash_method"] == "min":
-            b_flash_f = round(min(val for _, val in flash_pts), 1)
+            raw_flash_f = min(val for _, val in flash_pts)
         else:
-            vs = sum(v for v, _ in flash_pts) or 1.0
-            idx_avg = sum(v * flash_index(val, cfg["flash_method"]) for v, val in flash_pts) / vs
-            b_flash_f = round(flash_from_index(idx_avg, cfg["flash_method"]), 1)
+            idx_avg = sum(v * flash_index(val, cfg["flash_method"], cfg["flash_exponent"]) for v, val in flash_pts) / vs
+            raw_flash_f = flash_from_index(idx_avg, cfg["flash_method"], cfg["flash_exponent"])
+        b_flash_f = round(raw_flash_f + float(cfg["flash_bias_f"] or 0.0), 1)
         blended_specs.append({"key": "flash", "label": "Flash point", "value": f"{b_flash_f:g}", "unit": "°F"})
         headline_vals["flash_f"] = b_flash_f
         headline_vals["flash_c"] = round(_f_to_c(b_flash_f), 1)
@@ -877,12 +1012,14 @@ def predict_blend(
     # 6. Pour & Cloud Point (OMS Scaled Index vs Conservative Max)
     pour_pts = [(c["volume_bbl"], c["pour_f"]) for c in active if c["pour_f"] is not None]
     if pour_pts:
+        vs = sum(v for v, _ in pour_pts) or 1.0
+        coverage["pour"] = round(100.0 * vs / gross_vol, 1)
         if cfg["pour_method"] == "max":
-            b_pour_f = round(max(val for _, val in pour_pts), 1)
+            raw_pour_f = max(val for _, val in pour_pts)
         else:
-            vs = sum(v for v, _ in pour_pts) or 1.0
-            idx_avg = sum(v * pour_index(val, cfg["pour_method"]) for v, val in pour_pts) / vs
-            b_pour_f = round(pour_from_index(idx_avg, cfg["pour_method"]), 1)
+            idx_avg = sum(v * pour_index(val, cfg["pour_method"], cfg["pour_exponent"]) for v, val in pour_pts) / vs
+            raw_pour_f = pour_from_index(idx_avg, cfg["pour_method"], cfg["pour_exponent"])
+        b_pour_f = round(raw_pour_f + float(cfg["pour_bias_f"] or 0.0), 1)
         blended_specs.append({"key": "pour", "label": "Pour point", "value": f"{b_pour_f:g}", "unit": "°F"})
         headline_vals["pour_f"] = b_pour_f
         headline_vals["pour_c"] = round(_f_to_c(b_pour_f), 1)
@@ -944,9 +1081,11 @@ def predict_blend(
         gross = float(receiving_tank.get("gross_safe_fill") or 0.0)
         net = float(receiving_tank.get("net_safe_fill") or 0.0)
         min_circ = float(receiving_tank.get("min_circ") or 0.0)
+        crit_heel = float(receiving_tank.get("critical_heel") or 0.0)
         rate_in = float(receiving_tank.get("rate_in") or 0.0)
-        # If HEEL is included in components, total_vol IS the final tank volume; otherwise add receiving tank's existing balance
-        has_heel = any(c["source_kind"] == "HEEL" for c in active)
+        # If HEEL is included in components (even stripped to 0 bbl), total_vol IS the final tank volume;
+        # otherwise add receiving tank's existing balance.
+        has_heel = any(c["source_kind"] == "HEEL" for c in enriched)
         prior_bal = float(receiving_tank.get("projected_bbl") or 0.0)
         final_tank_bbl = total_vol if has_heel else (prior_bal + total_vol)
         transferred_in = sum(c["volume_bbl"] for c in active if c["source_kind"] != "HEEL")
@@ -958,6 +1097,7 @@ def predict_blend(
             "gross_safe_fill": gross,
             "net_safe_fill": net,
             "min_circ": min_circ,
+            "critical_heel": crit_heel,
             "fill_pct": round(100.0 * final_tank_bbl / gross, 1) if gross > 0 else None,
             "ullage_remaining_bbl": round(gross - final_tank_bbl, 1) if gross > 0 else None,
             "transferred_in_bbl": round(transferred_in, 1),
@@ -973,13 +1113,40 @@ def predict_blend(
                          f"(+{over_gross:,.0f} bbl above gross safe fill {gross:,.0f} bbl)."),
             })
 
-    for c in active:
-        if c["max_bbl"] is not None and c["volume_bbl"] > c["max_bbl"] + 1e-6 and c["source_kind"] != "HEEL":
+    for idx_c, c in enumerate(active):
+        orig_c = next((rc for rc in components if rc.get("tank_id") and rc.get("tank_id") == c.get("tank_id") and str(rc.get("source_kind") or "").upper() == c["source_kind"]), None)
+        eff_cap = c["max_bbl"]
+        floor_desc = "to critical heel"
+        if (
+            cfg["drain_floor_mode"] == "min_circ"
+            and c["source_kind"] == "TANK"
+            and orig_c is not None
+            and orig_c.get("_above_min_circ_bbl") is not None
+        ):
+            eff_cap = float(orig_c["_above_min_circ_bbl"]) if eff_cap is None else min(eff_cap, float(orig_c["_above_min_circ_bbl"]))
+            floor_desc = "above min circulation"
+        if eff_cap is not None and c["volume_bbl"] > eff_cap + 1e-6 and c["source_kind"] != "HEEL":
             alerts.append({
                 "severity": "warning",
                 "code": "exceeds_pumpable",
-                "short": f"{c['label']} > max",
-                "text": f"{c['label']} draws {c['volume_bbl']:,.0f} bbl vs max / pumpable {c['max_bbl']:,.0f} bbl.",
+                "short": f"{c['label']} > drainable",
+                "text": f"{c['label']} draws {c['volume_bbl']:,.0f} bbl vs drainable stock ({floor_desc}) {eff_cap:,.0f} bbl.",
+            })
+        elif (
+            c["source_kind"] == "TANK"
+            and orig_c is not None
+            and orig_c.get("_above_min_circ_bbl") is not None
+            and c["volume_bbl"] > float(orig_c["_above_min_circ_bbl"]) + 1.0
+        ):
+            rem_bbl = max(0.0, float(orig_c.get("_projected_bbl") or 0.0) - c["volume_bbl"])
+            alerts.append({
+                "severity": "info",
+                "code": "strip_zone",
+                "short": f"{c['label']} strips < min circ",
+                "text": (
+                    f"{c['label']} strips below min circulation ({float(orig_c.get('_min_circ') or 0.0):,.0f} bbl) "
+                    f"down to ~{rem_bbl:,.0f} bbl (above critical heel {float(orig_c.get('_critical_heel') or 0.0):,.0f} bbl)."
+                ),
             })
 
     eval_res = evaluate_profile_specs(blended_specs, profile, sliders=sliders)
@@ -991,20 +1158,25 @@ def predict_blend(
     eval_res["fail_count"] = sum(1 for a in eval_res["alerts"] if a["severity"] == "danger")
     eval_res["warn_count"] = sum(1 for a in eval_res["alerts"] if a["severity"] == "warning")
 
-    # 9. Economics (optional stream $/bbl costs + target sell price)
+    # 9. Economics (optional stream $/bbl costs + target sell price; net-shrunk barrel accounting)
     costed_vols = [(c["volume_bbl"], c["cost_per_bbl"]) for c in active if c["cost_per_bbl"] is not None]
     economics = None
     if costed_vols or (sell_price_per_bbl is not None and sell_price_per_bbl != ""):
         c_vol_sum = sum(v for v, _ in costed_vols)
+        all_costed = gross_vol > 0 and abs(c_vol_sum - gross_vol) < 1.0
+        costed_pct = round(100.0 * c_vol_sum / gross_vol, 1) if gross_vol > 0 else 0.0
         total_cost = sum(v * r for v, r in costed_vols) if costed_vols else None
-        avg_cost_bbl = (total_cost / c_vol_sum) if (total_cost is not None and c_vol_sum > 0) else None
-        avg_cost_mt = (total_cost / total_mt) if (total_cost is not None and total_mt > 0 and abs(c_vol_sum - total_vol) < 1.0) else None
+        # When all streams are priced, landed $/bbl is over net saleable barrels (accounting for shrinkage)
+        denom_bbl = total_vol if (all_costed and total_vol > 0) else c_vol_sum
+        avg_cost_bbl = (total_cost / denom_bbl) if (total_cost is not None and denom_bbl > 0) else None
+        avg_cost_mt = (total_cost / total_mt) if (total_cost is not None and total_mt > 0 and all_costed) else None
         sell_p = float(sell_price_per_bbl) if sell_price_per_bbl not in (None, "") else None
         margin_bbl = (sell_p - avg_cost_bbl) if (sell_p is not None and avg_cost_bbl is not None) else None
-        margin_total = (margin_bbl * total_vol) if margin_bbl is not None else None
+        margin_total = (margin_bbl * total_vol) if (margin_bbl is not None and all_costed) else None
         economics = {
             "costed_bbl": round(c_vol_sum, 1),
-            "all_costed": abs(c_vol_sum - total_vol) < 1.0,
+            "costed_pct": costed_pct,
+            "all_costed": all_costed,
             "avg_cost_per_bbl": round(avg_cost_bbl, 4) if avg_cost_bbl is not None else None,
             "avg_cost_per_mt": round(avg_cost_mt, 2) if avg_cost_mt is not None else None,
             "total_cost_usd": round(total_cost, 2) if total_cost is not None else None,
@@ -1022,6 +1194,7 @@ def predict_blend(
         "components": enriched,
         "predicted_specs": blended_specs,
         "headline": headline_vals,
+        "coverage": coverage,
         "evaluation": eval_res,
         "economics": economics,
         "hydraulics": hydraulics,
@@ -1051,7 +1224,10 @@ def solve_two_component_target(
     if not (0 <= comp_a_idx < n and 0 <= comp_b_idx < n and comp_a_idx != comp_b_idx):
         raise ValueError("Choose two distinct blend streams")
 
-    props = [_extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"]) for c in components]
+    props = [
+        _extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"], walther_slope=cfg["walther_slope"])
+        for c in components
+    ]
     cur_vols = [resolve_component_bbl(c, p, total_bbl) for c, p in zip(components, props)]
     fixed_indices = [i for i in range(n) if i not in (comp_a_idx, comp_b_idx)]
     fixed_vol = sum(cur_vols[i] for i in fixed_indices)
@@ -1061,8 +1237,12 @@ def solve_two_component_target(
         desired_total = fixed_vol + 40000.0
     var_pool_vol = desired_total - fixed_vol
 
-    pa, pb = props[comp_a_idx], props[comp_b_idx]
     key = target_key.strip().lower()
+    zero_trace_keys = {
+        "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+        "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
+        "chlorides", "h2s",
+    }
 
     # Build linear equation in v_a (where v_b = var_pool_vol - v_a):
     # Sum_i coeff_i * v_i = 0  =>  coeff_a * v_a + coeff_b * (var_pool_vol - v_a) + fixed_term = 0
@@ -1072,30 +1252,41 @@ def solve_two_component_target(
         if key == "visc50":
             if p["visc50"] is None:
                 return None
-            t_vbi = _vbi_from_cst(float(target_value))
-            w = 1.0 if cfg["visc_basis"] == "vol" else sg
-            return w * (_vbi_from_cst(p["visc50"]) - t_vbi)
+            eff_t = max(0.3, float(target_value) - float(cfg["visc_bias_cst"] or 0.0))
+            if cfg["visc_basis"] == "linear":
+                return p["visc50"] - eff_t
+            if cfg["visc_basis"] == "mass":
+                return sg * (_d7152_index(p["visc50"]) - _d7152_index(eff_t))
+            return _vbi_from_cst(p["visc50"]) - _vbi_from_cst(eff_t)
         if key == "api":
-            t_sg = sg_from_api(float(target_value))
+            eff_t = float(target_value) - float(cfg["api_bias"] or 0.0)
+            t_sg = sg_from_api(eff_t)
             return sg - t_sg
         if key == "density":
             return p["dens15"] - float(target_value)
         if key == "flash":
             if p["flash_f"] is None:
                 return None
+            eff_t = float(target_value) - float(cfg["flash_bias_f"] or 0.0)
             m = "ethyl" if cfg["flash_method"] == "min" else cfg["flash_method"]
-            return flash_index(p["flash_f"], m) - flash_index(float(target_value), m)
+            return flash_index(p["flash_f"], m, cfg["flash_exponent"]) - flash_index(eff_t, m, cfg["flash_exponent"])
         if key == "pour":
             if p["pour_f"] is None:
                 return None
+            eff_t = float(target_value) - float(cfg["pour_bias_f"] or 0.0)
             m = "ethyl" if cfg["pour_method"] == "max" else cfg["pour_method"]
-            return pour_index(p["pour_f"], m) - pour_index(float(target_value), m)
+            return pour_index(p["pour_f"], m, cfg["pour_exponent"]) - pour_index(eff_t, m, cfg["pour_exponent"])
         if key in ("water", "bsw"):
             val = _reading_num(p["norm"], key, cfg["censored_mode"])
+            if val is None and cfg["missing_spec_mode"] == "zero_trace":
+                val = 0.0
             return (val - float(target_value)) if val is not None else None
         # Gravimetric specs: sulfur, alsi, vanadium, sodium, carbon, ash, sediment, asphaltenes, tan, h2s
         val = _reading_num(p["norm"], key, cfg["censored_mode"])
-        return sg * (val - float(target_value)) if val is not None else None
+        if val is None and cfg["missing_spec_mode"] == "zero_trace" and key in zero_trace_keys:
+            val = 0.0
+        eff_t = float(target_value) - (float(cfg["sulfur_bias_wt"] or 0.0) if key == "sulfur" else 0.0)
+        return sg * (val - eff_t) if val is not None else None
 
     ca = stream_coeff(comp_a_idx)
     cb = stream_coeff(comp_b_idx)
@@ -1159,7 +1350,10 @@ def sweep_two_components(
     if n < 2 or not (0 <= comp_a_idx < n and 0 <= comp_b_idx < n and comp_a_idx != comp_b_idx):
         return None
     cfg = clean_model_config(model_config)
-    props = [_extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"]) for c in components]
+    props = [
+        _extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"], walther_slope=cfg["walther_slope"])
+        for c in components
+    ]
     cur_vols = [resolve_component_bbl(c, p, total_bbl) for c, p in zip(components, props)]
     fixed_vol = sum(cur_vols[i] for i in range(n) if i not in (comp_a_idx, comp_b_idx))
     pool = (float(total_bbl) - fixed_vol) if (total_bbl and total_bbl > fixed_vol) else (cur_vols[comp_a_idx] + cur_vols[comp_b_idx])
@@ -1284,12 +1478,15 @@ def solve_linear_program(
         ub_rows.append(list(row))
         ub_rhs.append(shifted)
 
+    n_ineq = len(a_ub)
+    hi_row_for_var: list[int | None] = [None] * n_orig
     for j, h_val in enumerate(hi):
         if h_val is not None:
             if h_val < lo[j] - 1e-7:
                 return {"status": "infeasible", "x": None, "fun": None}
             row = [0.0] * n_orig
             row[j] = 1.0
+            hi_row_for_var[j] = len(ub_rows)
             ub_rows.append(row)
             ub_rhs.append(max(0.0, h_val - lo[j]))
 
@@ -1335,7 +1532,14 @@ def solve_linear_program(
     if m == 0:
         y_sol = [0.0 if cj >= 0 else (hi[j] - lo[j] if hi[j] is not None else 0.0) for j, cj in enumerate(c_y)]
         x_sol = [lj + yj for lj, yj in zip(lo, y_sol)]
-        return {"status": "optimal", "x": x_sol, "fun": sum(ci * xi for ci, xi in zip(c, x_sol))}
+        return {
+            "status": "optimal",
+            "x": x_sol,
+            "fun": sum(ci * xi for ci, xi in zip(c, x_sol)),
+            "dual_ub": [],
+            "dual_hi": [max(0.0, -cj) if hi[j] is not None else 0.0 for j, cj in enumerate(c_y)],
+            "dual_lo": [max(0.0, cj) for cj in c_y],
+        }
 
     n_real = n_orig + n_slacks
     art_for_row: list[int | None] = []
@@ -1411,291 +1615,1503 @@ def solve_linear_program(
         if b_col < n_orig:
             y_vals[b_col] = max(0.0, tableau[i][-1])
     x_vals = [lj + yj for lj, yj in zip(lo, y_vals)]
+    obj_row = tableau[m]
+    dual_ub = [max(0.0, float(obj_row[n_orig + i])) for i in range(n_ineq)]
+    dual_hi = [
+        max(0.0, float(obj_row[n_orig + hi_row_for_var[j]])) if hi_row_for_var[j] is not None else 0.0
+        for j in range(n_orig)
+    ]
+    dual_lo = [max(0.0, float(obj_row[j])) for j in range(n_orig)]
     return {
         "status": "optimal",
         "x": x_vals,
         "fun": val2 + const_offset,
+        "dual_ub": dual_ub,
+        "dual_hi": dual_hi,
+        "dual_lo": dual_lo,
     }
+
+
+_ZERO_TRACE_SPEC_KEYS = {
+    "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+    "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
+    "chlorides", "h2s",
+}
+
+_SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
+    "sulfur": (0.02, 0.01, "0.01 wt%"),
+    "visc50": (5.0, 10.0, "10 cSt"),
+    "api": (0.25, 0.5, "0.5 °API"),
+    "density": (2.0, 2.0, "2 kg/m³"),
+    "density_api": (2.0, 2.0, "2 kg/m³"),
+    "flash": (2.0, 2.0, "2 °F"),
+    "pour": (2.0, 2.0, "2 °F"),
+    "aniline": (2.0, 2.0, "2 °F"),
+    "cloud": (2.0, 2.0, "2 °F"),
+    "alsi": (2.0, 2.0, "2 mg/kg"),
+    "vanadium": (5.0, 5.0, "5 mg/kg"),
+    "sodium": (2.0, 2.0, "2 mg/kg"),
+    "nickel": (2.0, 2.0, "2 mg/kg"),
+    "water": (0.05, 0.05, "0.05 vol%"),
+    "bsw": (0.05, 0.05, "0.05 vol%"),
+    "sediment": (0.01, 0.01, "0.01 wt%"),
+    "carbon": (0.25, 0.25, "0.25 wt%"),
+    "ash": (0.01, 0.01, "0.01 wt%"),
+    "ccai": (3.0, 5.0, "5 CCAI"),
+}
+
+
+def _estimate_shrinkage_pct(props: list[dict], vols: list[float], cfg: dict) -> float:
+    eff = float(cfg.get("shrinkage_pct") or 0.0)
+    active = [(p, v) for p, v in zip(props, vols) if v > 1e-6]
+    gross_vol = sum(v for _, v in active)
+    if cfg.get("auto_shrinkage") and len(active) >= 2 and gross_vol > 1e-6:
+        mean_api = sum(v * p["api"] for p, v in active) / gross_vol
+        light = [(p, v) for p, v in active if p["api"] > mean_api + 0.5]
+        heavy = [(p, v) for p, v in active if p["api"] <= mean_api + 0.5]
+        lv = sum(v for _, v in light)
+        hv = sum(v for _, v in heavy)
+        if 0 < lv < gross_vol and hv > 0:
+            c_pct = 100.0 * lv / gross_vol
+            l_api = sum(v * p["api"] for p, v in light) / lv
+            h_api = sum(v * p["api"] for p, v in heavy) / hv
+            d_api = abs(l_api - h_api)
+            if d_api > 1.0:
+                eff = round(4.86e-8 * c_pct * ((100.0 - c_pct) ** 0.819) * (d_api ** 2.28), 3)
+    return eff
+
+
+def _clean_spec_aims(raw: Any) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for k, b in raw.items():
+        if k not in CUSTOM_RULE_CATALOG or not isinstance(b, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for bk in ("min", "max"):
+            v = b.get(bk)
+            if v in (None, ""):
+                continue
+            try:
+                entry[bk] = float(v)
+            except (TypeError, ValueError):
+                continue
+        if b.get("scale") in ("C", "F"):
+            entry["scale"] = b["scale"]
+        if "min" in entry or "max" in entry:
+            out[k] = entry
+    return out
+
+
+def compute_headroom_aims(
+    profile: dict | str | None = "USGC_MF_05",
+    headroom_pct: float | None = 4.0,
+    spec_aims: dict | None = None,
+    custom_limits: dict | None = None,
+) -> dict[str, dict]:
+    """Compute physics-aware buffered soft aims from active `profile["rules"]` merged with explicit `spec_aims`.
+
+    - Zero-origin concentration & viscosity specs (`sulfur`, `visc50`, `alsi`, `water`, `bsw`, `sediment`,
+      `ash`, `vanadium`, `sodium`, `nickel`, `carbon`, `h2s`, `tan`, `asphaltenes`, etc.):
+        * `max` L -> `L * (1 - p/100)`
+        * `min` L -> `L * (1 + p/100)`
+    - Scale-shifted / non-zero-origin properties:
+        * `api`: `min` -> `L + max(0.25, abs(L) * (p/100))`; `max` -> `L - max(0.25, abs(L) * (p/100))`
+        * `density` / `density_api`: `max` -> `L - 80 * (p/100)`; `min` -> `L + 80 * (p/100)`
+        * `flash`, `pour`, `aniline`, `cloud`: inset by `100 * (p/100)` °F (`= 55.56 * (p/100)` °C)
+        * `ccai`: `max` -> `L - 100 * (p/100)`; `min` -> `L + 100 * (p/100)`
+    - When both `min` and `max` exist on the same rule, insets are capped at `0.25 * (max - min)` so `min_aim < max_aim`.
+    - Explicit user-entered `spec_aims[key][dir]` ALWAYS override the automatic `p%` buffer for that bound.
+    """
+    prof = profile if isinstance(profile, dict) else build_effective_profile(profile, custom_limits)
+    p = _clean_float(headroom_pct, 4.0, 0.0, 25.0)
+    explicit = _clean_spec_aims(spec_aims)
+    if p <= 1e-9:
+        return copy.deepcopy(explicit)
+
+    auto_aims: dict[str, dict] = {}
+    for rule in prof.get("rules", []):
+        rk = rule["key"]
+        if rk == "density_api":
+            max_d = rule.get("max_density")
+            if max_d is not None and "max" not in explicit.get("density", {}) and "min" not in explicit.get("api", {}):
+                ins = 80.0 * (p / 100.0)
+                aim_d = round(float(max_d) - ins, 2)
+                if aim_d < float(max_d) - 1e-9:
+                    auto_aims.setdefault("density", {})["max"] = aim_d
+        elif rule.get("kind") == "temp" or rk in ("flash", "pour", "aniline", "cloud"):
+            lo_f = _c_to_f(rule["min_c"]) if rule.get("min_c") is not None else None
+            hi_f = _c_to_f(rule["max_c"]) if rule.get("max_c") is not None else None
+            ins_f = 100.0 * (p / 100.0)
+            if lo_f is not None and hi_f is not None:
+                ins_f = min(ins_f, 0.25 * max(0.0, hi_f - lo_f))
+            entry: dict[str, Any] = {"scale": "F"}
+            if lo_f is not None and ins_f > 1e-9:
+                entry["min"] = round(lo_f + ins_f, 2)
+            if hi_f is not None and ins_f > 1e-9:
+                entry["max"] = round(hi_f - ins_f, 2)
+            if "min" in entry or "max" in entry:
+                auto_aims[rk] = entry
+        elif rk == "api":
+            lo = float(rule["min"]) if rule.get("min") is not None else None
+            hi = float(rule["max"]) if rule.get("max") is not None else None
+            cap = 0.25 * max(0.0, hi - lo) if (lo is not None and hi is not None) else None
+            entry = {}
+            if lo is not None:
+                ins_lo = max(0.25, abs(lo) * (p / 100.0))
+                if cap is not None:
+                    ins_lo = min(ins_lo, cap)
+                if ins_lo > 1e-9:
+                    entry["min"] = round(lo + ins_lo, 2)
+            if hi is not None:
+                ins_hi = max(0.25, abs(hi) * (p / 100.0))
+                if cap is not None:
+                    ins_hi = min(ins_hi, cap)
+                if ins_hi > 1e-9:
+                    entry["max"] = round(hi - ins_hi, 2)
+            if entry:
+                auto_aims[rk] = entry
+        elif rk in ("density", "ccai"):
+            span = 80.0 if rk == "density" else 100.0
+            lo = float(rule["min"]) if rule.get("min") is not None else None
+            hi = float(rule["max"]) if rule.get("max") is not None else None
+            ins = span * (p / 100.0)
+            if lo is not None and hi is not None:
+                ins = min(ins, 0.25 * max(0.0, hi - lo))
+            entry = {}
+            if lo is not None and ins > 1e-9:
+                entry["min"] = round(lo + ins, 2)
+            if hi is not None and ins > 1e-9:
+                entry["max"] = round(hi - ins, 2)
+            if entry:
+                auto_aims[rk] = entry
+        elif rk in CUSTOM_RULE_CATALOG:
+            lo = float(rule["min"]) if rule.get("min") is not None else None
+            hi = float(rule["max"]) if rule.get("max") is not None else None
+            cap = 0.25 * max(0.0, hi - lo) if (lo is not None and hi is not None) else None
+            entry = {}
+            if lo is not None:
+                ins_lo = abs(lo) * (p / 100.0)
+                if cap is not None:
+                    ins_lo = min(ins_lo, cap)
+                if ins_lo > 1e-9:
+                    entry["min"] = round(lo + ins_lo, 5)
+            if hi is not None:
+                ins_hi = abs(hi) * (p / 100.0)
+                if cap is not None:
+                    ins_hi = min(ins_hi, cap)
+                if ins_hi > 1e-9:
+                    entry["max"] = round(hi - ins_hi, 5)
+            if entry:
+                auto_aims[rk] = entry
+
+    merged: dict[str, dict] = copy.deepcopy(auto_aims)
+    for k, eb in explicit.items():
+        is_temp = CUSTOM_RULE_CATALOG.get(k, {}).get("kind") == "temp"
+        if k not in merged:
+            merged[k] = copy.deepcopy(eb)
+            continue
+        cur = merged[k]
+        if is_temp and eb.get("scale") == "C" and cur.get("scale") == "F":
+            if "min" in cur:
+                cur["min"] = round(_f_to_c(cur["min"]), 2)
+            if "max" in cur:
+                cur["max"] = round(_f_to_c(cur["max"]), 2)
+            cur["scale"] = "C"
+        elif is_temp and eb.get("scale") == "F":
+            cur["scale"] = "F"
+        for bdir in ("min", "max"):
+            if bdir in eb:
+                cur[bdir] = eb[bdir]
+        if "min" in cur and "max" in cur and cur["min"] >= cur["max"]:
+            if "min" in eb and "max" not in eb:
+                cur.pop("max", None)
+            elif "max" in eb and "min" not in eb:
+                cur.pop("min", None)
+    return merged
+
+
+def _format_single_bound(prop_key: str, bdir: str, val: float) -> str:
+    op_sym = "≥" if bdir == "min" else "≤"
+    if prop_key == "sulfur":
+        if abs(val * 100.0 - round(val * 100.0)) < 1e-6:
+            return f"{op_sym} {val:.2f}%"
+        return f"{op_sym} {val:g}%"
+    if prop_key in ("flash", "pour", "aniline", "cloud"):
+        return f"{op_sym} {val:g} °F"
+    unit = CUSTOM_RULE_CATALOG.get(prop_key, {}).get("unit") or ("kg/m³" if prop_key == "density_api" else "")
+    return f"{op_sym} {val:g}{f' {unit}' if unit else ''}"
 
 
 def _build_linear_spec_constraints(
     props: list[dict],
     profile: dict,
     cfg: dict,
+    *,
+    ref_vols: list[float] | None = None,
+    spec_aims: dict[str, dict] | None = None,
+    explicit_aims: dict[str, dict] | None = None,
+    soft_specs: set[str] | None = None,
+    missing_policy: str | None = None,
 ) -> list[dict]:
-    """Convert every applicable rule in `profile` into an exact linear homogeneous constraint `a^T V <= 0`."""
+    """Convert every applicable rule (and optional soft aim) into an exact homogeneous constraint `a^T V <= 0`
+    matching `predict_blend()`'s active viscosity model, biases, shrinkage, missing-spec mode, and CCAI."""
     n = len(props)
-    constraints: list[dict] = []
+    soft_set = set(soft_specs or ())
+    expl_map = _clean_spec_aims(explicit_aims)
+    eff_missing = missing_policy if missing_policy in ("normalize", "zero_trace", "assume_limit") else cfg["missing_spec_mode"]
+    r_vols = ref_vols if (ref_vols and sum(ref_vols) > 1e-6) else [1.0] * n
+    shrink_pct = _estimate_shrinkage_pct(props, r_vols, cfg)
+    vol_factor = max(0.5, 1.0 - shrink_pct / 100.0)
+    api_bias = float(cfg.get("api_bias") or 0.0)
+    visc_bias = float(cfg.get("visc_bias_cst") or 0.0)
+    s_bias = float(cfg.get("sulfur_bias_wt") or 0.0)
+    fl_bias = float(cfg.get("flash_bias_f") or 0.0)
+    pr_bias = float(cfg.get("pour_bias_f") or 0.0)
 
-    def add_row(label: str, key: str, coeffs: list[float | None], scale_note: str):
-        # Only enforce a spec constraint if at least one stream reports it; streams missing a spec assume neutral (0)
+    constraints: list[dict] = []
+    hard_bound_map: dict[tuple[str, str], str] = {}
+
+    def add_row(
+        label: str,
+        prop_key: str,
+        row_id: str,
+        bound_dir: str,
+        limit_val: float,
+        coeffs: list[float | None],
+        weights: list[float],
+        scale_note: str,
+        *,
+        prop_label: str = "",
+        d_idx_d_unit: float = 1.0,
+        is_soft: bool = False,
+        is_aim: bool = False,
+    ):
+        single_str = _format_single_bound(prop_key, bound_dir, limit_val)
+        if not is_aim:
+            hard_bound_map[(prop_key, bound_dir)] = single_str
+            if prop_key == "density_api":
+                hard_bound_map[("density", "max")] = single_str
         if not any(c is not None for c in coeffs):
             return
         clean_c = [float(c) if c is not None else 0.0 for c in coeffs]
-        constraints.append({"label": label, "key": key, "coeffs": clean_c, "limit": scale_note})
+        tol_u, step_u, step_lbl = _SPEC_TOL_META.get(
+            prop_key,
+            (max(0.01, abs(limit_val) * 0.05 if limit_val else 0.1), 0.1, "0.1 unit"),
+        )
+        is_auto_buf = bool(is_aim and bound_dir not in expl_map.get(prop_key, {}))
+        constraints.append({
+            "label": label,
+            "prop_label": prop_label or CUSTOM_RULE_CATALOG.get(prop_key, {}).get("label") or label,
+            "key": row_id,
+            "prop_key": prop_key,
+            "bound_dir": bound_dir,
+            "limit_val": limit_val,
+            "limit": single_str if is_aim else scale_note,
+            "aim_limit_str": single_str,
+            "hard_limit_str": hard_bound_map.get((prop_key, bound_dir), ""),
+            "coeffs": clean_c,
+            "weights": weights,
+            "d_idx_d_unit": max(1e-9, float(d_idx_d_unit)),
+            "tol_unit": tol_u,
+            "step_unit": step_u,
+            "step_label": step_lbl,
+            "is_soft": bool(is_soft),
+            "is_aim": bool(is_aim),
+            "is_auto_buffer": is_auto_buf,
+        })
 
-    for rule in profile.get("rules", []):
+    def emit_rule(rule: dict, *, is_aim: bool = False):
         rk = rule["key"]
+        is_soft = is_aim or (rk in soft_set)
         lim_txt = _format_limit(rule)
+        tag = " (Aim)" if is_aim else ""
+
         if rk == "density_api":
-            max_d = rule["max_density"]
-            add_row("Density max", "density_api", [p["dens15"] - max_d for p in props], lim_txt)
+            max_d = float(rule["max_density"])
+            if abs(shrink_pct) > 1e-6 or abs(api_bias) > 1e-6:
+                sg_pre_bias = sg60_from_dens15(max_d)
+                eff_api_min = api_from_sg(sg_pre_bias) - api_bias
+                sg_ceil = sg_from_api(eff_api_min) * vol_factor
+                add_row(
+                    f"Density max{tag}", "density_api", f"density_api{'_aim' if is_aim else ''}",
+                    "max", max_d, [p["sg"] - sg_ceil for p in props], [1.0] * n, lim_txt,
+                    d_idx_d_unit=1.0 / 999.016, is_soft=is_soft, is_aim=is_aim,
+                )
+            else:
+                add_row(
+                    f"Density max{tag}", "density_api", f"density_api{'_aim' if is_aim else ''}",
+                    "max", max_d, [p["dens15"] - max_d for p in props], [1.0] * n, lim_txt,
+                    d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
+                )
         elif rk == "api":
             if rule.get("min") is not None:
-                # API >= min_api  <=>  SG <= sg_from_api(min_api)
-                max_sg = sg_from_api(rule["min"])
-                add_row("API min", "api", [p["sg"] - max_sg for p in props], lim_txt)
+                eff_min = float(rule["min"]) - api_bias
+                max_sg = sg_from_api(eff_min) * vol_factor
+                d_sg = abs(sg_from_api(eff_min - 0.5) - sg_from_api(eff_min + 0.5))
+                add_row(
+                    f"API min{tag}", "api", f"api_min{'_aim' if is_aim else ''}",
+                    "min", float(rule["min"]), [p["sg"] - max_sg for p in props], [1.0] * n, lim_txt,
+                    d_idx_d_unit=d_sg, is_soft=is_soft, is_aim=is_aim,
+                )
             if rule.get("max") is not None:
-                min_sg = sg_from_api(rule["max"])
-                add_row("API max", "api", [min_sg - p["sg"] for p in props], lim_txt)
+                eff_max = float(rule["max"]) - api_bias
+                min_sg = sg_from_api(eff_max) * vol_factor
+                d_sg = abs(sg_from_api(eff_max - 0.5) - sg_from_api(eff_max + 0.5))
+                add_row(
+                    f"API max{tag}", "api", f"api_max{'_aim' if is_aim else ''}",
+                    "max", float(rule["max"]), [min_sg - p["sg"] for p in props], [1.0] * n, lim_txt,
+                    d_idx_d_unit=d_sg, is_soft=is_soft, is_aim=is_aim,
+                )
         elif rk == "density":
-            if rule.get("max") is not None:
-                add_row("Density max", "density", [p["dens15"] - rule["max"] for p in props], lim_txt)
-            if rule.get("min") is not None:
-                add_row("Density min", "density", [rule["min"] - p["dens15"] for p in props], lim_txt)
+            for bdir in ("max", "min"):
+                if rule.get(bdir) is None:
+                    continue
+                lim_d = float(rule[bdir])
+                if abs(shrink_pct) > 1e-6 or abs(api_bias) > 1e-6:
+                    sg_lim_b = sg60_from_dens15(lim_d)
+                    sg_raw = sg_from_api(api_from_sg(sg_lim_b) - api_bias) * vol_factor
+                    coeffs = [(p["sg"] - sg_raw) if bdir == "max" else (sg_raw - p["sg"]) for p in props]
+                    d_u = 1.0 / 999.016
+                else:
+                    coeffs = [(p["dens15"] - lim_d) if bdir == "max" else (lim_d - p["dens15"]) for p in props]
+                    d_u = 1.0
+                add_row(
+                    f"Density {bdir}{tag}", "density", f"density_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, lim_d, coeffs, [1.0] * n, lim_txt,
+                    d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
+                )
         elif rk == "visc50":
-            if rule.get("max") is not None:
-                vbi_max = _vbi_from_cst(rule["max"])
+            for bdir in ("max", "min"):
+                if rule.get(bdir) is None:
+                    continue
+                raw_lim = float(rule[bdir])
+                eff_lim = max(0.3, raw_lim - visc_bias)
+                if cfg["visc_basis"] == "linear":
+                    idx_lim = eff_lim
+                    d_u = 1.0
+                    coeffs = [
+                        ((p["visc50"] - idx_lim) if bdir == "max" else (idx_lim - p["visc50"]))
+                        if p["visc50"] is not None else None
+                        for p in props
+                    ]
+                    wts = [1.0 if p["visc50"] is not None else 0.0 for p in props]
+                elif cfg["visc_basis"] == "mass":
+                    idx_lim = _d7152_index(eff_lim)
+                    d_u = abs(_d7152_index(eff_lim + 1.0) - _d7152_index(max(0.3, eff_lim - 1.0))) / 2.0
+                    coeffs = [
+                        (p["sg"] * ((_d7152_index(p["visc50"]) - idx_lim) if bdir == "max" else (idx_lim - _d7152_index(p["visc50"]))))
+                        if p["visc50"] is not None else None
+                        for p in props
+                    ]
+                    wts = [p["sg"] if p["visc50"] is not None else 0.0 for p in props]
+                else:
+                    idx_lim = _vbi_from_cst(eff_lim)
+                    d_u = abs(_vbi_from_cst(eff_lim + 1.0) - _vbi_from_cst(max(0.3, eff_lim - 1.0))) / 2.0
+                    coeffs = [
+                        ((_vbi_from_cst(p["visc50"]) - idx_lim) if bdir == "max" else (idx_lim - _vbi_from_cst(p["visc50"])))
+                        if p["visc50"] is not None else None
+                        for p in props
+                    ]
+                    wts = [1.0 if p["visc50"] is not None else 0.0 for p in props]
+                add_row(
+                    f"Viscosity @ 50°C {bdir}{tag}", "visc50", f"visc50_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, raw_lim, coeffs, wts, lim_txt,
+                    d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
+                )
+        elif rk == "flash":
+            for bkey, bdir in (("min_c", "min"), ("max_c", "max")):
+                if rule.get(bkey) is None:
+                    continue
+                lim_f = _c_to_f(rule[bkey])
+                eff_f = lim_f - fl_bias
+                m = "ethyl" if cfg["flash_method"] == "min" else cfg["flash_method"]
+                f_exp = cfg.get("flash_exponent")
+                idx_lim = flash_index(eff_f, m, f_exp)
+                d_u = abs(flash_index(eff_f - 1.0, m, f_exp) - flash_index(eff_f + 1.0, m, f_exp)) / 2.0
+                # Negative exponent: higher flash °F => smaller index
                 coeffs = [
-                    ((1.0 if cfg["visc_basis"] == "vol" else p["sg"]) * (_vbi_from_cst(p["visc50"]) - vbi_max))
-                    if p["visc50"] is not None else None
+                    ((flash_index(p["flash_f"], m, f_exp) - idx_lim) if bdir == "min" else (idx_lim - flash_index(p["flash_f"], m, f_exp)))
+                    if p["flash_f"] is not None else None
                     for p in props
                 ]
-                add_row("Viscosity @ 50°C max", "visc50_max", coeffs, lim_txt)
-            if rule.get("min") is not None:
-                vbi_min = _vbi_from_cst(rule["min"])
+                wts = [1.0 if p["flash_f"] is not None else 0.0 for p in props]
+                add_row(
+                    f"Flash point {bdir}{tag}", "flash", f"flash_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, round(lim_f, 1), coeffs, wts, lim_txt,
+                    d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
+                )
+        elif rk == "pour":
+            for bkey, bdir in (("max_c", "max"), ("min_c", "min")):
+                if rule.get(bkey) is None:
+                    continue
+                lim_f = _c_to_f(rule[bkey])
+                eff_f = lim_f - pr_bias
+                m = "ethyl" if cfg["pour_method"] == "max" else cfg["pour_method"]
+                p_exp = cfg.get("pour_exponent")
+                idx_lim = pour_index(eff_f, m, p_exp)
+                d_u = abs(pour_index(eff_f + 1.0, m, p_exp) - pour_index(eff_f - 1.0, m, p_exp)) / 2.0
                 coeffs = [
-                    ((1.0 if cfg["visc_basis"] == "vol" else p["sg"]) * (vbi_min - _vbi_from_cst(p["visc50"])))
-                    if p["visc50"] is not None else None
+                    ((pour_index(p["pour_f"], m, p_exp) - idx_lim) if bdir == "max" else (idx_lim - pour_index(p["pour_f"], m, p_exp)))
+                    if p["pour_f"] is not None else None
                     for p in props
                 ]
-                add_row("Viscosity @ 50°C min", "visc50_min", coeffs, lim_txt)
-        elif rk == "flash" and rule.get("min_c") is not None:
-            min_f = _c_to_f(rule["min_c"])
-            m = "ethyl" if cfg["flash_method"] == "min" else cfg["flash_method"]
-            # Because exponent x < 0, HIGHER flash temperature = SMALLER index!
-            # So T_blend >= min_f  <=>  IDX_blend <= flash_index(min_f)
-            idx_max = flash_index(min_f, m)
-            coeffs = [(flash_index(p["flash_f"], m) - idx_max) if p["flash_f"] is not None else None for p in props]
-            add_row("Flash point min", "flash", coeffs, lim_txt)
-        elif rk == "pour" and rule.get("max_c") is not None:
-            max_f = _c_to_f(rule["max_c"])
-            m = "ethyl" if cfg["pour_method"] == "max" else cfg["pour_method"]
-            idx_max = pour_index(max_f, m)
-            coeffs = [(pour_index(p["pour_f"], m) - idx_max) if p["pour_f"] is not None else None for p in props]
-            add_row("Pour point max", "pour", coeffs, lim_txt)
-        elif rk == "aniline" and rule.get("min_c") is not None:
-            min_f = _c_to_f(rule["min_c"])
-            coeffs = [(min_f - p["aniline_f"]) if p["aniline_f"] is not None else None for p in props]
-            add_row("Aniline point min", "aniline", coeffs, lim_txt)
+                wts = [1.0 if p["pour_f"] is not None else 0.0 for p in props]
+                add_row(
+                    f"Pour point {bdir}{tag}", "pour", f"pour_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, round(lim_f, 1), coeffs, wts, lim_txt,
+                    d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
+                )
+        elif rk == "aniline":
+            for bkey, bdir in (("min_c", "min"), ("max_c", "max")):
+                if rule.get(bkey) is None:
+                    continue
+                lim_f = _c_to_f(rule[bkey])
+                coeffs = [
+                    ((lim_f - p["aniline_f"]) if bdir == "min" else (p["aniline_f"] - lim_f))
+                    if p["aniline_f"] is not None else None
+                    for p in props
+                ]
+                wts = [1.0 if p["aniline_f"] is not None else 0.0 for p in props]
+                add_row(
+                    f"Aniline point {bdir}{tag}", "aniline", f"aniline_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, round(lim_f, 1), coeffs, wts, lim_txt,
+                    d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
+                )
+        elif rk == "cloud":
+            for bkey, bdir in (("max_c", "max"), ("min_c", "min")):
+                if rule.get(bkey) is None:
+                    continue
+                lim_f = _c_to_f(rule[bkey])
+                idx_lim = pour_index(lim_f, "ethyl")
+                d_u = abs(pour_index(lim_f + 1.0, "ethyl") - pour_index(lim_f - 1.0, "ethyl")) / 2.0
+                coeffs = [
+                    ((pour_index(p["cloud_f"], "ethyl") - idx_lim) if bdir == "max" else (idx_lim - pour_index(p["cloud_f"], "ethyl")))
+                    if p["cloud_f"] is not None else None
+                    for p in props
+                ]
+                wts = [1.0 if p["cloud_f"] is not None else 0.0 for p in props]
+                add_row(
+                    f"Cloud point {bdir}{tag}", "cloud", f"cloud_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, round(lim_f, 1), coeffs, wts, lim_txt,
+                    d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
+                )
+        elif rk == "ccai":
+            stream_ccais = [
+                calc_ccai(p["dens15"], p["visc50"]) if p["visc50"] is not None else None
+                for p in props
+            ]
+            if not any(v is not None for v in stream_ccais):
+                return
+            # Defect-correct linear CCAI model around `r_vols` so SLP matches ISO 8217 CCAI exactly
+            offset = 0.0
+            act_v = [(i, r_vols[i]) for i in range(n) if r_vols[i] > 1e-6 and stream_ccais[i] is not None]
+            if act_v:
+                v_sum = sum(v for _, v in act_v)
+                lin_ccai = sum(v * stream_ccais[i] for i, v in act_v) / v_sum
+                tot_m = sum(r_vols[i] * props[i]["sg"] for i in range(n) if r_vols[i] > 1e-6)
+                tot_g = sum(r_vols[i] for i in range(n) if r_vols[i] > 1e-6) or 1.0
+                b_sg_r = tot_m / max(1e-3, tot_g * vol_factor)
+                if abs(api_bias) > 1e-6:
+                    b_sg_r = sg_from_api(api_from_sg(b_sg_r) + api_bias)
+                b_dens_r = dens15_from_sg60(b_sg_r) if (abs(shrink_pct) > 1e-6 or abs(api_bias) > 1e-6) else (
+                    sum(r_vols[i] * props[i]["dens15"] for i in range(n) if r_vols[i] > 1e-6) / tot_g
+                )
+                if cfg["visc_basis"] == "mass":
+                    mw = sum(v * props[i]["sg"] for i, v in act_v) or 1.0
+                    b_v50_r = _cst_from_d7152(sum(v * props[i]["sg"] * _d7152_index(props[i]["visc50"]) for i, v in act_v) / mw)
+                elif cfg["visc_basis"] == "linear":
+                    b_v50_r = sum(v * props[i]["visc50"] for i, v in act_v) / v_sum
+                else:
+                    b_v50_r = _cst_from_vbi(sum(v * _vbi_from_cst(props[i]["visc50"]) for i, v in act_v) / v_sum)
+                b_v50_r = max(0.3, b_v50_r + visc_bias)
+                offset = calc_ccai(b_dens_r, b_v50_r) - lin_ccai
+            for bdir in ("max", "min"):
+                if rule.get(bdir) is None:
+                    continue
+                lim_c = float(rule[bdir])
+                coeffs = [
+                    (((sc + offset) - lim_c) if bdir == "max" else (lim_c - (sc + offset)))
+                    if sc is not None else None
+                    for sc in stream_ccais
+                ]
+                wts = [1.0 if sc is not None else 0.0 for sc in stream_ccais]
+                add_row(
+                    f"CCAI {bdir}{tag}", "ccai", f"ccai_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, lim_c, coeffs, wts, lim_txt,
+                    d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
+                )
         elif rk in ("water", "bsw"):
-            if rule.get("max") is not None:
-                coeffs = [
-                    (_reading_num(p["norm"], rk, cfg["censored_mode"]) - rule["max"])
-                    if _reading_num(p["norm"], rk, cfg["censored_mode"]) is not None else None
-                    for p in props
-                ]
-                add_row(f"{rule['label']} max", rk, coeffs, lim_txt)
-        elif rk != "ccai":
+            for bdir in ("max", "min"):
+                if rule.get(bdir) is None:
+                    continue
+                lim_w = float(rule[bdir])
+                coeffs: list[float | None] = []
+                wts: list[float] = []
+                has_known = any(_reading_num(p["norm"], rk, cfg["censored_mode"]) is not None for p in props)
+                if not has_known:
+                    continue
+                for p in props:
+                    rv = _reading_num(p["norm"], rk, cfg["censored_mode"])
+                    if rv is None and eff_missing == "zero_trace":
+                        rv = 0.0
+                    if rv is not None:
+                        coeffs.append((rv - lim_w) if bdir == "max" else (lim_w - rv))
+                        wts.append(1.0)
+                    else:
+                        coeffs.append(None)
+                        wts.append(0.0)
+                add_row(
+                    f"{rule['label']} {bdir}{tag}", rk, f"{rk}_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, lim_w, coeffs, wts, lim_txt,
+                    d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
+                )
+        else:
             # Gravimetric specs: sulfur, alsi, vanadium, sodium, carbon, ash, sediment, asphaltenes, tan, h2s, nickel
-            if rule.get("max") is not None:
-                coeffs = [
-                    (p["sg"] * (_reading_num(p["norm"], rk, cfg["censored_mode"]) - rule["max"]))
-                    if _reading_num(p["norm"], rk, cfg["censored_mode"]) is not None else None
-                    for p in props
-                ]
-                add_row(f"{rule['label']} max", f"{rk}_max", coeffs, lim_txt)
-            if rule.get("min") is not None:
-                coeffs = [
-                    (p["sg"] * (rule["min"] - _reading_num(p["norm"], rk, cfg["censored_mode"])))
-                    if _reading_num(p["norm"], rk, cfg["censored_mode"]) is not None else None
-                    for p in props
-                ]
-                add_row(f"{rule['label']} min", f"{rk}_min", coeffs, lim_txt)
+            has_known = any(_reading_num(p["norm"], rk, cfg["censored_mode"]) is not None for p in props)
+            if not has_known:
+                return
+            for bdir in ("max", "min"):
+                if rule.get(bdir) is None:
+                    continue
+                raw_lim = float(rule[bdir])
+                eff_lim = raw_lim - (s_bias if rk == "sulfur" else 0.0)
+                coeffs = []
+                wts = []
+                for p in props:
+                    rv = _reading_num(p["norm"], rk, cfg["censored_mode"])
+                    if rv is None and eff_missing == "zero_trace" and rk in _ZERO_TRACE_SPEC_KEYS:
+                        rv = 0.0
+                    if rv is not None:
+                        coeffs.append(p["sg"] * ((rv - eff_lim) if bdir == "max" else (eff_lim - rv)))
+                        wts.append(p["sg"])
+                    else:
+                        coeffs.append(None)
+                        wts.append(0.0)
+                add_row(
+                    f"{rule['label']} {bdir}{tag}", rk, f"{rk}_{bdir}{'_aim' if is_aim else ''}",
+                    bdir, raw_lim, coeffs, wts, lim_txt,
+                    d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
+                )
+
+    for rule in profile.get("rules", []):
+        emit_rule(rule, is_aim=False)
+
+    aims_clean = _clean_spec_aims(spec_aims)
+    if aims_clean:
+        aim_prof = build_effective_profile("CUSTOM", aims_clean)
+        for a_rule in aim_prof.get("rules", []):
+            emit_rule(a_rule, is_aim=True)
 
     return constraints
+
+
+def _classify_target_grade(
+    profile: dict,
+    spec_profile: str | None,
+    receiving_tank: dict | None,
+    components: list[dict],
+    props: list[dict],
+    censored_mode: str,
+) -> str | None:
+    """Classify target blend as 'LSFO' (<= 0.55% S) or 'HSFO' (> 0.55% S) for pricing-aware grade economics."""
+    s_rule = next((r for r in profile.get("rules", []) if r.get("key") == "sulfur" and r.get("max") is not None), None)
+    if s_rule is not None:
+        return "LSFO" if float(s_rule["max"]) <= 0.55 else "HSFO"
+    rt_grade = str((receiving_tank or {}).get("grade") or "").upper()
+    if "HSFO" in rt_grade:
+        return "HSFO"
+    if any(tok in rt_grade for tok in ("LSFO", "VLSFO", "ULSFO", "MF05", "MF 0.5")):
+        return "LSFO"
+    sp = str(spec_profile or "").upper()
+    if "HSFO" in sp:
+        return "HSFO"
+    if any(tok in sp for tok in ("MF_05", "LSFO", "VLSFO", "ULSFO")):
+        return "LSFO"
+    for c, p in zip(components, props):
+        if str(c.get("source_kind") or "").upper() == "HEEL":
+            sv = _reading_num(p["norm"], "sulfur", censored_mode)
+            if sv is not None:
+                return "LSFO" if sv <= 0.55 else "HSFO"
+    return None
+
+
+def _classify_stream_grade(comp: dict, prop: dict, censored_mode: str) -> str | None:
+    """Classify a blend stream as 'HSFO' (> 0.55% S) or 'LSFO' (<= 0.55% S) from COA sulfur, else grade/label."""
+    sv = _reading_num(prop["norm"], "sulfur", censored_mode)
+    if sv is not None:
+        return "HSFO" if sv > 0.55 else "LSFO"
+    txt = f"{comp.get('grade') or ''} {comp.get('label') or ''}".upper()
+    if "HSFO" in txt:
+        return "HSFO"
+    if any(tok in txt for tok in ("LSFO", "VLSFO", "ULSFO", "MGO", "ULSD")):
+        return "LSFO"
+    return None
 
 
 def optimize_blend(
     components: list[dict],
     *,
     objective: str = "min_cost",
+    volume_mode: str | None = None,
     target_total_bbl: float | None = None,
     min_total_bbl: float | None = None,
     max_total_bbl: float | None = None,
     whole_railcars: bool = True,
+    min_active_bbl: float | None = None,
+    max_active_streams: int | None = None,
+    prefer_fewer_streams: bool = True,
+    min_stream_share: float = 0.03,
+    grade_economics: bool = True,
+    price_basis: str = "bbl",
+    sell_price_per_bbl: float | None = None,
+    sell_price_per_mt: float | None = None,
+    unpriced_mode: str = "zero",
+    conserve_indices: list[int] | None = None,
+    burn_indices: list[int] | None = None,
+    custom_weights: list[float] | None = None,
+    giveaway_spec: str | None = None,
+    headroom_pct: float | None = 4.0,
+    spec_aims: dict | None = None,
+    soft_specs: list[str] | None = None,
+    missing_spec_policy: str | None = None,
     model_config: dict | None = None,
     spec_profile: str | None = "USGC_MF_05",
     custom_limits: dict | None = None,
     receiving_tank: dict | None = None,
+    blend_mode: str = "in_tank",
 ) -> dict:
-    """Solve multi-stream blend volumes to global optimality using exact linearized petroleum quality indices.
+    """First-principles fuel oil blend optimizer with exact physics parity, zero arbitrary defaults,
+    cardinality & semi-continuous transfer floors, discrete railcar B&B, shadow prices, and normalized slack recovery.
 
-    Objectives:
-      - 'min_cost': Minimize total blend cost ($/bbl), falling back to preserving light/low-S cutter if uncosted.
-      - 'min_cutter': Minimize volume of light / low-viscosity (<35 cSt or >18 °API) cutterstock streams.
-      - 'max_heavy': Maximize volume of heavy / high-sulfur / slurry streams.
-      - 'min_sulfur_giveaway': Drive blended sulfur as close as feasible to the profile's sulfur ceiling.
+    Supported `objective` values:
+      - 'min_change': Closest to current recipe (minimizes sum |V_i - V_cur| to fix off-spec blends cleanly).
+      - 'min_cost': Minimize blend cost ($/bbl or $/MT, zero fake proxy prices unless unpriced_mode='proxy').
+      - 'max_margin': Maximize net blend profit (Sell - Cost) accounting for shrinkage & density.
+      - 'stream_priority': Conserve (`conserve_indices`) and/or burn (`burn_indices`) specific operator-chosen streams.
+      - 'max_volume': Maximize total on-spec blend volume within tank safe fill and stream caps.
+      - 'min_volume': Minimize total blend volume around pinned/minimum streams (distressed parcel blend-off calculator).
+      - 'min_giveaway' / 'min_sulfur_giveaway': Minimize quality giveaway on `giveaway_spec` (default 'sulfur').
+      - 'custom_weights': Optimize explicit per-barrel weights (`custom_weights`).
+      - Legacy aliases: 'min_cutter', 'max_heavy'.
     """
     n = len(components)
     if n == 0:
-        raise ValueError("Add at least two blend streams before optimizing")
+        raise ValueError("Add at least one blend stream (or enable Shore Tank Pool) before optimizing")
 
     cfg = clean_model_config(model_config)
     profile = build_effective_profile(spec_profile, custom_limits)
-    props = [_extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"]) for c in components]
-    cur_vols = [resolve_component_bbl(c, p, target_total_bbl) for c, p in zip(components, props)]
-
-    # Determine total volume target / envelope
+    props = [
+        _extract_stream_props(
+            c.get("specs") or c.get("specs_snapshot") or [],
+            cfg["censored_mode"],
+            walther_slope=cfg["walther_slope"],
+        )
+        for c in components
+    ]
+    cur_vols = [
+        0.0 if c.get("_is_candidate") else resolve_component_bbl(c, p, target_total_bbl)
+        for c, p in zip(components, props)
+    ]
     cur_sum = sum(cur_vols)
-    tank_cap = float(receiving_tank["gross_safe_fill"]) if (receiving_tank and receiving_tank.get("gross_safe_fill")) else None
-    t_exact = float(target_total_bbl) if (target_total_bbl and float(target_total_bbl) > 0) else None
-    if t_exact is None and min_total_bbl is None and max_total_bbl is None:
-        t_exact = cur_sum if cur_sum > 0 else 50000.0
-    if tank_cap and t_exact and t_exact > tank_cap:
-        t_exact = tank_cap
+    obj = (objective or "min_change").strip().lower()
+    if obj == "min_sulfur_giveaway":
+        obj = "min_giveaway"
+        giveaway_spec = giveaway_spec or "sulfur"
 
-    # Per-stream bounds
-    bounds: list[tuple[float, float | None]] = []
+    # 1. Resolve Total Volume Mode transparently (no hidden 50,000 bbl or ±20% magic numbers)
+    tank_cap = (
+        float(receiving_tank["gross_safe_fill"])
+        if (receiving_tank and receiving_tank.get("gross_safe_fill") and blend_mode != "what_if")
+        else None
+    )
+    vmode = (volume_mode or "").strip().lower()
+    if vmode not in ("exact", "range", "free"):
+        if target_total_bbl not in (None, "") and float(target_total_bbl) > 0:
+            vmode = "exact"
+        elif min_total_bbl not in (None, "") or max_total_bbl not in (None, ""):
+            vmode = "range"
+        elif obj in ("max_volume", "min_volume", "max_margin"):
+            vmode = "free"
+        else:
+            vmode = "exact"
+
+    t_exact: float | None = None
+    lo_tot: float | None = None
+    hi_tot: float | None = None
+    if vmode == "exact":
+        raw_t = float(target_total_bbl) if (target_total_bbl not in (None, "") and float(target_total_bbl) > 0) else cur_sum
+        if raw_t <= 0:
+            raise ValueError("Set a Target Volume (> 0 bbl) or switch Volume Mode to Range / Free before optimizing.")
+        t_exact = min(raw_t, tank_cap) if tank_cap is not None else raw_t
+    elif vmode == "range":
+        lo_tot = float(min_total_bbl) if min_total_bbl not in (None, "") and float(min_total_bbl) >= 0 else 0.0
+        hi_tot = float(max_total_bbl) if max_total_bbl not in (None, "") and float(max_total_bbl) > 0 else tank_cap
+        if tank_cap is not None:
+            hi_tot = min(hi_tot, tank_cap) if hi_tot is not None else tank_cap
+        if hi_tot is not None and hi_tot < lo_tot - 1e-6:
+            raise ValueError(f"Minimum total volume ({lo_tot:,.0f} bbl) exceeds maximum cap ({hi_tot:,.0f} bbl).")
+    else:  # 'free'
+        fixed_floor = sum(cur_vols[i] for i, c in enumerate(components) if c.get("is_fixed") or c.get("source_kind") == "HEEL")
+        lo_tot = max(fixed_floor, 1.0)
+        hi_tot = tank_cap
+
+    # 2. Per-stream bounds + conservative min-flash / max-pour pruning
+    base_bounds: list[tuple[float, float | None]] = []
     for i, c in enumerate(components):
-        if c.get("is_fixed") or c.get("source_kind") == "HEEL":
-            v_fix = cur_vols[i]
-            bounds.append((v_fix, v_fix))
+        if c.get("is_fixed"):
+            v_fix = max(0.0, cur_vols[i])
+            base_bounds.append((v_fix, v_fix))
         else:
             lo_v = float(c["min_bbl"]) if c.get("min_bbl") not in (None, "") else 0.0
             hi_v = float(c["max_bbl"]) if c.get("max_bbl") not in (None, "") else tank_cap
-            bounds.append((max(0.0, lo_v), hi_v))
+            if hi_v is not None and tank_cap is not None:
+                hi_v = min(hi_v, tank_cap)
+            base_bounds.append((max(0.0, lo_v), hi_v))
 
-    # Build objective vector c
-    obj = objective.strip().lower()
-    c_vec: list[float] = []
-    for i, (comp, p) in enumerate(zip(components, props)):
-        if obj == "min_cost":
-            if comp.get("cost_per_bbl") not in (None, ""):
-                c_vec.append(float(comp["cost_per_bbl"]))
+    soft_set = set(soft_specs or ())
+    p_headroom = _clean_float(headroom_pct, 4.0, 0.0, 25.0)
+    explicit_aims = _clean_spec_aims(spec_aims)
+    eff_aims = compute_headroom_aims(profile, headroom_pct=p_headroom, spec_aims=explicit_aims)
+    if cfg["flash_method"] == "min" and "flash" not in soft_set:
+        fl_rule = next((r for r in profile.get("rules", []) if r["key"] == "flash" and r.get("min_c") is not None), None)
+        if fl_rule:
+            min_f = _c_to_f(fl_rule["min_c"]) - float(cfg.get("flash_bias_f") or 0.0)
+            valid_any = any(
+                (props[i]["flash_f"] is None or props[i]["flash_f"] >= min_f - 1e-6)
+                for i in range(n)
+            )
+            if valid_any:
+                for i, c in enumerate(components):
+                    if not c.get("is_fixed") and base_bounds[i][0] <= 0.0 and props[i]["flash_f"] is not None and props[i]["flash_f"] < min_f - 1e-6:
+                        base_bounds[i] = (0.0, 0.0)
+
+    if cfg["pour_method"] == "max" and "pour" not in soft_set:
+        pr_rule = next((r for r in profile.get("rules", []) if r["key"] == "pour" and r.get("max_c") is not None), None)
+        if pr_rule:
+            max_f = _c_to_f(pr_rule["max_c"]) - float(cfg.get("pour_bias_f") or 0.0)
+            valid_any = any(
+                (props[i]["pour_f"] is None or props[i]["pour_f"] <= max_f + 1e-6)
+                for i in range(n)
+            )
+            if valid_any:
+                for i, c in enumerate(components):
+                    if not c.get("is_fixed") and base_bounds[i][0] <= 0.0 and props[i]["pour_f"] is not None and props[i]["pour_f"] > max_f + 1e-6:
+                        base_bounds[i] = (0.0, 0.0)
+
+    # Validate volume feasibility of stream bounds up front for clear error messages
+    sum_lo = sum(b[0] for b in base_bounds)
+    req_ceil = t_exact if t_exact is not None else hi_tot
+    if req_ceil is not None and sum_lo > req_ceil + 1e-3:
+        raise ValueError(
+            f"Pinned / minimum stream volumes total {sum_lo:,.0f} bbl, exceeding the blend ceiling ({req_ceil:,.0f} bbl). "
+            "Unpin a stream or raise Target Volume."
+        )
+    if all(b[1] is not None for b in base_bounds):
+        sum_hi = sum(float(b[1]) for b in base_bounds if b[1] is not None)
+        req_floor = t_exact if t_exact is not None else (lo_tot or 0.0)
+        if sum_hi < req_floor - 1e-3:
+            raise ValueError(
+                f"Maximum available stream barrels total {sum_hi:,.0f} bbl, short of the {req_floor:,.0f} bbl target. "
+                "Add another tank/parcel, enable Shore Tank Pool, or lower Target Volume."
+            )
+
+    # Check cardinality compatibility with pinned non-heel streams
+    max_k = int(max_active_streams) if (max_active_streams not in (None, "", 0) and int(max_active_streams) > 0) else None
+    pinned_non_heel = [
+        i for i, c in enumerate(components)
+        if c.get("source_kind") != "HEEL" and base_bounds[i][0] > 1e-3
+    ]
+    if max_k is not None and len(pinned_non_heel) > max_k:
+        raise ValueError(
+            f"You have {len(pinned_non_heel)} non-heel streams pinned/floored (> 0 bbl), which exceeds Max Active Streams ({max_k})."
+        )
+
+    min_if_used = max(0.0, float(min_active_bbl or 0.0))
+
+    # 3. Build Objective Vector (zero hidden proxy formulas unless legacy `unpriced_mode='proxy'`)
+    p_basis = (price_basis or "bbl").strip().lower()
+    missing_cost_streams: list[str] = []
+    shrink_ref = _estimate_shrinkage_pct(props, cur_vols if cur_sum > 0 else [1.0] * n, cfg)
+    vol_factor_ref = max(0.5, 1.0 - shrink_ref / 100.0)
+
+    def stream_cost_per_bbl(idx: int) -> float:
+        comp = components[idx]
+        p = props[idx]
+        raw_c = comp.get("cost_per_bbl")
+        if p_basis == "mt" and comp.get("cost_per_mt") not in (None, ""):
+            api_cl = max(API_MIN, min(API_MAX, float(p["api"])))
+            return float(comp["cost_per_mt"]) / bbl_per_mt(api_cl)
+        if raw_c not in (None, ""):
+            val = float(raw_c)
+            if p_basis == "mt":
+                api_cl = max(API_MIN, min(API_MAX, float(p["api"])))
+                return val / bbl_per_mt(api_cl)
+            return val
+        if not comp.get("is_fixed") and comp.get("source_kind") != "HEEL":
+            missing_cost_streams.append(comp.get("label") or f"Stream {idx + 1}")
+        if unpriced_mode == "proxy":
+            s_val = _reading_num(p["norm"], "sulfur", cfg["censored_mode"]) or 1.0
+            return 80.0 - 5.0 * s_val + 0.4 * p["api"]
+        return 0.0
+
+    c_vec: list[float] = [0.0] * n
+    cons_set = set(int(i) for i in (conserve_indices or []) if 0 <= int(i) < n)
+    burn_set = set(int(i) for i in (burn_indices or []) if 0 <= int(i) < n)
+
+    if obj == "min_change":
+        c_vec = [0.0] * n
+    elif obj == "min_cost":
+        c_vec = [stream_cost_per_bbl(i) for i in range(n)]
+    elif obj == "max_margin":
+        for i in range(n):
+            c_bbl = stream_cost_per_bbl(i)
+            api_cl = max(API_MIN, min(API_MAX, float(props[i]["api"])))
+            if p_basis == "mt" and sell_price_per_mt not in (None, ""):
+                rev_bbl = float(sell_price_per_mt) / bbl_per_mt(api_cl)
+            elif sell_price_per_bbl not in (None, ""):
+                rev_bbl = (
+                    (float(sell_price_per_bbl) / bbl_per_mt(api_cl))
+                    if p_basis == "mt"
+                    else float(sell_price_per_bbl) * vol_factor_ref
+                )
             else:
-                # Fallback proxy: light low-sulfur cutter is scarcer/more expensive than heavy high-sulfur resid
-                s_val = _reading_num(p["norm"], "sulfur", cfg["censored_mode"]) or 1.0
-                c_vec.append(80.0 - 5.0 * s_val + 0.4 * p["api"])
-        elif obj == "min_cutter":
+                rev_bbl = 0.0
+            c_vec[i] = -(rev_bbl - c_bbl)
+    elif obj == "stream_priority":
+        for i in range(n):
+            if i in cons_set:
+                c_vec[i] = 1.0
+            elif i in burn_set:
+                c_vec[i] = -1.0
+            else:
+                c_vec[i] = 0.0
+    elif obj == "custom_weights":
+        cw = list(custom_weights or [])
+        c_vec = [float(cw[i]) if i < len(cw) and cw[i] not in (None, "") else 0.0 for i in range(n)]
+    elif obj == "max_volume":
+        c_vec = [-1.0] * n
+    elif obj == "min_volume":
+        c_vec = [1.0] * n
+    elif obj == "min_cutter":
+        for i, p in enumerate(props):
             is_cutter = (p["visc50"] is not None and p["visc50"] < 40.0) or p["api"] >= 18.0
-            c_vec.append(1.0 if is_cutter else 0.01)
-        elif obj == "max_heavy":
+            c_vec[i] = 1.0 if is_cutter else 0.01
+    elif obj == "max_heavy":
+        for i, p in enumerate(props):
             s_val = _reading_num(p["norm"], "sulfur", cfg["censored_mode"]) or 0.5
             is_heavy = (p["visc50"] is not None and p["visc50"] > 150.0) or p["api"] <= 13.0 or s_val > 0.8
-            c_vec.append(-1.0 if is_heavy else 0.05)
-        elif obj == "min_sulfur_giveaway":
-            s_val = _reading_num(p["norm"], "sulfur", cfg["censored_mode"]) or 0.0
-            c_vec.append(-p["sg"] * s_val)
+            c_vec[i] = -1.0 if is_heavy else 0.05
+    elif obj == "min_giveaway":
+        g_key = (giveaway_spec or "sulfur").strip().lower()
+        init_cons = _build_linear_spec_constraints(
+            props,
+            profile,
+            cfg,
+            ref_vols=cur_vols,
+            spec_aims=eff_aims,
+            explicit_aims=explicit_aims,
+            soft_specs=soft_set,
+            missing_policy=missing_spec_policy,
+        )
+        g_row = next((sc for sc in init_cons if sc["prop_key"] == g_key and not sc["is_aim"]), None)
+        if g_row is None and g_key == "api":
+            g_row = next((sc for sc in init_cons if sc["prop_key"] == "density_api" and not sc["is_aim"]), None)
+        if g_row is not None:
+            # `coeffs` satisfies `coeffs^T V <= 0` at limit; minimizing `-coeffs^T V` drives blend right up to the buffered aim
+            # (Tier-3 soft aim penalty is >= 50x per tol_unit vs <= 1x giveaway reward, while hard limit stays strictly enforced).
+            scale_g = max(
+                1e-9,
+                g_row["tol_unit"] * g_row["d_idx_d_unit"],
+                max(abs(x) for x in g_row["coeffs"]),
+            )
+            c_vec = [-x / scale_g for x in g_row["coeffs"]]
         else:
-            c_vec.append(1.0)
+            # Fallback if spec has no active rule: maximize sulfur/visc/density or minimize API/flash
+            for i, p in enumerate(props):
+                if g_key == "visc50" and p["visc50"] is not None:
+                    c_vec[i] = -_vbi_from_cst(p["visc50"])
+                elif g_key == "api":
+                    c_vec[i] = -p["sg"]
+                else:
+                    sv = _reading_num(p["norm"], g_key, cfg["censored_mode"]) or 0.0
+                    c_vec[i] = -p["sg"] * sv
 
-    spec_cons = _build_linear_spec_constraints(props, profile, cfg)
-    a_ub = [sc["coeffs"] for sc in spec_cons]
-    b_ub = [0.0 for _ in spec_cons]
-    a_eq: list[list[float]] = []
-    b_eq: list[float] = []
+    # 3b. Sulfur Grade Economics (Pricing-Aware: prefer upgrading HSFO -> LSFO, avoid downgrading LSFO -> HSFO)
+    target_grade = _classify_target_grade(profile, spec_profile, receiving_tank, components, props, cfg["censored_mode"])
+    stream_grades = [_classify_stream_grade(components[i], props[i], cfg["censored_mode"]) for i in range(n)]
+    has_real_price = [
+        (components[i].get("cost_per_bbl") not in (None, ""))
+        or (p_basis == "mt" and components[i].get("cost_per_mt") not in (None, ""))
+        for i in range(n)
+    ]
+    any_real_price = any(has_real_price)
+    base_obj_mag = max(1.0, max((abs(v) for v in c_vec), default=1.0))
 
-    if t_exact is not None:
-        a_eq.append([1.0] * n)
-        b_eq.append(t_exact)
-    else:
-        lo_tot = float(min_total_bbl) if min_total_bbl not in (None, "") else max(1000.0, cur_sum * 0.8)
-        hi_tot = float(max_total_bbl) if max_total_bbl not in (None, "") else (tank_cap or max(lo_tot, cur_sum * 1.2))
-        a_ub.append([-1.0] * n)
-        b_ub.append(-lo_tot)
-        a_ub.append([1.0] * n)
-        b_ub.append(hi_tot)
+    if grade_economics and target_grade in ("LSFO", "HSFO"):
+        priced_vals = [abs(c_vec[i]) for i in range(n) if has_real_price[i]]
+        max_priced = max(priced_vals) if priced_vals else 0.0
+        for i in range(n):
+            if components[i].get("is_fixed") or str(components[i].get("source_kind") or "").upper() == "HEEL":
+                continue
+            sg_lbl = stream_grades[i]
+            if sg_lbl is None:
+                continue
 
-    if tank_cap is not None and t_exact is None:
-        a_ub.append([1.0] * n)
-        b_ub.append(tank_cap)
+            if target_grade == "HSFO" and sg_lbl == "LSFO":
+                # Avoid downgrading expensive LSFO into an HSFO blend unless physically required or explicitly priced/burned
+                if obj in ("min_cost", "max_margin"):
+                    if not has_real_price[i]:
+                        c_vec[i] += max(20.0, max_priced * 1.25)
+                    else:
+                        c_vec[i] += 1e-3  # tie-breaker only; respect explicit user prices
+                elif obj == "min_change":
+                    c_vec[i] += 2.5
+                elif obj == "max_volume":
+                    c_vec[i] += 1.15  # -1.0 + 1.15 = +0.15 -> never pad HSFO volume with LSFO, only use min needed
+                elif obj == "min_volume":
+                    c_vec[i] += 0.50
+                elif obj == "min_giveaway":
+                    c_vec[i] += 0.35 * base_obj_mag
+                elif obj == "stream_priority":
+                    if i not in burn_set:
+                        c_vec[i] += 0.25 * base_obj_mag
+                else:
+                    c_vec[i] += 0.25 * base_obj_mag
 
-    lp_res = solve_linear_program(c_vec, a_ub, b_ub, a_eq, b_eq, bounds)
+            elif target_grade == "LSFO" and sg_lbl == "HSFO":
+                # Prefer upgrading cheap HSFO barrels into an LSFO blend within spec & buffer limits
+                if obj in ("min_cost", "max_margin"):
+                    if not has_real_price[i]:
+                        c_vec[i] -= 15.0
+                    else:
+                        c_vec[i] -= 1e-3  # tie-breaker only; respect explicit user prices
+                elif obj == "min_change":
+                    c_vec[i] -= 0.35
+                elif obj == "max_volume":
+                    c_vec[i] -= 0.25
+                elif obj == "min_volume":
+                    c_vec[i] -= 0.15
+                elif obj == "min_giveaway":
+                    c_vec[i] -= 0.15 * base_obj_mag
+                elif obj == "stream_priority":
+                    if i not in cons_set:
+                        c_vec[i] -= 0.20 * base_obj_mag
+                else:
+                    c_vec[i] -= 0.20 * base_obj_mag
+
+    obj_mag = max(1.0, max((abs(v) for v in c_vec), default=1.0))
+
+    # 4. Core Continuous Subproblem Solver (with L1 tie-breaker + Tiered Soft Aims/Slacks)
+    def solve_subproblem(
+        sub_bounds: list[tuple[float, float | None]],
+        ref_v: list[float],
+        *,
+        allow_hard_relax: bool = False,
+    ) -> dict:
+        cons = _build_linear_spec_constraints(
+            props,
+            profile,
+            cfg,
+            ref_vols=ref_v,
+            spec_aims=eff_aims,
+            explicit_aims=explicit_aims,
+            soft_specs=soft_set,
+            missing_policy=missing_spec_policy,
+        )
+        hard_cons = [sc for sc in cons if not sc["is_soft"]]
+        soft_cons = [sc for sc in cons if sc["is_soft"]]
+
+        # Variables:
+        #   0 .. n-1                  : V_i (stream volumes)
+        #   n .. 3n-1                 : d_i^+, d_i^- >= 0 with V_i - d_i^+ + d_i^- = cur_vols[i]
+        #   3n .. 3n+m_soft-1         : slacks for soft specs & aims
+        #   (if allow_hard_relax)     : + m_hard slacks for hard specs
+        m_soft = len(soft_cons)
+        m_hard = len(hard_cons) if allow_hard_relax else 0
+        tie_w = 1.0 if obj == "min_change" else (1e-5 * obj_mag)
+        d_weights: list[float] = []
+        for i in range(n):
+            cand_mult = 1.25 if components[i].get("_is_candidate") else 1.0
+            d_weights.extend([tie_w * cand_mult, tie_w * cand_mult])
+
+        ref_tot = max(1000.0, t_exact or sum(ref_v) or 10000.0)
+
+        def slack_penalty(sc: dict, tier_mult: float) -> float:
+            w_avg = sum(sc["weights"]) / max(1, sum(1 for w in sc["weights"] if w > 0)) if any(w > 0 for w in sc["weights"]) else 1.0
+            denom = max(1e-6, sc["tol_unit"] * sc["d_idx_d_unit"] * w_avg * ref_tot)
+            return tier_mult * obj_mag * ref_tot / denom
+
+        soft_penalties = [
+            slack_penalty(sc, 50.0 if sc["is_aim"] else 1e4)
+            for sc in soft_cons
+        ]
+        hard_penalties = [slack_penalty(sc, 1e7) for sc in hard_cons] if allow_hard_relax else []
+
+        c_ext = [*c_vec, *d_weights, *soft_penalties, *hard_penalties]
+        n_aux = 2 * n + m_soft + m_hard
+
+        a_ub_lp: list[list[float]] = []
+        b_ub_lp: list[float] = []
+
+        # Hard spec constraints (first `len(hard_cons)` inequality rows!)
+        for h_idx, sc in enumerate(hard_cons):
+            aux = [0.0] * n_aux
+            if allow_hard_relax:
+                aux[2 * n + m_soft + h_idx] = -1.0
+            a_ub_lp.append([*sc["coeffs"], *aux])
+            b_ub_lp.append(0.0)
+
+        # Soft spec & aim constraints
+        for s_idx, sc in enumerate(soft_cons):
+            aux = [0.0] * n_aux
+            aux[2 * n + s_idx] = -1.0
+            a_ub_lp.append([*sc["coeffs"], *aux])
+            b_ub_lp.append(0.0)
+
+        # Volume inequality constraints (if range / free)
+        if t_exact is None:
+            if lo_tot is not None and lo_tot > 0:
+                a_ub_lp.append([*([-1.0] * n), *([0.0] * n_aux)])
+                b_ub_lp.append(-lo_tot)
+            if hi_tot is not None:
+                a_ub_lp.append([*([1.0] * n), *([0.0] * n_aux)])
+                b_ub_lp.append(hi_tot)
+
+        a_eq_lp: list[list[float]] = []
+        b_eq_lp: list[float] = []
+        if t_exact is not None:
+            a_eq_lp.append([*([1.0] * n), *([0.0] * n_aux)])
+            b_eq_lp.append(t_exact)
+
+        # L1 deviation equalities: V_i - d_i^+ + d_i^- = cur_vols[i]
+        for i in range(n):
+            row_eq = [0.0] * (n + n_aux)
+            row_eq[i] = 1.0
+            row_eq[n + 2 * i] = -1.0
+            row_eq[n + 2 * i + 1] = 1.0
+            a_eq_lp.append(row_eq)
+            b_eq_lp.append(cur_vols[i])
+
+        bounds_lp = [*sub_bounds, *((0.0, None) for _ in range(n_aux))]
+        res = solve_linear_program(c_ext, a_ub_lp, b_ub_lp, a_eq_lp, b_eq_lp, bounds_lp)
+        if res["status"] != "optimal" or res.get("x") is None:
+            return {"status": res["status"], "x": None}
+
+        x_all = res["x"]
+        vols = [max(0.0, float(v)) for v in x_all[:n]]
+        soft_slacks = x_all[3 * n : 3 * n + m_soft]
+        hard_slacks = x_all[3 * n + m_soft :] if allow_hard_relax else []
+        primary_fun = (
+            sum(abs(vols[i] - cur_vols[i]) + c_vec[i] * vols[i] for i in range(n))
+            if obj == "min_change"
+            else sum(c_vec[i] * vols[i] for i in range(n))
+        )
+        return {
+            "status": "relaxed" if (allow_hard_relax and any(hs > 1e-5 for hs in hard_slacks)) else "optimal",
+            "x": vols,
+            "lp_fun": res["fun"],
+            "primary_fun": primary_fun,
+            "hard_cons": hard_cons,
+            "soft_cons": soft_cons,
+            "soft_slacks": soft_slacks,
+            "soft_penalties": soft_penalties,
+            "hard_slacks": hard_slacks,
+            "dual_ub": res.get("dual_ub") or [],
+            "dual_hi": (res.get("dual_hi") or [])[:n],
+            "dual_lo": (res.get("dual_lo") or [])[:n],
+            "bounds_used": sub_bounds,
+        }
+
+    def solve_with_slp(sub_bounds: list[tuple[float, float | None]]) -> dict:
+        ref_v = list(cur_vols) if cur_sum > 1e-3 else [1000.0] * n
+        s1 = solve_subproblem(sub_bounds, ref_v, allow_hard_relax=False)
+        if s1.get("x") is None:
+            return s1
+        # Second SLP pass if non-linear CCAI or auto_shrinkage is present
+        has_nl = bool(cfg.get("auto_shrinkage")) or any(r["key"] == "ccai" for r in profile.get("rules", []))
+        if has_nl:
+            s2 = solve_subproblem(sub_bounds, s1["x"], allow_hard_relax=False)
+            if s2.get("x") is not None:
+                return s2
+        return s1
+
+    # 5. Cardinality (`max_active_streams`) & Semi-Continuous Floor (`min_if_used`) Branch-and-Bound
+    opt_candidates = [
+        i for i, c in enumerate(components)
+        if c.get("source_kind") != "HEEL" and not c.get("is_fixed") and base_bounds[i][0] <= 1e-6
+    ]
+    needs_combinatorial = (max_k is not None) or (min_if_used > 1e-6) or any(
+        (c.get("min_if_used_bbl") or 0) > 1e-6 for c in components
+    )
+
+    def stream_floor_if_used(idx: int) -> float:
+        c_fl = float(components[idx].get("min_if_used_bbl") or 0.0)
+        return max(min_if_used, c_fl)
+
+    best_sol = solve_with_slp(base_bounds)
+    if best_sol.get("x") is not None and needs_combinatorial:
+        x0 = best_sol["x"]
+        active_non_heel = [i for i in range(n) if components[i].get("source_kind") != "HEEL" and x0[i] > 1e-3]
+        floor_violations = [
+            i for i in opt_candidates
+            if 1e-3 < x0[i] < stream_floor_if_used(i) - 1e-3
+        ]
+        card_violated = max_k is not None and len(active_non_heel) > max_k
+        if card_violated or floor_violations:
+            # Depth-first / best-bound branch-and-bound over optional non-heel streams
+            incumbent: dict | None = None
+            nodes_visited = [0]
+
+            def search_bnb(b_cur: list[tuple[float, float | None]], forced_on: set[int]):
+                nonlocal incumbent
+                if nodes_visited[0] >= 240:
+                    return
+                nodes_visited[0] += 1
+                if max_k is not None and len(forced_on) + len(pinned_non_heel) > max_k:
+                    return
+                node_sol = solve_with_slp(b_cur)
+                if node_sol.get("x") is None:
+                    return
+                if incumbent is not None and node_sol["lp_fun"] >= incumbent["lp_fun"] - 1e-7:
+                    return
+                xv = node_sol["x"]
+                act_nh = [i for i in range(n) if components[i].get("source_kind") != "HEEL" and xv[i] > 1e-3]
+                viol_fl = [
+                    i for i in opt_candidates
+                    if i not in forced_on and 1e-3 < xv[i] < stream_floor_if_used(i) - 1e-3
+                ]
+                if (max_k is None or len(act_nh) <= max_k) and not viol_fl:
+                    incumbent = node_sol
+                    return
+
+                # Pick branching variable: either a floor-violating stream or smallest positive optional stream
+                if viol_fl:
+                    br_i = min(viol_fl, key=lambda idx: xv[idx])
+                else:
+                    free_pos = [i for i in opt_candidates if i not in forced_on and xv[i] > 1e-3]
+                    if not free_pos:
+                        return
+                    br_i = min(free_pos, key=lambda idx: xv[idx])
+
+                # Branch 1: turn stream OFF (V = 0) if cardinality exceeded or volume < half of floor; else ON first
+                fl_req = max(1e-3, stream_floor_if_used(br_i))
+                try_off_first = (max_k is not None and len(act_nh) > max_k) or (xv[br_i] < 0.5 * fl_req)
+
+                def branch_off():
+                    b_off = list(b_cur)
+                    b_off[br_i] = (0.0, 0.0)
+                    search_bnb(b_off, forced_on)
+
+                def branch_on():
+                    hi_b = b_cur[br_i][1]
+                    if hi_b is not None and hi_b < fl_req - 1e-6:
+                        return
+                    b_on = list(b_cur)
+                    b_on[br_i] = (max(b_cur[br_i][0], fl_req), hi_b)
+                    search_bnb(b_on, {*forced_on, br_i})
+
+                if try_off_first:
+                    branch_off()
+                    branch_on()
+                else:
+                    branch_on()
+                    branch_off()
+
+            search_bnb(base_bounds, set())
+            if incumbent is not None:
+                best_sol = incumbent
+            else:
+                best_sol = {"status": "infeasible", "x": None}
+
+    # 5b. Stream-Parsimony & Micro-Sliver Consolidation Pass
+    # When feasible without breaking hard specs (or materially degrading objective/aims), prefer fewer
+    # non-heel streams and eliminate operational micro-slivers (default < 3% of blend volume).
+    streams_consolidated = 0
+    sliver_frac = max(0.0, min(0.15, float(min_stream_share or 0.0)))
+    if best_sol.get("x") is not None and prefer_fewer_streams and len(opt_candidates) >= 1:
+        baseline_sol = best_sol
+        cur_sol = best_sol
+        cur_bounds = list(best_sol["bounds_used"])
+        tot_ref = max(1.0, sum(baseline_sol["x"]))
+
+        hard_lim_map: dict[tuple[str, str], float] = {
+            (sc["prop_key"], sc["bound_dir"]): float(sc["limit_val"])
+            for sc in (baseline_sol.get("hard_cons") or [])
+            if sc.get("limit_val") is not None
+        }
+
+        def _active_opt(sol: dict) -> list[int]:
+            xv = sol["x"]
+            return [i for i in opt_candidates if xv[i] > 1e-2]
+
+        def _sliver_opt(sol: dict) -> list[int]:
+            xv = sol["x"]
+            tv = max(1.0, sum(xv))
+            return [i for i in opt_candidates if 1e-2 < xv[i] and (xv[i] / tv) < sliver_frac]
+
+        def _expl_soft_viol(sol: dict) -> float:
+            xv = sol["x"]
+            tv = max(1.0, sum(xv))
+            total_v = 0.0
+            for sc, ss in zip(sol.get("soft_cons") or [], sol.get("soft_slacks") or []):
+                if sc.get("is_auto_buffer"):
+                    continue
+                w_tot = sum(w * v for w, v in zip(sc["weights"], xv)) or tv
+                total_v += ss / max(1e-9, w_tot * sc["d_idx_d_unit"] * sc["tol_unit"])
+            return total_v
+
+        def _auto_buf_slacks(sol: dict) -> dict[tuple[str, str], tuple[float, float, float]]:
+            xv = sol["x"]
+            tv = max(1.0, sum(xv))
+            out_m: dict[tuple[str, str], tuple[float, float, float]] = {}
+            for sc, ss in zip(sol.get("soft_cons") or [], sol.get("soft_slacks") or []):
+                if not sc.get("is_auto_buffer"):
+                    continue
+                w_tot = sum(w * v for w, v in zip(sc["weights"], xv)) or tv
+                ss_u = ss / max(1e-9, w_tot * sc["d_idx_d_unit"])
+                k_pair = (sc["prop_key"], sc["bound_dir"])
+                h_lim = hard_lim_map.get(k_pair)
+                a_lim = sc.get("limit_val")
+                buf_w = abs(h_lim - float(a_lim)) if (h_lim is not None and a_lim is not None) else sc["tol_unit"]
+                out_m[k_pair] = (ss_u, buf_w, sc["tol_unit"])
+            return out_m
+
+        def _per_stream_budget(is_sliver: bool) -> float:
+            if obj in ("min_cost", "max_margin"):
+                return (0.20 if is_sliver else 0.05) * tot_ref
+            if obj in ("max_volume", "min_volume"):
+                return (0.03 if is_sliver else 0.01) * tot_ref
+            if obj == "min_change":
+                return (0.06 if is_sliver else 0.02) * tot_ref
+            return (0.04 if is_sliver else 0.015) * obj_mag * tot_ref
+
+        base_act_cnt = len(_active_opt(baseline_sol))
+        base_expl_soft = _expl_soft_viol(baseline_sol)
+        base_auto_buf = _auto_buf_slacks(baseline_sol)
+        accum_budget = 0.0
+
+        for _ in range(len(opt_candidates)):
+            cur_act = _active_opt(cur_sol)
+            cur_sliv = set(_sliver_opt(cur_sol))
+            if not cur_act or (len(cur_act) == 1 and not cur_sliv):
+                break
+
+            best_cand: dict | None = None
+            best_score: tuple | None = None
+            best_step_budget = 0.0
+
+            for drop_i in cur_act:
+                was_sliver = drop_i in cur_sliv
+                b_try = list(cur_bounds)
+                b_try[drop_i] = (0.0, 0.0)
+                cand = solve_with_slp(b_try)
+                if cand.get("x") is None or cand.get("status") != "optimal":
+                    continue
+                # Respect explicit user cardinality & semi-continuous transfer floors
+                if needs_combinatorial:
+                    cx = cand["x"]
+                    c_act_nh = [i for i in range(n) if components[i].get("source_kind") != "HEEL" and cx[i] > 1e-3]
+                    if max_k is not None and len(c_act_nh) > max_k:
+                        continue
+                    if any(1e-3 < cx[j] < stream_floor_if_used(j) - 1e-3 for j in opt_candidates):
+                        continue
+
+                cand_act = _active_opt(cand)
+                cand_sliv = _sliver_opt(cand)
+                strictly_fewer = len(cand_act) < len(cur_act)
+                cleaner_swap = (len(cand_act) == len(cur_act)) and was_sliver and (len(cand_sliv) < len(cur_sliv))
+                if not strictly_fewer and not cleaner_swap:
+                    continue
+
+                if _expl_soft_viol(cand) > base_expl_soft + 1e-3:
+                    continue
+
+                # Preserve full safety buffer for normal stream consolidation; for tiny <3% slivers allow
+                # at most half of the auto-buffer width to flex rather than lining up a whole extra tank.
+                cand_auto = _auto_buf_slacks(cand)
+                buf_ok = True
+                for k_pair, (c_ss, buf_w, tol_u) in cand_auto.items():
+                    b_ss = base_auto_buf.get(k_pair, (0.0, buf_w, tol_u))[0]
+                    max_extra = (0.5 * buf_w) if was_sliver else max(1e-4, 0.02 * tol_u)
+                    if c_ss > b_ss + max_extra + 1e-6:
+                        buf_ok = False
+                        break
+                if not buf_ok:
+                    continue
+
+                n_dropped = max(0, len(cur_act) - len(cand_act))
+                step_budget = _per_stream_budget(was_sliver)
+                if n_dropped > 1:
+                    step_budget += (n_dropped - 1) * _per_stream_budget(False)
+
+                if cand["primary_fun"] > baseline_sol["primary_fun"] + accum_budget + step_budget + 1e-6:
+                    continue
+
+                score = (
+                    0 if was_sliver else 1,
+                    len(cand_sliv),
+                    len(cand_act),
+                    cand["primary_fun"],
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_cand = cand
+                    best_step_budget = step_budget
+
+            if best_cand is None:
+                break
+            cur_sol = best_cand
+            cur_bounds = list(best_cand["bounds_used"])
+            accum_budget += best_step_budget
+
+        streams_consolidated = max(0, base_act_cnt - len(_active_opt(cur_sol)))
+        best_sol = cur_sol
+
     relaxed = False
     violated_notes: list[str] = []
+    infeasibility_details: list[dict] = []
 
-    if lp_res["status"] != "optimal":
-        # OMS-style Soft-Constraint Relaxation: add non-negative slack variable s_k >= 0 to each spec constraint
-        # with heavy penalty M so we always find the closest physically achievable recipe and pinpoint why it failed!
-        m_spec = len(spec_cons)
-        if m_spec > 0:
-            big_m = 1e5
-            c_soft = [*c_vec, *([big_m] * m_spec)]
-            a_ub_soft: list[list[float]] = []
-            b_ub_soft: list[float] = []
-            for k_idx, sc in enumerate(spec_cons):
-                slack_cols = [0.0] * m_spec
-                slack_cols[k_idx] = -1.0  # a^T V - s_k <= 0
-                a_ub_soft.append([*sc["coeffs"], *slack_cols])
-                b_ub_soft.append(0.0)
-            for extra_row, extra_rhs in zip(a_ub[m_spec:], b_ub[m_spec:]):
-                a_ub_soft.append([*extra_row, *([0.0] * m_spec)])
-                b_ub_soft.append(extra_rhs)
-            a_eq_soft = [[*row, *([0.0] * m_spec)] for row in a_eq]
-            bounds_soft = [*bounds, *((0.0, None) for _ in range(m_spec))]
-            soft_res = solve_linear_program(c_soft, a_ub_soft, b_ub_soft, a_eq_soft, b_eq, bounds_soft)
-            if soft_res["status"] == "optimal":
-                relaxed = True
-                x_full = soft_res["x"]
-                sol_vols = x_full[:n]
-                slacks = x_full[n:]
-                for sc, sk in zip(spec_cons, slacks):
-                    if sk > 1e-4:
-                        violated_notes.append(f"{sc['label']} ({sc['limit']})")
-                lp_res = {"status": "soft_optimal", "x": sol_vols}
+    if best_sol.get("x") is None:
+        # Tiered Scale-Normalized Soft Relaxation to find closest physically achievable recipe + exact achievable bounds
+        soft_try = solve_subproblem(base_bounds, cur_vols if cur_sum > 1e-3 else [1000.0] * n, allow_hard_relax=True)
+        if soft_try.get("x") is None:
+            raise ValueError(
+                "Volume bounds conflict with the target blend size (check pinned streams, minimum transfer floor, and tank safe fill)."
+            )
+        relaxed = True
+        best_sol = soft_try
+        tot_soft_v = sum(best_sol["x"]) or 1.0
+        for sc, hs in zip(best_sol["hard_cons"], best_sol["hard_slacks"]):
+            if hs > 1e-4:
+                # Compute exact physically achievable best value for this spec given stream & volume bounds
+                ach_txt = ""
+                a_ub_ach: list[list[float]] = []
+                b_ub_ach: list[float] = []
+                a_eq_ach: list[list[float]] = []
+                b_eq_ach: list[float] = []
+                if t_exact is not None:
+                    a_eq_ach.append([1.0] * n)
+                    b_eq_ach.append(t_exact)
+                else:
+                    ref_t = max(1.0, tot_soft_v)
+                    a_eq_ach.append([1.0] * n)
+                    b_eq_ach.append(ref_t)
+                ach_lp = solve_linear_program(sc["coeffs"], a_ub_ach, b_ub_ach, a_eq_ach, b_eq_ach, base_bounds)
+                best_ach_val = None
+                if ach_lp.get("x") is not None:
+                    tmp_comps = copy.deepcopy(components)
+                    for idx_a, va in enumerate(ach_lp["x"]):
+                        tmp_comps[idx_a]["volume_bbl"] = max(0.0, va)
+                        tmp_comps[idx_a]["input_unit"] = "BBL"
+                        tmp_comps[idx_a]["input_qty"] = max(0.0, va)
+                    ach_pred = predict_blend(
+                        tmp_comps, model_config=cfg, spec_profile=spec_profile, custom_limits=custom_limits, blend_mode=blend_mode
+                    )
+                    pk = "density" if sc["prop_key"] == "density_api" else (
+                        "flash_f" if sc["prop_key"] == "flash" else ("pour_f" if sc["prop_key"] == "pour" else sc["prop_key"])
+                    )
+                    best_ach_val = ach_pred["headline"].get(pk)
+                    if best_ach_val is not None:
+                        ach_txt = f" — best achievable with current locks is {best_ach_val:g}"
+                note_str = f"{sc['label']} ({sc['limit']}{ach_txt})"
+                violated_notes.append(note_str)
+                infeasibility_details.append({
+                    "key": sc["prop_key"],
+                    "label": sc["label"],
+                    "limit": sc["limit"],
+                    "best_achievable": best_ach_val,
+                })
 
-    if lp_res.get("x") is None:
-        raise ValueError("Volume bounds conflict with the target blend size (check locked heel, min/max stream barrels, and tank safe fill).")
+    sol_vols = list(best_sol["x"])
 
-    sol_vols = [max(0.0, float(v)) for v in lp_res["x"]]
+    # 6. Exact Discrete Lot / Railcar Re-Optimization (re-solves continuous tanks around integer lot counts)
+    default_car = default_bbl_per_unit("CARS", None)
+    lot_streams: list[tuple[int, float]] = []
+    for i, c in enumerate(components):
+        if c.get("is_fixed") or best_sol["bounds_used"][i][1] == 0.0:
+            continue
+        custom_lot = float(c["lot_bbl"]) if c.get("lot_bbl") not in (None, "", 0) and float(c["lot_bbl"]) > 0 else None
+        is_rail = c.get("source_kind") == "RAIL" or str(c.get("input_unit") or "").upper() == "CARS"
+        if custom_lot:
+            lot_streams.append((i, custom_lot))
+        elif whole_railcars and is_rail:
+            car_sz = float(c.get("bbl_per_unit") or default_car)
+            lot_streams.append((i, car_sz))
 
-    # Optional discrete railcar rounding for RAIL streams (550 bbl/car)
-    car_bbl = default_bbl_per_unit("CARS", None)
-    if whole_railcars:
-        rail_idxs = [
-            i for i, c in enumerate(components)
-            if (c.get("source_kind") == "RAIL" or str(c.get("input_unit") or "").upper() == "CARS")
-            and not c.get("is_fixed")
-        ]
-        if rail_idxs:
+    if lot_streams and not relaxed:
+        # Enumerate integer floor/ceil combinations for up to 3 discrete streams and re-solve continuous streams!
+        active_lots = lot_streams[:3]
+        choices_per_lot: list[list[float]] = []
+        for idx_l, lot_sz in active_lots:
+            lo_l, hi_l = best_sol["bounds_used"][idx_l]
+            raw_n = sol_vols[idx_l] / lot_sz
+            cands = sorted({max(0, math.floor(raw_n)), max(0, math.ceil(raw_n))})
+            valid_v = [
+                k * lot_sz for k in cands
+                if k * lot_sz >= lo_l - 1e-6 and (hi_l is None or k * lot_sz <= hi_l + 1e-6)
+            ]
+            if not valid_v:
+                valid_v = [sol_vols[idx_l]]
+            choices_per_lot.append(valid_v)
+
+        import itertools
+        best_int_sol: dict | None = None
+        for combo in itertools.product(*choices_per_lot):
+            b_int = list(best_sol["bounds_used"])
+            for (idx_l, _), v_fixed in zip(active_lots, combo):
+                b_int[idx_l] = (v_fixed, v_fixed)
+            cand_sol = solve_with_slp(b_int)
+            if cand_sol.get("x") is not None:
+                if best_int_sol is None or cand_sol["lp_fun"] < best_int_sol["lp_fun"] - 1e-7:
+                    best_int_sol = cand_sol
+
+        if best_int_sol is not None:
+            best_sol = best_int_sol
+            sol_vols = list(best_int_sol["x"])
+        else:
+            # Fallback to bounded nearest-car adjustment if strict integer LP had no exact tank slack
             delta_total = 0.0
-            for ri in rail_idxs:
-                cars = round(sol_vols[ri] / car_bbl)
-                rounded_v = cars * car_bbl
-                lo_r, hi_r = bounds[ri]
-                if hi_r is not None and rounded_v > hi_r:
-                    rounded_v = math.floor(hi_r / car_bbl) * car_bbl
-                if rounded_v < lo_r:
-                    rounded_v = math.ceil(lo_r / car_bbl) * car_bbl
-                delta_total += (rounded_v - sol_vols[ri])
-                sol_vols[ri] = rounded_v
-            # Absorb rounding remainder into largest non-fixed non-rail tank/barge stream if total volume is fixed
+            for idx_l, lot_sz in lot_streams:
+                lo_l, hi_l = best_sol["bounds_used"][idx_l]
+                rv = round(sol_vols[idx_l] / lot_sz) * lot_sz
+                if hi_l is not None and rv > hi_l:
+                    rv = math.floor(hi_l / lot_sz) * lot_sz
+                if rv < lo_l:
+                    rv = math.ceil(lo_l / lot_sz) * lot_sz
+                delta_total += (rv - sol_vols[idx_l])
+                sol_vols[idx_l] = rv
+            lot_idx_set = {idx_l for idx_l, _ in lot_streams}
             if t_exact is not None and abs(delta_total) > 1e-3:
                 flex_idxs = [
                     i for i in range(n)
-                    if i not in rail_idxs and not components[i].get("is_fixed") and components[i].get("source_kind") != "HEEL"
+                    if i not in lot_idx_set and not components[i].get("is_fixed") and components[i].get("source_kind") != "HEEL"
                 ]
                 if flex_idxs:
                     best_f = max(flex_idxs, key=lambda idx: sol_vols[idx])
-                    lo_f, hi_f = bounds[best_f]
+                    lo_f, hi_f = best_sol["bounds_used"][best_f]
                     cand = sol_vols[best_f] - delta_total
                     if cand >= lo_f and (hi_f is None or cand <= hi_f):
                         sol_vols[best_f] = cand
 
+    # 7. Format solved components & evaluate via `predict_blend` (Single Source of Truth)
+    lot_map = dict(lot_streams)
     updated = copy.deepcopy(components)
+    tot_solved = sum(sol_vols)
     for i, v in enumerate(sol_vols):
         unit = str(updated[i].get("input_unit") or "BBL").upper()
         updated[i]["volume_bbl"] = round(v, 2)
         if unit == "CARS":
-            updated[i]["input_qty"] = round(v / car_bbl, 2)
+            c_sz = lot_map.get(i, float(updated[i].get("bbl_per_unit") or default_car))
+            updated[i]["input_qty"] = round(v / c_sz, 2)
         elif unit == "KB":
             updated[i]["input_qty"] = round(v / 1000.0, 3)
         elif unit == "MT":
             api_cl = max(API_MIN, min(API_MAX, float(props[i]["api"])))
             updated[i]["input_qty"] = round(v / bbl_per_mt(api_cl), 2)
-        elif unit == "PCT" and sum(sol_vols) > 0:
-            updated[i]["input_qty"] = round(100.0 * v / sum(sol_vols), 2)
+        elif unit == "PCT" and tot_solved > 0:
+            updated[i]["input_qty"] = round(100.0 * v / tot_solved, 2)
         else:
             updated[i]["input_unit"] = "BBL"
             updated[i]["input_qty"] = round(v, 2)
@@ -1705,33 +3121,166 @@ def optimize_blend(
         model_config=cfg,
         spec_profile=spec_profile,
         custom_limits=custom_limits,
+        blend_mode=blend_mode,
+        target_total_bbl=t_exact,
+        sell_price_per_bbl=sell_price_per_bbl,
         receiving_tank=receiving_tank,
     )
 
-    # Identify binding constraints for operator transparency
-    binding = []
-    tot_s = sum(sol_vols) or 1.0
-    for sc in spec_cons:
-        lhs = sum(ci * vi for ci, vi in zip(sc["coeffs"], sol_vols)) / tot_s
-        if abs(lhs) < 1e-3:
-            binding.append(sc["label"])
+    # 8. Extract Binding Constraints, Bottleneck Caps & Dual Shadow Values
+    binding: list[str] = []
+    bottlenecks: list[dict] = []
+    tot_s = max(1.0, sum(sol_vols))
+    hard_cons_used = best_sol.get("hard_cons") or []
+    soft_cons_used = best_sol.get("soft_cons") or []
+    soft_slacks_used = best_sol.get("soft_slacks") or []
+    soft_pens_used = best_sol.get("soft_penalties") or []
+    dual_ub_used = best_sol.get("dual_ub") or []
+    dual_hi_used = best_sol.get("dual_hi") or []
+    is_dollar_obj = obj in ("min_cost", "max_margin") and any_real_price
+    bound_keys_seen: set[tuple[str, str]] = set()
 
-    summary_msg = (
-        f"Infeasible to meet {', '.join(violated_notes)} strictly with these streams — showing closest achievable recipe."
-        if relaxed
-        else (
-            f"Optimal recipe found ({', '.join(binding[:3])} at limit)."
-            if binding
-            else "Optimal recipe found within all specification limits."
-        )
+    for idx_c, sc in enumerate(hard_cons_used):
+        w_tot = sum(w * v for w, v in zip(sc["weights"], sol_vols)) or tot_s
+        lhs_norm = sum(ci * vi for ci, vi in zip(sc["coeffs"], sol_vols)) / max(1.0, w_tot * sc["d_idx_d_unit"])
+        if abs(lhs_norm) <= max(1e-3, sc["tol_unit"] * 0.05):
+            binding.append(sc["label"])
+            bound_keys_seen.add((sc["prop_key"], sc["bound_dir"]))
+            d_val = dual_ub_used[idx_c] if idx_c < len(dual_ub_used) else 0.0
+            # Marginal objective improvement for relaxing limit by `step_unit`
+            delta_obj = d_val * w_tot * sc["d_idx_d_unit"] * sc["step_unit"]
+            shadow_note = None
+            if delta_obj > 1e-3:
+                if is_dollar_obj:
+                    per_bbl = delta_obj / tot_s
+                    if per_bbl >= 0.005:
+                        shadow_note = f"${per_bbl:.2f}/bbl per {sc['step_label']}"
+                elif obj in ("max_volume", "min_volume", "min_change", "stream_priority"):
+                    if delta_obj >= 10.0:
+                        shadow_note = f"{delta_obj:,.0f} bbl per {sc['step_label']}"
+            bottlenecks.append({
+                "kind": "spec",
+                "key": sc["prop_key"],
+                "label": sc["label"],
+                "limit": sc["limit"],
+                "shadow": shadow_note,
+            })
+
+    for s_idx, sc in enumerate(soft_cons_used):
+        ss = soft_slacks_used[s_idx] if s_idx < len(soft_slacks_used) else 0.0
+        w_tot = sum(w * v for w, v in zip(sc["weights"], sol_vols)) or tot_s
+        ss_units = ss / max(1e-9, w_tot * sc["d_idx_d_unit"])
+        if ss_units > max(1e-4, sc["tol_unit"] * 0.01):
+            continue
+        lhs_norm = sum(ci * vi for ci, vi in zip(sc["coeffs"], sol_vols)) / max(1.0, w_tot * sc["d_idx_d_unit"])
+        if abs(lhs_norm) <= max(1e-3, sc["tol_unit"] * 0.05) and (sc["prop_key"], sc["bound_dir"]) not in bound_keys_seen:
+            binding.append(sc["label"])
+            bound_keys_seen.add((sc["prop_key"], sc["bound_dir"]))
+            ub_row_idx = len(hard_cons_used) + s_idx
+            d_val = dual_ub_used[ub_row_idx] if ub_row_idx < len(dual_ub_used) else 0.0
+            s_pen = soft_pens_used[s_idx] if s_idx < len(soft_pens_used) else float("inf")
+            shadow_note = None
+            if 0.0 < d_val < s_pen * 0.5:
+                delta_obj = d_val * w_tot * sc["d_idx_d_unit"] * sc["step_unit"]
+                if delta_obj > 1e-3:
+                    if is_dollar_obj:
+                        per_bbl = delta_obj / tot_s
+                        if per_bbl >= 0.005:
+                            shadow_note = f"${per_bbl:.2f}/bbl per {sc['step_label']}"
+                    elif obj in ("max_volume", "min_volume", "min_change", "stream_priority"):
+                        if delta_obj >= 10.0:
+                            shadow_note = f"{delta_obj:,.0f} bbl per {sc['step_label']}"
+            bottlenecks.append({
+                "kind": "spec",
+                "key": sc["prop_key"],
+                "label": sc["label"],
+                "limit": sc["limit"],
+                "shadow": shadow_note,
+            })
+
+    for i, c in enumerate(components):
+        if c.get("is_fixed") or c.get("_is_candidate") and sol_vols[i] <= 1e-3:
+            continue
+        lo_i, hi_i = best_sol["bounds_used"][i]
+        if hi_i is not None and hi_i > 0 and abs(sol_vols[i] - hi_i) <= 1.0:
+            d_hi = dual_hi_used[i] if i < len(dual_hi_used) else 0.0
+            s_note = None
+            if d_hi > 1e-3 and is_dollar_obj:
+                s_note = f"${d_hi:.2f}/bbl marginal value"
+            lbl_b = f"{c.get('label') or f'Stream {i + 1}'} cap ({hi_i:,.0f} bbl)"
+            bottlenecks.append({
+                "kind": "stream_cap",
+                "stream_index": i,
+                "label": lbl_b,
+                "limit": f"≤ {hi_i:,.0f} bbl",
+                "shadow": s_note,
+            })
+
+    soft_missed: list[str] = []
+    buffer_flexed: list[str] = []
+    for sc, ss in zip(soft_cons_used, soft_slacks_used):
+        w_tot = sum(w * v for w, v in zip(sc["weights"], sol_vols)) or tot_s
+        ss_units = ss / max(1e-9, w_tot * sc["d_idx_d_unit"])
+        if ss_units > max(1e-4, sc["tol_unit"] * 0.01):
+            if sc.get("is_auto_buffer") and sc.get("hard_limit_str"):
+                short_lbl = CUSTOM_RULE_CATALOG.get(sc["prop_key"], {}).get("label") or sc["prop_label"]
+                bf_item = f"{short_lbl} (aim {sc['aim_limit_str']}, hard {sc['hard_limit_str']})"
+                buffer_flexed.append(bf_item)
+                soft_missed.append(f"Buffer flexed: {bf_item}")
+            else:
+                soft_missed.append(f"{sc['label']} ({sc['limit']})")
+
+    active_non_heel_final = sum(
+        1 for i, v in enumerate(sol_vols)
+        if components[i].get("source_kind") != "HEEL" and v > 1e-2
     )
+    hsfo_in_lsfo_bbl = round(
+        sum(
+            sol_vols[i] for i in range(n)
+            if target_grade == "LSFO"
+            and stream_grades[i] == "HSFO"
+            and str(components[i].get("source_kind") or "").upper() != "HEEL"
+            and sol_vols[i] > 1e-2
+        ),
+        2,
+    )
+    lsfo_in_hsfo_bbl = round(
+        sum(
+            sol_vols[i] for i in range(n)
+            if target_grade == "HSFO"
+            and stream_grades[i] == "LSFO"
+            and str(components[i].get("source_kind") or "").upper() != "HEEL"
+            and sol_vols[i] > 1e-2
+        ),
+        2,
+    )
+    if relaxed:
+        summary_msg = f"Infeasible to meet {', '.join(violated_notes)} — showing closest achievable recipe."
+    elif binding:
+        summary_msg = f"Optimal recipe found ({', '.join(binding[:3])} at limit)."
+    else:
+        summary_msg = "Optimal recipe found within all specification limits."
 
     return {
+        "engine_version": 2,
         "status": "relaxed" if relaxed else "optimal",
         "objective": obj,
+        "volume_mode": vmode,
+        "headroom_pct": p_headroom,
+        "effective_aims": eff_aims,
+        "buffer_flexed": buffer_flexed,
+        "active_streams": active_non_heel_final,
+        "streams_consolidated": streams_consolidated,
+        "target_grade": target_grade,
+        "hsfo_in_lsfo_bbl": hsfo_in_lsfo_bbl,
+        "lsfo_in_hsfo_bbl": lsfo_in_hsfo_bbl,
         "message": summary_msg,
         "violated_specs": violated_notes,
+        "infeasibility_details": infeasibility_details,
+        "soft_missed": soft_missed,
         "binding_specs": binding,
+        "bottlenecks": bottlenecks,
+        "missing_cost_streams": missing_cost_streams,
         "prediction": pred,
     }
 

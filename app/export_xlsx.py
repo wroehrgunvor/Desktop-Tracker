@@ -44,7 +44,7 @@ def _sheet(wb, title, headers, widths=None):
 
 
 def build_workbook(conn, today: date | None = None) -> Workbook:
-    today = today or date.today()
+    today = today or config.today_local()
     settings = config.load_settings()
     ds = domain.load(conn)
     warnings, proj = domain.analyze(ds, today, settings)
@@ -207,9 +207,9 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         for c in (3, 4, 5):
             ws.cell(r, c).number_format = NUM
 
-    # Vessel & Barge COAs
+    # Cargo & Parcel COAs
     unit_records = domain_unit_records(ds)
-    _append_vessel_barge_sheet(wb, unit_records)
+    _append_cargo_parcel_sheet(wb, unit_records)
 
     # Documents
     ws = _sheet(wb, "Documents", ["Move Code", "Type", "Filename", "Path (relative to cloud root)", "Added"],
@@ -222,7 +222,7 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     info["A1"] = "HELM (Hub for Logistics, Execution, and Movements) — read-only snapshot"
     info["A1"].font = Font(bold=True, size=14)
     info["A3"] = "Generated"
-    info["B3"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    info["B3"] = config.now_local().strftime("%Y-%m-%d %H:%M")
     info["A4"] = "Source"
     info["B4"] = "Edit data in HELM; changes made in this file are not imported back."
     info["A5"] = "Colours"
@@ -256,11 +256,11 @@ def write_snapshot(path: Path | None = None) -> Path:
                     f"'{path.name}' is locked (open in Excel?). Close it and export again."
                 ) from None
             time.sleep(0.25 * (attempt + 1))
-    config.update_state(last_export_at=datetime.now().isoformat(timespec="seconds"), last_export_error=None)
+    config.update_state(last_export_at=config.now_local().isoformat(timespec="seconds"), last_export_error=None)
     return path
 
 
-# --------------------------------------------------------------------------- Cargo / Barge Quality Tracking Sheet
+# --------------------------------------------------------------------------- Cargo & Parcel Quality Tracking Sheet
 
 QUALITY_SPEC_COLS = [
     # (spec_key, header, width, number_format, group)
@@ -425,10 +425,10 @@ def _unit_spec_cell(rec: dict, key: str):
     return _cell_spec_val(rec["spec_map"].get(key))
 
 
-def _append_vessel_barge_sheet(wb: Workbook, records: list[dict]) -> None:
+def _append_cargo_parcel_sheet(wb: Workbook, records: list[dict]) -> None:
     fixed_headers = [
         ("Move Date", 11), ("Sample Date", 11), ("Move Code", 13), ("Side", 8), ("Counterparty", 20),
-        ("Grade", 11), ("Carrier", 9), ("Vessel / Barge", 20), ("Volume (bbl)", 13),
+        ("Grade", 11), ("Carrier", 10), ("Cargo / Parcel", 20), ("Volume (bbl)", 13),
     ]
     core_keys = [c for c in QUALITY_SPEC_COLS if c[0] in (
         "api", "sg", "visc50", "visc100", "sulfur", "carbon", "_metals_total",
@@ -438,7 +438,7 @@ def _append_vessel_barge_sheet(wb: Workbook, records: list[dict]) -> None:
     tail_headers = [("Location", 12), ("Trade #", 18), ("Lab", 12), ("COA File", 28), ("Notes", 34)]
     headers = [h for h, _ in fixed_headers] + [h for _, h, _, _, _ in core_keys] + [h for h, _ in tail_headers]
     widths = [w for _, w in fixed_headers] + [w for _, _, w, _, _ in core_keys] + [w for _, w in tail_headers]
-    ws = _sheet(wb, "Vessel & Barge COAs", headers, widths)
+    ws = _sheet(wb, "Cargo & Parcel COAs", headers, widths)
     ordered = sorted(records, key=lambda r: (r["effective_date"], r["move_date"], r["movement_id"], r["sort_order"], r["id"]))
     for rec in ordered:
         vol = rec["volume_bbl"] if rec["volume_bbl"] is not None else rec["effective_volume_bbl"]
@@ -484,8 +484,8 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
 
     spec_cols = list(QUALITY_SPEC_COLS) + [(k, lbl, 14, "0.00", "custom") for k, lbl in extra_specs]
     lead_cols = [
-        ("Move Date", 12), ("Sample Date", 12), ("Counterparty", 20), ("Vessel / Barge", 20),
-        ("Carrier", 9), ("Side", 8), ("Grade", 11), ("Volume (bbl)", 13),
+        ("Move Date", 12), ("Sample Date", 12), ("Counterparty", 20), ("Cargo / Parcel", 20),
+        ("Carrier", 10), ("Side", 8), ("Grade", 11), ("Volume (bbl)", 13),
     ]
     tail_cols = [
         ("Location", 12), ("Trade #", 18), ("Move Code", 13), ("Stage", 11),
@@ -500,13 +500,13 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     # Title banner (Rows 1-2)
     title_fill = PatternFill("solid", fgColor="1E293B")
     sub_fill = PatternFill("solid", fgColor="F1F5F9")
-    ws["A1"] = f"Cargo Quality Tracking Sheet{f' — {filter_label}' if filter_label else ''}"
+    ws["A1"] = f"Cargo & Parcel Quality Tracking Sheet{f' — {filter_label}' if filter_label else ''}"
     ws["A1"].font = Font(bold=True, size=13, color="FFFFFF")
     for c in range(1, min(len(headers) + 1, 18)):
         ws.cell(1, c).fill = title_fill
     vol_str = f"{summary.get('total_bbl', 0):,.0f} bbl" if summary.get("total_bbl") else "—"
     ws["A2"] = (
-        f"Deliveries: {summary.get('count', len(records))}  |  With specs: {summary.get('with_specs', 0)}  |  "
+        f"Cargo / Parcels: {summary.get('count', len(records))}  |  With specs: {summary.get('with_specs', 0)}  |  "
         f"Total volume: {vol_str}  |  Exported {datetime.now():%Y-%m-%d %H:%M} from HELM"
     )
     ws["A2"].font = Font(italic=True, size=10, color="334155")
@@ -625,4 +625,429 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def build_charybdis_blend_workbook(
+    draft: dict,
+    eval_res: dict,
+    tanks: list[dict] | None = None,
+    saved_blends: list[dict] | None = None,
+    hub_only: bool = False,
+) -> bytes:
+    """Build an unlocked, analyst/trader-ready Excel Blend Sheet (.xlsx) for Charybdis."""
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    navy_fill = PatternFill("solid", fgColor="0F172A")
+    sec_fill = PatternFill("solid", fgColor="E2E8F0")
+    sub_fill = PatternFill("solid", fgColor="F8FAFC")
+    tot_fill = PatternFill("solid", fgColor="EFF6FF")
+    ok_font = Font(bold=True, color="15803D")
+    over_font = Font(bold=True, color="DC2626")
+    thin_line = Border(bottom=Side(style="thin", color="CBD5E1"))
+    med_hdr = Border(top=Side(style="medium", color="475569"), bottom=Side(style="medium", color="475569"))
+
+    if not hub_only:
+        ws = wb.create_sheet("Blend Sheet")
+        study_name = str(draft.get("name") or "Charybdis Blend Study")
+        blend_code = draft.get("blend_code") or "Unsaved Study"
+        target_date = draft.get("target_date") or date.today().isoformat()
+        mode_map = {
+            "in_tank": "In-Tank Blend",
+            "inline_out": "Inline Outbound Cargo / Parcel",
+            "floating": "Floating / B2B Parcel",
+            "what_if": "What-If Lab Study",
+        }
+        mode_lbl = mode_map.get(str(draft.get("blend_mode") or ""), str(draft.get("blend_mode") or ""))
+        hl = eval_res.get("headline") or {}
+        econ = eval_res.get("economics") or {}
+        hyd = eval_res.get("hydraulics") or {}
+        tot_bbl = float(eval_res.get("total_bbl") or 0.0)
+        tot_mt = float(eval_res.get("total_mt") or 0.0)
+        tgt_bbl = float(draft["target_total_bbl"]) if draft.get("target_total_bbl") else None
+
+        # Banner
+        ws.cell(1, 1, f"CHARYBDIS BLEND SHEET — {study_name}").font = Font(bold=True, size=13, color="FFFFFF")
+        for col_i in range(1, 17):
+            ws.cell(1, col_i).fill = navy_fill
+        ws.row_dimensions[1].height = 24
+
+        # Summary Block (Rows 3-6)
+        meta_pairs = [
+            ("Blend Code", blend_code, "Target Volume (bbl)", tgt_bbl, "#,##0"),
+            ("Blend Date", target_date, "Allocated Volume (bbl)", round(tot_bbl, 1), "#,##0.0"),
+            ("Mode", mode_lbl, "Remaining to Target (bbl)", round(tgt_bbl - tot_bbl, 1) if tgt_bbl is not None else None, "+#,##0.0;-#,##0.0;0"),
+            ("Grade / Location", f"{draft.get('target_grade') or 'LSFO'} · {draft.get('location') or 'BOSTCO'}", "Total Mass (mt)", round(tot_mt, 2), "#,##0.00"),
+        ]
+        if draft.get("receiving_tank_id") or hyd:
+            recv_id = hyd.get("receiving_tank_id") or draft.get("receiving_tank_id")
+            meta_pairs.append((
+                "Receiving Tank",
+                f"Tank {recv_id}" + (f" (Final {hyd.get('final_tank_bbl', 0):,.0f} / {hyd.get('gross_safe_fill', 0):,.0f} bbl)" if hyd else ""),
+                "Ullage Remaining (bbl)",
+                hyd.get("ullage_remaining_bbl"),
+                "#,##0.0",
+            ))
+        if econ.get("avg_cost_per_bbl") is not None or draft.get("sell_price_per_bbl") is not None:
+            meta_pairs.append((
+                "Blend Cost ($/bbl)",
+                econ.get("avg_cost_per_bbl"),
+                "Margin ($/bbl)",
+                econ.get("margin_per_bbl"),
+                "$#,##0.00;[Red]-$#,##0.00",
+            ))
+
+        r_cur = 3
+        for k1, v1, k2, v2, num_fmt in meta_pairs:
+            ws.cell(r_cur, 1, k1).font = Font(bold=True, color="475569")
+            c_v1 = ws.cell(r_cur, 2, v1)
+            if isinstance(v1, (int, float)):
+                c_v1.number_format = "$#,##0.00"
+            c_v1.font = Font(bold=True, color="0F172A")
+            ws.cell(r_cur, 4, k2).font = Font(bold=True, color="475569")
+            c_v2 = ws.cell(r_cur, 5, v2)
+            if isinstance(v2, (int, float)) and num_fmt:
+                c_v2.number_format = num_fmt
+            c_v2.font = Font(bold=True, color="0F172A")
+            for ci in range(1, 7):
+                ws.cell(r_cur, ci).fill = sub_fill
+            r_cur += 1
+
+        # Section 1: Component Streams Recipe
+        r_cur += 1
+        ws.cell(r_cur, 1, "1. COMPONENT STREAMS & ASSUMED INPUT QUALITIES").font = Font(bold=True, size=11, color="0F172A")
+        r_cur += 1
+        comp_headers = [
+            "#", "Source", "Stream / Tank", "Volume (bbl)", "% of Target", "Vol %",
+            "Mass (mt)", "Wt %", "Max Drainable (bbl)", "Cost ($/bbl)", "Stream Cost ($)",
+            "API (°API)", "SG", "Visc @ 50°C (cSt)", "Sulfur (wt%)", "Flash (°F)", "Pour (°F)", "Al+Si (mg/kg)",
+        ]
+        hdr_row = r_cur
+        for ci, text in enumerate(comp_headers, start=1):
+            cell = ws.cell(hdr_row, ci, text)
+            cell.font = Font(bold=True, color="0F172A")
+            cell.fill = sec_fill
+            cell.border = med_hdr
+            cell.alignment = Alignment(vertical="center", wrap_text=True, horizontal="right" if ci >= 4 else "left")
+        ws.row_dimensions[hdr_row].height = 24
+
+        comps = eval_res.get("components") or []
+        first_data_row = hdr_row + 1
+        tot_row = first_data_row + max(len(comps), 1)
+        tgt_cell_val = tgt_bbl if (tgt_bbl and tgt_bbl > 0) else None
+
+        if not comps:
+            r_cur += 1
+            ws.cell(r_cur, 3, "No active streams")
+        else:
+            for idx_c, c in enumerate(comps, start=1):
+                r_cur += 1
+                by_k = {s.get("key"): s.get("value") for s in (c.get("specs") or []) if isinstance(s, dict)}
+                alsi_num = c.get("alsi") if c.get("alsi") is not None else coa.spec_number(by_k.get("alsi"))
+                vol_v = float(c.get("volume_bbl") or 0.0)
+                cost_r = c.get("cost_per_bbl")
+                vals = [
+                    idx_c,
+                    c.get("source_kind") or "TANK",
+                    c.get("label") or f"Stream {idx_c}",
+                    vol_v,
+                    f"=IF({tgt_cell_val or 0}>0, D{r_cur}/{tgt_cell_val or 1}, 0)" if tgt_cell_val else None,
+                    f"=IF($D${tot_row}>0, D{r_cur}/$D${tot_row}, 0)",
+                    float(c.get("mass_mt") or 0.0),
+                    f"=IF($G${tot_row}>0, G{r_cur}/$G${tot_row}, 0)",
+                    c.get("max_bbl"),
+                    cost_r,
+                    f"=IF(ISNUMBER(J{r_cur}), D{r_cur}*J{r_cur}, \"\")" if cost_r is not None else None,
+                    c.get("api"),
+                    c.get("sg"),
+                    c.get("visc50"),
+                    c.get("sulfur"),
+                    c.get("flash_f"),
+                    c.get("pour_f"),
+                    alsi_num,
+                ]
+                for ci, val in enumerate(vals, start=1):
+                    ws.cell(r_cur, ci, val).border = thin_line
+                ws.cell(r_cur, 4).number_format = "#,##0.0"
+                ws.cell(r_cur, 5).number_format = "0.0%"
+                ws.cell(r_cur, 6).number_format = "0.0%"
+                ws.cell(r_cur, 7).number_format = "#,##0.00"
+                ws.cell(r_cur, 8).number_format = "0.0%"
+                ws.cell(r_cur, 9).number_format = "#,##0"
+                ws.cell(r_cur, 10).number_format = "$#,##0.00"
+                ws.cell(r_cur, 11).number_format = "$#,##0"
+                ws.cell(r_cur, 12).number_format = "0.00"
+                ws.cell(r_cur, 13).number_format = "0.0000"
+                ws.cell(r_cur, 14).number_format = "0.0"
+                ws.cell(r_cur, 15).number_format = "0.000"
+                ws.cell(r_cur, 16).number_format = "0.0"
+                ws.cell(r_cur, 17).number_format = "0.0"
+                ws.cell(r_cur, 18).number_format = "0.0"
+
+        # Total / Blended Row
+        r_cur = tot_row
+        last_comp_row = tot_row - 1
+        ws.cell(r_cur, 3, "TOTAL / BLENDED COMPOSITE").font = Font(bold=True, color="0F172A")
+        if comps:
+            ws.cell(r_cur, 4, f"=SUM(D{first_data_row}:D{last_comp_row})").number_format = "#,##0.0"
+            if tgt_cell_val:
+                ws.cell(r_cur, 5, f"=D{r_cur}/{tgt_cell_val}").number_format = "0.0%"
+            ws.cell(r_cur, 6, 1.0).number_format = "0.0%"
+            ws.cell(r_cur, 7, f"=SUM(G{first_data_row}:G{last_comp_row})").number_format = "#,##0.00"
+            ws.cell(r_cur, 8, 1.0).number_format = "0.0%"
+            if any(c.get("cost_per_bbl") is not None for c in comps):
+                ws.cell(r_cur, 10, econ.get("avg_cost_per_bbl")).number_format = "$#,##0.00"
+                ws.cell(r_cur, 11, f"=SUM(K{first_data_row}:K{last_comp_row})").number_format = "$#,##0"
+        ws.cell(r_cur, 12, hl.get("api")).number_format = "0.00"
+        ws.cell(r_cur, 13, hl.get("sg")).number_format = "0.0000"
+        ws.cell(r_cur, 14, hl.get("visc50")).number_format = "0.0"
+        ws.cell(r_cur, 15, hl.get("sulfur")).number_format = "0.000"
+        ws.cell(r_cur, 16, hl.get("flash_f")).number_format = "0.0"
+        ws.cell(r_cur, 17, hl.get("pour_f")).number_format = "0.0"
+        ws.cell(r_cur, 18, hl.get("alsi")).number_format = "0.0"
+        for ci in range(1, len(comp_headers) + 1):
+            ws.cell(r_cur, ci).fill = tot_fill
+            ws.cell(r_cur, ci).font = Font(bold=True, color="0F172A")
+            ws.cell(r_cur, ci).border = med_hdr
+
+        # Section 2: Blended Quality vs. Target Specs
+        r_cur += 2
+        ws.cell(r_cur, 1, "2. BLENDED QUALITY VS. TARGET SPECS").font = Font(bold=True, size=11, color="0F172A")
+        r_cur += 1
+        q_headers = ["Property", "Blended Value", "Unit", "Target Min", "Target Max", "Margin / Variance", "Basis / Correlation"]
+        for ci, text in enumerate(q_headers, start=1):
+            c_cell = ws.cell(r_cur, ci, text)
+            c_cell.font = Font(bold=True, color="0F172A")
+            c_cell.fill = sec_fill
+            c_cell.border = med_hdr
+            c_cell.alignment = Alignment(horizontal="right" if ci in (2, 4, 5, 6) else "left", vertical="center")
+
+        cfg = eval_res.get("model_config") or draft.get("model_config") or {}
+        cl = draft.get("custom_limits") or {}
+        visc_basis_lbl = {"linear": "Linear Volume Avg", "mass": "ASTM D7152 Mass VBI"}.get(cfg.get("visc_basis"), "Refutas VBI (Volumetric)")
+        flash_basis_lbl = {"min": "Conservative Min", "texaco": "OMS Texaco (-0.07)", "custom": f"Custom Rankine (x={cfg.get('flash_exponent')})"}.get(cfg.get("flash_method"), "OMS Ethyl (-0.06)")
+        pour_basis_lbl = {"max": "Worst-Case Max", "generic": "ASTM D5949 Generic", "custom": f"Custom Rankine (x={cfg.get('pour_exponent')})"}.get(cfg.get("pour_method"), "OMS Ethyl (+0.08)")
+        trace_lbl = "Mass-wt (missing diluted as 0)" if cfg.get("missing_spec_mode") == "zero_trace" else "Mass-wt"
+
+        q_rows = [
+            ("sulfur", "Sulfur", hl.get("sulfur"), "wt%", "0.000", 3, "Mass-wt"),
+            ("visc50", "Viscosity @ 50°C", hl.get("visc50"), "cSt", "0.0", 1, visc_basis_lbl),
+            ("api", "API Gravity", hl.get("api"), "°API", "0.00", 2, "Volumetric SG"),
+            ("sg", "Specific Gravity", hl.get("sg"), "", "0.0000", 4, "Volumetric"),
+            ("density", "Density @ 15°C", hl.get("density"), "kg/m³", "0.0", 1, "ASTM D1250"),
+            ("flash", "Flash Point", hl.get("flash_f"), "°F", "0.0", 1, flash_basis_lbl),
+            ("pour", "Pour Point", hl.get("pour_f"), "°F", "0.0", 1, pour_basis_lbl),
+            ("alsi", "Al + Si (Cat Fines)", hl.get("alsi"), "mg/kg", "0.0", 1, trace_lbl),
+            ("water", "Water", hl.get("water"), "vol%", "0.00", 2, "Vol-wt"),
+            ("sediment", "TSP / Sediment", hl.get("sediment"), "wt%", "0.00", 2, trace_lbl),
+            ("carbon", "Carbon Residue (MCR)", hl.get("carbon"), "wt%", "0.00", 2, "Mass-wt"),
+            ("ash", "Ash", hl.get("ash"), "wt%", "0.000", 3, trace_lbl),
+            ("vanadium", "Vanadium", hl.get("vanadium"), "mg/kg", "0.0", 1, trace_lbl),
+            ("sodium", "Sodium", hl.get("sodium"), "mg/kg", "0.0", 1, trace_lbl),
+            ("ccai", "CCAI", hl.get("ccai"), "", "0", 0, "ISO 8217"),
+        ]
+        for key, lbl, val, unit, nfmt, dp, basis_txt in q_rows:
+            lim = cl.get(key) or {}
+            if val is None and not lim and key not in ("sulfur", "visc50", "api", "density", "flash", "pour", "alsi"):
+                continue
+            r_cur += 1
+            t_min = lim.get("min")
+            t_max = lim.get("max")
+            if key in ("flash", "pour") and lim.get("scale") == "C":
+                t_min = round(float(t_min) * 9.0 / 5.0 + 32.0, 1) if t_min is not None else None
+                t_max = round(float(t_max) * 9.0 / 5.0 + 32.0, 1) if t_max is not None else None
+            margin_txt = None
+            is_over = False
+            if val is not None and (t_min is not None or t_max is not None):
+                fv = float(val)
+                if t_max is not None and fv > float(t_max) + 1e-9:
+                    margin_txt = f"+{fv - float(t_max):.{dp}f} over max"
+                    is_over = True
+                elif t_min is not None and fv < float(t_min) - 1e-9:
+                    margin_txt = f"-{float(t_min) - fv:.{dp}f} under min"
+                    is_over = True
+                elif t_min is not None and t_max is not None:
+                    m_val = min(fv - float(t_min), float(t_max) - fv)
+                    margin_txt = f"{m_val:.{dp}f} margin"
+                elif t_max is not None:
+                    margin_txt = f"{float(t_max) - fv:.{dp}f} under max"
+                else:
+                    margin_txt = f"+{fv - float(t_min):.{dp}f} above min"
+
+            ws.cell(r_cur, 1, lbl).font = Font(bold=True, color="0F172A")
+            c_b = ws.cell(r_cur, 2, val)
+            if isinstance(val, (int, float)):
+                c_b.number_format = nfmt
+            c_b.font = Font(bold=True)
+            ws.cell(r_cur, 3, unit)
+            c_lo = ws.cell(r_cur, 4, t_min)
+            if isinstance(t_min, (int, float)):
+                c_lo.number_format = nfmt
+            c_hi = ws.cell(r_cur, 5, t_max)
+            if isinstance(t_max, (int, float)):
+                c_hi.number_format = nfmt
+            c_m = ws.cell(r_cur, 6, margin_txt)
+            c_m.alignment = Alignment(horizontal="right")
+            if margin_txt:
+                c_m.font = over_font if is_over else ok_font
+            ws.cell(r_cur, 7, basis_txt)
+            for ci in range(1, 8):
+                ws.cell(r_cur, ci).border = thin_line
+                if is_over:
+                    ws.cell(r_cur, ci).fill = DANGER_FILL
+
+        # Section 3: Blend Assumptions Summary
+        r_cur += 2
+        ws.cell(r_cur, 1, "3. BLEND ASSUMPTIONS").font = Font(bold=True, size=11, color="0F172A")
+        r_cur += 1
+        assump_rows = [
+            ("Viscosity Blending Model", visc_basis_lbl),
+            ("Walther Temp Extrapolation Slope (B)", cfg.get("walther_slope", 3.5)),
+            ("Flash Point Correlation", flash_basis_lbl),
+            ("Pour Point Correlation", pour_basis_lbl),
+            ("Unreported Trace Specs", "Dilute missing as 0 (clean cutter)" if cfg.get("missing_spec_mode") == "zero_trace" else "Average reported streams only"),
+            ("Non-Detect (< X) COA Readings", cfg.get("censored_mode", "at_limit")),
+            ("Volume Shrinkage (%)", f"{hl.get('shrinkage_pct', cfg.get('shrinkage_pct', 0))}% ({'Auto API' if cfg.get('auto_shrinkage') else 'Manual'})"),
+            ("Shore Tank Drain Floor", "Min Circulation Floor" if cfg.get("drain_floor_mode") == "min_circ" else "Critical Zone Heel (1-3 kb)"),
+            ("Calibration Offsets (Visc / S / API / Flash / Pour)",
+             f"Visc {cfg.get('visc_bias_cst', 0):+g} cSt · S {cfg.get('sulfur_bias_wt', 0):+g} wt% · API {cfg.get('api_bias', 0):+g}° · Flash {cfg.get('flash_bias_f', 0):+g}°F · Pour {cfg.get('pour_bias_f', 0):+g}°F"),
+        ]
+        for k_lbl, v_lbl in assump_rows:
+            ws.cell(r_cur, 1, k_lbl).font = Font(bold=True, color="475569")
+            ws.cell(r_cur, 3, v_lbl)
+            ws.cell(r_cur, 1).fill = sub_fill
+            ws.cell(r_cur, 2).fill = sub_fill
+            ws.cell(r_cur, 3).fill = sub_fill
+            r_cur += 1
+
+        col_widths = [5, 11, 26, 15, 13, 10, 12, 10, 18, 12, 14, 11, 10, 16, 13, 11, 11, 13]
+        for ci, w in enumerate(col_widths, start=1):
+            ws.column_dimensions[get_column_letter(ci)].width = w
+
+        # Optional Tab 2: 2-Stream Mixing Curve
+        sw = eval_res.get("sweep")
+        if sw and sw.get("points"):
+            ws_sw = _sheet(
+                wb,
+                "Mixing Curve",
+                [
+                    "Stream A %", "Stream A (bbl)", "Stream B (bbl)",
+                    "Visc @ 50°C (Refutas)", "Visc @ 50°C (Linear)", "Sulfur (wt%)",
+                    "API (°API)", "Flash (°F)", "Pour (°F)", "Cost ($/bbl)",
+                ],
+                [13, 15, 15, 20, 19, 14, 12, 12, 12, 13],
+            )
+            for pt in sw["points"]:
+                ws_sw.append([
+                    (pt.get("pct_a") or 0) / 100.0,
+                    pt.get("vol_a_bbl"),
+                    pt.get("vol_b_bbl"),
+                    pt.get("visc50"),
+                    pt.get("visc50_linear"),
+                    pt.get("sulfur"),
+                    pt.get("api"),
+                    pt.get("flash_f"),
+                    pt.get("pour_f"),
+                    pt.get("cost_per_bbl"),
+                ])
+                rr = ws_sw.max_row
+                ws_sw.cell(rr, 1).number_format = "0%"
+                ws_sw.cell(rr, 2).number_format = "#,##0"
+                ws_sw.cell(rr, 3).number_format = "#,##0"
+                ws_sw.cell(rr, 4).number_format = "0.0"
+                ws_sw.cell(rr, 5).number_format = "0.0"
+                ws_sw.cell(rr, 6).number_format = "0.000"
+                ws_sw.cell(rr, 7).number_format = "0.00"
+                ws_sw.cell(rr, 8).number_format = "0.0"
+                ws_sw.cell(rr, 9).number_format = "0.0"
+                ws_sw.cell(rr, 10).number_format = "$#,##0.00"
+
+    # Saved Blends Tab (when exporting from Hub / Library or when saved blends exist)
+    if saved_blends is not None and (hub_only or len(saved_blends) > 0):
+        ws_b = _sheet(
+            wb,
+            "Saved Blends",
+            [
+                "Blend Code", "Name", "Status", "Mode", "Blend Date", "Location", "Grade",
+                "Receiving Tank", "Total (bbl)", "Total (mt)", "API (°API)", "Visc @ 50°C (cSt)",
+                "Sulfur (wt%)", "Flash (°F)", "Pour (°F)", "Al+Si (mg/kg)", "Cost ($/bbl)", "Recipe Summary",
+            ],
+            [14, 28, 12, 13, 12, 11, 9, 14, 13, 11, 11, 16, 13, 11, 11, 13, 12, 44],
+        )
+        for b in saved_blends:
+            b_hl = b.get("headline") or {}
+            b_ec = b.get("economics") or {}
+            recipe_txt = " + ".join(
+                f"{c.get('label')}: {c.get('volume_bbl', 0):,.0f} bbl ({c.get('vol_pct', 0):.0f}%)"
+                for c in (b.get("components") or [])
+            )
+            ws_b.append([
+                b.get("blend_code"),
+                b.get("name"),
+                b.get("status"),
+                b.get("blend_mode"),
+                b.get("target_date"),
+                b.get("location"),
+                b.get("target_grade"),
+                b.get("receiving_tank_id") or "",
+                b.get("total_bbl"),
+                b.get("total_mt"),
+                b_hl.get("api"),
+                b_hl.get("visc50"),
+                b_hl.get("sulfur"),
+                b_hl.get("flash_f"),
+                b_hl.get("pour_f"),
+                b_hl.get("alsi"),
+                b_ec.get("avg_cost_per_bbl"),
+                recipe_txt,
+            ])
+            rr = ws_b.max_row
+            ws_b.cell(rr, 9).number_format = "#,##0"
+            ws_b.cell(rr, 10).number_format = "#,##0.0"
+
+    # Shore Tank Pool Snapshot Tab (as of blend / snapshot date)
+    if tanks:
+        snap_date = str(draft.get("target_date") or date.today().isoformat())[:10]
+        ws_t = _sheet(
+            wb,
+            f"Shore Tanks ({snap_date})",
+            [
+                "Tank", "Grade", "Book Balance (bbl)", "Drainable to Crit Heel (bbl)",
+                "Above Min Circ (bbl)", "Critical Heel (bbl)", "Min Circ (bbl)",
+                "Net Safe Fill (bbl)", "Gross Safe Fill (bbl)", "Ullage (bbl)",
+                "COA Sample Date", "Spec Basis", "API (°API)", "Visc @ 50°C (cSt)",
+                "Sulfur (wt%)", "Flash (°F)", "Pour (°F)", "Al+Si (mg/kg)",
+            ],
+            [9, 9, 17, 22, 18, 16, 14, 16, 17, 14, 14, 24, 11, 16, 13, 11, 11, 13],
+        )
+        for tk in tanks:
+            c_info = tk.get("coa") or {}
+            ws_t.append([
+                tk.get("id"),
+                tk.get("grade"),
+                tk.get("projected_bbl"),
+                tk.get("pumpable_bbl"),
+                tk.get("above_min_circ_bbl"),
+                tk.get("critical_heel"),
+                tk.get("min_circ"),
+                tk.get("net_safe_fill"),
+                tk.get("gross_safe_fill"),
+                tk.get("ullage_bbl"),
+                c_info.get("sample_date"),
+                c_info.get("coa_basis") or ("Lab COA" if c_info else "No COA"),
+                c_info.get("api"),
+                c_info.get("visc50"),
+                c_info.get("sulfur"),
+                c_info.get("flash_f"),
+                c_info.get("pour_f"),
+                c_info.get("alsi"),
+            ])
+            rr = ws_t.max_row
+            for col_n in range(3, 11):
+                ws_t.cell(rr, col_n).number_format = "#,##0"
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
 

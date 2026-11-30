@@ -12,6 +12,7 @@ from pathlib import Path
 from . import config
 from .constants import (
     BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, SIDES, STAGES, TANK_SEED, UNIT_TYPES, UNITS,
+    default_critical_heel,
 )
 
 log = logging.getLogger("tracker.db")
@@ -36,7 +37,9 @@ log = logging.getLogger("tracker.db")
 # 14: deal_legs.platts_spec (optional Platts specification profile override on a Platts deal leg; NULL = auto from grade).
 # 15: delivery_units expands unit_type to ('VESSEL', 'BARGE', 'RAIL', 'TRUCK', 'TRANSFER'); Charybdis blending tables
 #     (blends + blend_components) added for potential blends, reusable recipes, scheduled blends, and lab backcasts.
-SCHEMA_VERSION = 15
+# 16: tanks.critical_heel (unpumpable critical-zone floor, seeded to 1,000 / 2,000 / 3,000 bbl by tank size so Charybdis
+#     models full stripping below min_circ down to the true critical heel).
+SCHEMA_VERSION = 16
 _active_path: Path | None = None
 
 
@@ -69,6 +72,7 @@ CREATE TABLE IF NOT EXISTS tanks (
     gross_safe_fill REAL NOT NULL,
     net_safe_fill REAL NOT NULL,
     min_circ REAL NOT NULL,
+    critical_heel REAL,
     rate_in REAL,
     rate_out REAL,
     rate_strip REAL,
@@ -359,6 +363,9 @@ def pending_upgrades(conn) -> list[str]:
     du_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'delivery_units'").fetchone()
     if du_row and "'RAIL'" not in du_row[0]:
         steps.append("unit_types")
+    tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
+    if tank_cols and "critical_heel" not in tank_cols:
+        steps.append("tank_critical_heel")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -437,11 +444,12 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     steps = pending_upgrades(conn)
     if not steps:
         return []
-    additive_deal_cols_only = (
-        steps == ["adjustments"]
-        and {"api_gravity", "api_slider", "visc_slider"} <= {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+    deal_cols = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
+    additive_only = (
+        set(steps) <= {"adjustments", "tank_critical_heel"}
+        and ("adjustments" not in steps or {"api_gravity", "api_slider", "visc_slider"} <= deal_cols)
     )
-    copy = _safety_copy(conn) if (safety_copy and not additive_deal_cols_only) else None
+    copy = _safety_copy(conn) if (safety_copy and not additive_only) else None
     if conn.in_transaction:
         conn.commit()
     # Rebuilding a table that other tables point at needs foreign keys off, and SQLite only lets that be
@@ -490,6 +498,15 @@ def _run_upgrade(conn, steps: list[str]) -> None:
                 _rebuild(conn, table)
         if "unit_types" in steps:
             _rebuild(conn, "delivery_units")
+        if "tank_critical_heel" in steps:
+            tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
+            if "critical_heel" not in tank_cols:
+                conn.execute("ALTER TABLE tanks ADD COLUMN critical_heel REAL")
+            for tid, gross, min_circ in conn.execute("SELECT id, gross_safe_fill, min_circ FROM tanks").fetchall():
+                conn.execute(
+                    "UPDATE tanks SET critical_heel = ? WHERE id = ? AND critical_heel IS NULL",
+                    (default_critical_heel(gross, min_circ), tid),
+                )
         if "mt_single_tons" in steps:
             # 7 MT (thousand metric tons in schema 5) goes back to 7,000 MT; bbl per metric ton stays as it is.
             # 100 or more was typed in single tons while schema 5 was in use, so it is already right.
@@ -512,12 +529,13 @@ def init_db(conn: sqlite3.Connection, safety_copy: bool = True) -> None:
         upgrade(conn, safety_copy=safety_copy)
     with conn:
         for order, (tid, grade, gross, net, circ, r_in, r_out, r_strip) in enumerate(TANK_SEED):
+            crit = default_critical_heel(gross, circ)
             conn.execute(
                 """INSERT INTO tanks (id, grade, gross_safe_fill, net_safe_fill, min_circ,
-                                      rate_in, rate_out, rate_strip, sort_order)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      critical_heel, rate_in, rate_out, rate_strip, sort_order)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO NOTHING""",
-                (tid, grade, gross, net, circ, r_in, r_out, r_strip, order),
+                (tid, grade, gross, net, circ, crit, r_in, r_out, r_strip, order),
             )
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "

@@ -1,5 +1,5 @@
-"""Per-delivery Vessel & Barge objects, cargo COA reading + manual entry, MT deal API offers,
-and the analyst Cargo Quality Tracking Sheet (.xlsx) export (e.g. Marathon turnaround barges).
+"""Per-delivery Cargo / Parcel objects (vessel, barge, rail, truck & transfer), cargo COA reading + manual entry,
+MT deal API offers, and the analyst Cargo & Parcel Quality Tracking Sheet (.xlsx) export (e.g. Marathon turnaround barges).
 
 Everything runs in an isolated temp folder; the live database and OneDrive folder are never touched.
 """
@@ -272,12 +272,12 @@ class DeliveryCoaTest(unittest.TestCase):
             headers = [ws.cell(8, col).value for col in range(1, ws.max_column + 1)]
             col_of = {h: idx + 1 for idx, h in enumerate(headers)}
             for expected_col in (
-                "Vessel / Barge", "API (°API)", "Visc 50°C (cSt)", "Sulfur (wt%)",
+                "Cargo / Parcel", "API (°API)", "Visc 50°C (cSt)", "Sulfur (wt%)",
                 "MCR (wt%)", "Metals Total (ppm)", "V (ppm)", "Ni (ppm)", "Al+Si (ppm)",
             ):
                 self.assertIn(expected_col, col_of)
 
-            barge_order = [ws.cell(r, col_of["Vessel / Barge"]).value for r in (9, 10, 11)]
+            barge_order = [ws.cell(r, col_of["Cargo / Parcel"]).value for r in (9, 10, 11)]
             self.assertEqual(barge_order, ["HIGMAN 401", "KIRBY 28150", "KIRBY 28154"])
 
             # MCR trend across turnaround rows is written as real floats (16.4 -> 15.2 -> 13.8)
@@ -288,11 +288,11 @@ class DeliveryCoaTest(unittest.TestCase):
             # Weighted average row (Row 4) has numeric MCR average 15.13
             self.assertAlmostEqual(ws.cell(4, col_of["MCR (wt%)"]).value, 15.13, places=2)
 
-            # Main HELM team snapshot workbook also carries the "Vessel & Barge COAs" sheet with all 4 units
+            # Main HELM team snapshot workbook also carries the "Cargo & Parcel COAs" sheet with all 4 units
             with db.session() as conn:
                 snap = export_xlsx.build_workbook(conn)
-            self.assertIn("Vessel & Barge COAs", snap.sheetnames)
-            self.assertEqual(snap["Vessel & Barge COAs"].max_row, 5)  # header + 4 units
+            self.assertIn("Cargo & Parcel COAs", snap.sheetnames)
+            self.assertEqual(snap["Cargo & Parcel COAs"].max_row, 5)  # header + 4 units
 
     def test_3_existing_schema_11_database_gains_delivery_units_without_rebuild_copy(self):
         path = self.tmp / "schema11.db"
@@ -846,7 +846,7 @@ Naphthalene mg/kg 4785
             col_fc = headers.index("Flash (°C)") + 1
             col_pf = headers.index("Pour (°F)") + 1
             col_pc = headers.index("Pour (°C)") + 1
-            col_name = headers.index("Vessel / Barge") + 1
+            col_name = headers.index("Cargo / Parcel") + 1
 
             by_unit = {}
             for r in range(9, ws.max_row + 1):

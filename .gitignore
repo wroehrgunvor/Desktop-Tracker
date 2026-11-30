@@ -4,3 +4,7 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+.env
+data/
+scratch_*.py
+scratch_*.txt

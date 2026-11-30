@@ -11,6 +11,51 @@ export const API_MAX = 90;
 
 export const sgFromApi = (api) => 141.5 / (131.5 + api);
 export const apiFromSg = (sg) => 141.5 / sg - 131.5;
+
+// ASTM D1250-04 / API MPMS Ch 11.1 (Table 6B / 54B — Generalized Products) thermal expansion & density @ T.
+export const WATER_DENS_60F = 999.016; // kg/m³ of pure water at 60 °F (ITS-90)
+export const cToF = (c) => (c * 9) / 5 + 32;
+export const fToC = (f) => ((f - 32) * 5) / 9;
+
+/** Thermal expansion coefficient alpha_60 (per °F) at rho60 (kg/m³) per ASTM D1250-04 Table 6B/54B. */
+export function alpha60Generalized(rho60) {
+  const r = Math.max(500, Math.min(1300, Number(rho60)));
+  if (r >= 838.3127) return 103.8720 / (r * r) + 0.2701 / r;           // Fuel oils
+  if (r >= 787.5195) return 330.3010 / (r * r);                        // Jet / kerosene / gasoil
+  if (r >= 770.3520) return -0.00336312 + 2680.3206 / (r * r);         // Transition zone
+  return 192.4571 / (r * r) + 0.2438 / r;                              // Gasolines
+}
+
+/** Volume Correction Factor (CTL, base 60 °F -> tempF) per API MPMS Ch 11.1. */
+export function vcfFromSg(sg60, tempF = 60) {
+  const rho60 = sg60 * WATER_DENS_60F;
+  const a60 = alpha60Generalized(rho60);
+  const dt = tempF - 60;
+  return Math.exp(-a60 * dt * (1 + 0.8 * a60 * dt));
+}
+
+/** Density (kg/m³) at temperature `tempF` (°F) from Specific Gravity 60/60 °F. */
+export function densAtTempFromSg(sg60, tempF = 59) {
+  return sg60 * WATER_DENS_60F * vcfFromSg(sg60, tempF);
+}
+
+/** Solve Specific Gravity 60/60 °F from observed density `densKgm3` (kg/m³) at `tempF` (°F). */
+export function sgFromDensAtTemp(densKgm3, tempF = 59) {
+  let sg = densKgm3 / WATER_DENS_60F;
+  for (let i = 0; i < 8; i++) {
+    const vcf = vcfFromSg(sg, tempF);
+    const nextSg = densKgm3 / (WATER_DENS_60F * vcf);
+    if (Math.abs(nextSg - sg) < 1e-11) { sg = nextSg; break; }
+    sg = nextSg;
+  }
+  return sg;
+}
+
+// Standard 15 °C (59 °F) convenience wrappers (matches app/platts_specs.py: 11.20 °API <-> 991.0 kg/m³).
+export const dens15FromSg = (sg) => densAtTempFromSg(sg, 59);
+export const sgFromDens15 = (densKgm3) => sgFromDensAtTemp(densKgm3, 59);
+export const dens15FromApi = (api) => dens15FromSg(sgFromApi(api));
+export const apiFromDens15 = (densKgm3) => apiFromSg(sgFromDens15(densKgm3));
 export const lbPerGal = (sg) => sg * WATER_LB_PER_GAL;
 export const bblPerMt = (sg) => LB_PER_MT / (lbPerGal(sg) * GAL_PER_BBL);
 

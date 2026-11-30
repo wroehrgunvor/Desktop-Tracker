@@ -451,7 +451,14 @@ function renderDeliveryUnits() {
     RAIL: '+ Add rail cut',
     TRUCK: '+ Add truck',
     TRANSFER: '+ Add transfer COA',
-  }[defaultCarrier] || '+ Add unit';
+  }[defaultCarrier] || '+ Add parcel';
+  const defaultNoun = {
+    VESSEL: 'vessel',
+    BARGE: 'barge',
+    RAIL: 'rail cut',
+    TRUCK: 'truck',
+    TRANSFER: 'tank transfer parcel',
+  }[defaultCarrier] || 'cargo / parcel';
   const primaryCp = (m.deals || []).find((d) => d.counterparty)?.counterparty || '';
 
   const sectionPicker = h('input', {
@@ -476,7 +483,7 @@ function renderDeliveryUnits() {
     const card = h('div', { class: 'unit-card', dataset: { id: u.id } },
       unitPicker,
       h('div', { class: 'unit-head' },
-        units.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to reorder vessels / barges' }, '⋮⋮') : null,
+        units.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to reorder cargo / parcel units' }, '⋮⋮') : null,
         h('span', { class: `unit-badge unit-${u.unit_type.toLowerCase()}` }, u.unit_type),
         h('b', { class: 'unit-name' }, u.name),
         u.volume_bbl != null ? h('span', { class: 'unit-vol num' }, `${fmtNum(u.volume_bbl)} bbl`) : null,
@@ -503,7 +510,7 @@ function renderDeliveryUnits() {
             ]
           : h('button', {
               class: 'btn xs',
-              title: 'Attach & read a COA / COQ PDF or email onto this vessel / barge',
+              title: 'Attach & read a COA / COQ PDF or email onto this cargo / parcel',
               onclick: () => unitPicker.click(),
             }, 'Read PDF…'),
         (u.api != null || u.visc != null)
@@ -563,14 +570,14 @@ function renderDeliveryUnits() {
       emptyEl = h('div', { class: 'dropzone compact unit-drop-empty', onclick: () => sectionPicker.click() },
         h('span', {},
           h('b', {}, 'Drop a COA / COQ file here'),
-          ` to add a ${defaultCarrier.toLowerCase()} object & read its specs — or use `,
+          ` to add a ${defaultNoun} COA & read its specs — or use `,
           h('b', {}, addLabel),
           ' above to enter specs manually',
           cands.length ? ` (or seed ${cands.join(' / ')} from Transport)` : '',
           '.'));
       wireDrop(emptyEl, (files) => uploadCoaForUnit(m, files, null));
     } else {
-      emptyEl = h('div', { class: 'muted small' }, 'Add a carrier / unit object above if you need to track parcel COA quality on this movement.');
+      emptyEl = h('div', { class: 'muted small' }, 'Add a cargo / parcel unit above if you need to track COA quality on this movement.');
     }
   }
 
@@ -585,25 +592,25 @@ function renderDeliveryUnits() {
 
   return h('div', { class: 'section' },
     h('header', {},
-      `Carriers & parcel COAs (${units.length})`,
+      `Cargo / Parcel COAs (${units.length})`,
       units.length ? h('span', { class: 'small muted' }, 'vessel · barge · rail · truck · transfer specs') : null,
       h('div', { class: 'right' },
         cands.length
           ? h('button', {
               class: 'btn xs primary',
-              title: `Create ${cands.length > 1 ? 'units' : 'a unit'} from the Transport field (${cands.join(', ')})`,
+              title: `Create cargo / parcel ${cands.length > 1 ? 'units' : 'unit'} from the Transport field (${cands.join(', ')})`,
               onclick: () => save(`/movements/${m.id}/units/from-transport`, {}, 'POST'),
             }, `+ From Transport (${cands.join(', ')})`)
           : null,
         primaryCp
           ? h('button', {
               class: 'linkbtn small',
-              title: `Open the Cargo Quality Tracker filtered to ${primaryCp}`,
+              title: `Open Cargo & Parcel Quality filtered to ${primaryCp}`,
               onclick: () => document.dispatchEvent(new CustomEvent('open-coa-tracker', { detail: { counterparty: primaryCp } })),
             }, `${primaryCp} quality log →`)
           : null,
         units.length
-          ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new unit', onclick: () => sectionPicker.click() }, 'Read COA file…')
+          ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new cargo / parcel unit', onclick: () => sectionPicker.click() }, 'Read COA file…')
           : null,
         h('button', {
           class: `btn xs ${!units.length && !cands.length && isPhysical ? 'primary' : ''}`,
@@ -678,7 +685,7 @@ function renderDeals() {
       h('div', { class: 'leg-extra' },
         d.is_platts_window && d.side === 'SELL' ? h('div', {
           class: 'f',
-          title: 'Platts specification profile checked against outbound shore tank and loaded barge/vessel COAs',
+          title: 'Platts specification profile checked against outbound shore tank and loaded cargo / parcel COAs',
         },
           h('label', {}, 'Platts spec'),
           (() => {
@@ -705,7 +712,7 @@ function renderDeals() {
                 }, 'Work out slider →')
               : null)),
         isMt && unitOffers.length ? h('div', { class: 'f' },
-          h('label', {}, 'API on vessel / barge COA'),
+          h('label', {}, 'API on cargo / parcel COA'),
           h('div', { class: 'coa-api' }, unitOffers.map((c) => h('button', {
             class: `btn xs ${d.api_gravity === c.api ? 'primary' : ''}`,
             title: `${c.label}, sampled ${fmtDate(c.sample_date, true)}${c.from !== 'API' ? ` (${c.from})` : ''}. Click to use ${c.api} °API for this leg.`,
@@ -856,7 +863,7 @@ function renderPlattsCheck() {
               h('th', {}, 'Parameter'),
               h('th', {}, 'Platts limit'),
               hasShore ? h('th', { title: lc.shore_label || 'Outbound shore tank / blend COA' }, 'Shore / Blend') : null,
-              hasLoaded ? h('th', { title: lc.loaded_label || 'Loaded vessel / barge COA' }, 'Barge / Vessel') : null,
+              hasLoaded ? h('th', { title: lc.loaded_label || 'Loaded cargo / parcel COA' }, 'Cargo / Parcel') : null,
               h('th', {}, 'Status'))),
             h('tbody', {}, lc.rows.map((r) => h('tr', {
               class: r.status === 'fail' ? 'row-fail' : r.status === 'warn' ? 'row-warn' : '',
@@ -868,7 +875,7 @@ function renderPlattsCheck() {
               hasLoaded ? h('td', { class: 'val' }, r.loaded_reading || '—') : null,
               h('td', {}, h('span', { class: `platts-st ${r.status}`, title: r.note || null }, statusLabel[r.status] || r.status))))))
         : (!lc.alerts?.length
-            ? h('div', { class: 'muted small' }, 'Assign an outbound shore tank with a filed COA (or add a barge/vessel COA) to verify Platts specs.')
+            ? h('div', { class: 'muted small' }, 'Assign an outbound shore tank with a filed COA (or add a cargo / parcel COA) to verify Platts specs.')
             : null));
   });
 
@@ -1045,7 +1052,10 @@ export async function copyDoc(id, filename = '') {
   if (isRemote()) {
     try {
       const name = await download(`/documents/${id}/file`, filename || 'COA.pdf');
-      toast(`Downloaded ${name} — drag from Downloads into Outlook (direct clipboard copy runs on the host PC)`, { timeout: 7000 });
+      const hint = state.session.server_mode
+        ? `Downloaded ${name} — drag from Downloads into Outlook`
+        : `Downloaded ${name} — drag from Downloads into Outlook (direct clipboard copy runs on the host PC)`;
+      toast(hint, { timeout: 7000 });
     } catch (err) {
       toast(err.message, { kind: 'error' });
     }

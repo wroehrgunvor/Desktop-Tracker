@@ -26,10 +26,16 @@ function remembered() {
 
 function signInScreen(s) {
   return new Promise((resolve) => {
-    const name = h('input', { type: 'text', maxlength: 40, autocomplete: 'name', placeholder: 'e.g. Mark', value: remembered() });
+    const name = h('input', { type: 'text', maxlength: 40, autocomplete: 'name', placeholder: 'e.g. Will', value: remembered() });
     const pass = h('input', { type: 'password', autocomplete: 'current-password' });
     const msg = h('div', { class: 'gate-error' });
     const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Sign in');
+    const subText = s.server_mode
+      ? 'Sign in to continue'
+      : `Shared from ${s.host_pc}${s.host_user ? ` by ${s.host_user}` : ''}`;
+    const passHint = s.server_mode
+      ? (s.admin_passcode_set ? 'Team passcode (or admin passcode for Settings)' : 'Enter the HELM team passcode')
+      : `Ask ${s.host_user || 'the person who shares HELM'} for it`;
     const form = h('form', {
       onsubmit: async (e) => {
         e.preventDefault();
@@ -48,14 +54,32 @@ function signInScreen(s) {
         }
       },
     },
-    h('div', { class: 'gate-sub' }, `Shared from ${s.host_pc}${s.host_user ? ` by ${s.host_user}` : ''}`),
+    h('div', { class: 'gate-sub' }, subText),
     h('div', { class: 'f' }, h('label', {}, 'Your name'), name,
       h('span', { class: 'small muted' }, 'Shown next to the changes you make')),
     h('div', { class: 'f' }, h('label', {}, 'Passcode'), pass,
-      h('span', { class: 'small muted' }, `Ask ${s.host_user || 'the person who shares HELM'} for it`)),
+      h('span', { class: 'small muted' }, passHint)),
     msg, btn);
     const el = gate(form);
     setTimeout(() => (name.value ? pass : name).focus(), 0);
+  });
+}
+
+function setupRequiredScreen() {
+  return new Promise((resolve) => {
+    const btn = h('button', {
+      class: 'btn primary',
+      onclick: async () => {
+        btn.disabled = true;
+        try { resolve(await get('/session')); el.remove(); } catch { btn.disabled = false; }
+      },
+    }, 'Try again');
+    const el = gate(
+      h('div', { class: 'gate-sub' }, 'Server passcode not set yet'),
+      h('div', { class: 'gate-text' },
+        'Set the ', h('code', {}, 'FOT_PASSCODE'), ' environment variable on the server (or run ',
+        h('code', {}, 'python run_server.py --set-passcode ...'), ') and restart HELM.'),
+      btn);
   });
 }
 
@@ -75,7 +99,19 @@ function sharingOffScreen(s) {
   });
 }
 
-/** Runs before anything else loads. On the host PC it returns at once; another PC signs in first. */
+export function applySessionState(s) {
+  Object.assign(state.session, s, { legacy: false, is_admin: s.is_admin ?? s.is_host });
+  document.body.classList.toggle('remote', !state.session.is_host);
+  document.body.classList.toggle('not-admin', !state.session.is_admin);
+  document.body.classList.toggle('sharing', !!state.session.sharing);
+  document.body.classList.toggle('server-mode', !!state.session.server_mode);
+  if (!state.session.is_host) { // opened in a browser tab (server or second PC): give the tab a name and icon
+    document.title = state.session.server_mode ? 'HELM' : `HELM — ${state.session.host_pc}`;
+    for (const l of document.querySelectorAll('link[rel~=icon]')) l.href = l.href.replace('/blank', '/helm');
+  }
+}
+
+/** Runs before anything else loads. On the host PC it returns at once; on a server or second PC it signs in first. */
 export async function startSession() {
   let s;
   try {
@@ -85,15 +121,10 @@ export async function startSession() {
     throw err;
   }
   while (!s.is_host && !(s.sharing && s.signed_in)) {
-    s = s.sharing ? await signInScreen(s) : await sharingOffScreen(s);
+    if (s.server_mode && s.setup_required) s = await setupRequiredScreen();
+    else s = s.sharing ? await signInScreen(s) : await sharingOffScreen(s);
   }
-  Object.assign(state.session, s, { legacy: false });
-  document.body.classList.toggle('remote', !s.is_host);
-  document.body.classList.toggle('sharing', !!s.sharing);
-  if (!s.is_host) { // opened in a browser tab on the other PC: give the tab a name and icon
-    document.title = `HELM — ${s.host_pc}`;
-    for (const l of document.querySelectorAll('link[rel~=icon]')) l.href = l.href.replace('/blank', '/helm');
-  }
+  applySessionState(s);
   return state.session;
 }
 
@@ -122,6 +153,14 @@ function renderPill(others) {
   const names = others.map((o) => o.name || (o.is_host ? s.host_user || 'Host' : 'Someone'));
   const here = names.length ? `${names.join(', ')} online` : null;
   pill.className = `pill share-pill ${names.length ? 'ok' : ''}`;
+  if (s.server_mode) {
+    const me = `${s.name}${s.is_admin && s.admin_passcode_set ? ' · Admin' : ''}`;
+    pill.textContent = [me, here].filter(Boolean).join(' · ');
+    pill.title = s.admin_passcode_set && !s.is_admin
+      ? `Signed in as ${s.name}. Click to unlock Admin settings or sign out.`
+      : `Signed in as ${s.name}${s.is_admin ? ' (Admin)' : ''}. Click to sign out.`;
+    return;
+  }
   pill.textContent = s.is_host ? (here ? `Shared · ${here}` : 'Shared') : [`${s.name}`, here].filter(Boolean).join(' · ');
   pill.title = s.is_host
     ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nHELM keeps running when this window is closed (Settings → Quit HELM stops it).`
@@ -129,7 +168,38 @@ function renderPill(others) {
 }
 
 async function signOut() {
-  if (!await confirmDialog(`Sign out ${state.session.name} on this PC?`, { okLabel: 'Sign out' })) return;
+  const s = state.session;
+  if (s.server_mode && s.admin_passcode_set && !s.is_admin) {
+    const pass = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Admin passcode' });
+    openModal({
+      title: `Signed in as ${s.name}`,
+      body: h('div', { class: 'form-grid' },
+        h('div', { class: 'f span4' },
+          h('label', {}, 'Unlock Admin access (Tanks, Lists, Passcodes & Restore)'),
+          pass)),
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Sign out', danger: true, run: async () => {
+            try { await del('/session'); } catch { /* signing out anyway */ }
+            location.reload();
+          },
+        },
+        {
+          label: 'Unlock Admin', primary: true, run: async () => {
+            if (!pass.value.trim()) throw new Error('Enter the admin passcode');
+            const updated = await post('/session', { name: s.name, passcode: pass.value });
+            if (!updated.is_admin) throw new Error('That is the team passcode — enter the admin passcode');
+            applySessionState(updated);
+            renderPill([]);
+            toast('Admin settings unlocked');
+          },
+        },
+      ],
+    });
+    return;
+  }
+  if (!await confirmDialog(`Sign out ${s.name} on this browser?`, { okLabel: 'Sign out' })) return;
   try { await del('/session'); } catch { /* signing out anyway */ }
   location.reload();
 }
@@ -141,17 +211,20 @@ let banner = null;
 function setOnline(ok) {
   if (ok) { banner?.remove(); banner = null; return; }
   if (banner) return;
-  banner = h('div', { class: 'offline-banner' },
-    h('b', {}, 'Connection lost. '),
-    state.session.is_host
-      ? 'HELM on this PC is not answering — changes are not being saved. Retrying…'
-      : `Cannot reach HELM on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`);
+  const detail = state.session.is_host
+    ? 'HELM on this PC is not answering — changes are not being saved. Retrying…'
+    : state.session.server_mode
+      ? 'Cannot reach the HELM server — changes are not being saved. Retrying…'
+      : `Cannot reach HELM on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`;
+  banner = h('div', { class: 'offline-banner' }, h('b', {}, 'Connection lost. '), detail);
   document.body.append(banner);
 }
 
 // ---------------------------------------------------------------- live changes
 
 let boot = '';
+let loadedVersion = '';
+let pendingReload = false;
 let rev = -1;
 let misses = 0;
 let stale = false;
@@ -215,22 +288,33 @@ async function tick() {
     const first = rev < 0;
     boot = r.boot;
     rev = r.rev;
+    if (!loadedVersion && r.version) loadedVersion = r.version;
+    else if (r.version && loadedVersion && r.version !== loadedVersion) pendingReload = true;
     renderPill(r.others || []);
+    if (pendingReload && !document.querySelector('.cell-editing') && !document.querySelector('.modal-backdrop')) {
+      pendingReload = false;
+      toast('HELM was updated — refreshing…', { timeout: 2500 });
+      setTimeout(() => location.reload(), 600);
+      return;
+    }
     if (!first) {
       const theirs = (r.changes || []).filter((c) => c.client !== CLIENT);
       const restore = theirs.find((c) => c.kind === 'restore');
-      if (restore) await everythingChanged(`${restore.by || 'The host'} restored an earlier backup — the schedule has been reloaded`);
+      if (restore) await everythingChanged(`${restore.by || 'An admin'} restored an earlier backup — the schedule has been reloaded`);
       else if (r.reset) await everythingChanged(null);
       else if (theirs.length) {
         // Tank grades or limits were changed in Settings: the tank list itself is out of date too.
         if (theirs.some((c) => c.kind === 'tanks')) await loadMeta().catch(() => {});
         if (theirs.some((c) => c.kind === 'blend')) emit('blend-change', theirs);
+        if (theirs.some((c) => c.kind === 'settings') && state.session.server_mode) {
+          get('/session').then(applySessionState).catch(() => {});
+        }
         absorb(theirs);
       }
     }
     await flush();
   } catch (err) {
-    if (err.status === 403 && isRemote()) { location.reload(); return; } // sharing was switched off
+    if (err.status === 403 && isRemote() && !state.session.server_mode) { location.reload(); return; } // sharing was switched off
     if (!err.status || err.status >= 500) { misses += 1; if (misses >= 2) setOnline(false); }
   }
   setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_MS);

@@ -1,6 +1,7 @@
 """HTTP API + static frontend."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import re
 import sqlite3
 import tempfile
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -38,11 +40,17 @@ sign_in_guard = sharing.SignInGuard()
 
 def today() -> date:
     override = os.environ.get("FOT_TODAY")
-    return date.fromisoformat(override) if override else date.today()
+    return date.fromisoformat(override) if override else config.today_local()
+
+
+def server_mode() -> bool:
+    return config.is_server_mode()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if server_mode():
+        sharing.bootstrap_server_auth()
     settings = config.load_settings()
     db.set_active_path(settings["db_path"])
     with db.session() as conn:
@@ -65,16 +73,44 @@ app.state.stop_requested = False
 
 
 def on_network() -> bool:
-    """True when the launcher started this run reachable from other PCs (sharing was on at start-up)."""
-    return bool(getattr(app.state, "hosting", False))
+    """True when reachable from other PCs (either server mode or desktop sharing enabled at start-up)."""
+    return server_mode() or bool(getattr(app.state, "hosting", False))
+
+
+def _desktop_only(path: str) -> bool:
+    """Actions that open local OS programs, Explorer, or the Windows clipboard on a desktop PC."""
+    return (path.startswith("/api/host/")
+            or path == "/api/export/open"
+            or path.endswith(("/open", "/reveal", "/copy")))
+
+
+def _admin_only(path: str) -> bool:
+    """Settings, backup snapshots/restore, tank limits/grades, and custom dropdown lists."""
+    return (path == "/api/settings"
+            or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/tanks/", "/api/lists/")))
 
 
 def _host_only(path: str) -> bool:
     """Things that act on the host PC itself: its settings, its backups, opening/copying files on its screen."""
-    return (path == "/api/settings"
-            or path.startswith(("/api/backup/restore", "/api/backup/snapshots", "/api/host/", "/api/tanks/",
-                                "/api/lists/"))
-            or path == "/api/export/open" or path.endswith(("/open", "/reveal", "/copy")))
+    return _desktop_only(path) or _admin_only(path)
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    fwd = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return fwd == "https"
+
+
+def _resolve_server_admin(settings: dict, name: str | None, token_admin: bool) -> bool:
+    if not name:
+        return False
+    if settings.get("admin_passcode_hash"):
+        return bool(token_admin)
+    env_admins = config.admin_names_from_env()
+    if env_admins:
+        return " ".join(name.split()).lower() in env_admins
+    return True
 
 
 def _change_kind(method: str, path: str) -> str:
@@ -99,27 +135,61 @@ async def gatekeeper(request: Request, call_next):
     path = request.url.path
     is_api = path.startswith("/api/")
     peer = request.client.host if request.client else ""
-    who = sharing.Caller(is_host=not on_network() or peer in sharing.LOOPBACK,
-                         client=request.headers.get("x-fot-client", "")[:40])
+    in_server_mode = server_mode()
+    is_desktop_host = (not in_server_mode) and (not on_network() or peer in sharing.LOOPBACK)
+    who = sharing.Caller(
+        is_host=is_desktop_host,
+        is_admin=is_desktop_host,
+        client=request.headers.get("x-fot-client", "")[:40],
+    )
     if is_api:
-        settings = config.load_settings()
-        if who.is_host:
-            who.name = settings["host_user_name"] or None
-        elif not settings["host_enabled"]:
-            if path != "/api/session":
-                return _refuse(403, "Sharing is switched off on the host PC")
+        if in_server_mode:
+            # Allow container / load-balancer health probes without a cookie while hiding internal paths.
+            if path == "/api/health" and request.method == "GET":
+                pass
+            else:
+                settings = config.load_settings()
+                configured = bool(settings["host_passcode_hash"] or settings.get("admin_passcode_hash"))
+                if not configured:
+                    if path != "/api/session":
+                        return _refuse(503, "Server passcode is not configured yet. Set FOT_PASSCODE on the server and restart.")
+                else:
+                    parsed = sharing.read_session_token(request.cookies.get(sharing.COOKIE), settings)
+                    if parsed:
+                        who.name, token_admin = parsed
+                        who.is_admin = _resolve_server_admin(settings, who.name, token_admin)
+                    if path != "/api/session":
+                        if who.name is None:
+                            return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
+                        if _desktop_only(path):
+                            return _refuse(403, "This desktop-only action is disabled on the server; use browser open or download instead")
+                        if _admin_only(path) and not who.is_admin:
+                            return _refuse(403, "Admin access is required for settings, tanks, lists, and backup restore")
         else:
-            who.name = sharing.read_token(request.cookies.get(sharing.COOKIE), settings)
-            if path != "/api/session":
-                if who.name is None:
-                    return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
-                if _host_only(path):
-                    return _refuse(403, "That can only be done on the host PC")
+            settings = config.load_settings()
+            if who.is_host:
+                who.name = settings["host_user_name"] or None
+            elif not settings["host_enabled"]:
+                if path != "/api/session":
+                    return _refuse(403, "Sharing is switched off on the host PC")
+            else:
+                who.name = sharing.read_token(request.cookies.get(sharing.COOKIE), settings)
+                if path != "/api/session":
+                    if who.name is None:
+                        return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
+                    if _host_only(path):
+                        return _refuse(403, "That can only be done on the host PC")
         # A web page somewhere else must not be able to post to the tracker through this browser.
         origin = request.headers.get("origin")
-        if (request.method in WRITE_METHODS and origin
-                and urlsplit(origin).netloc.lower() != (request.headers.get("host") or "").lower()):
-            return _refuse(403, "Request refused: it did not come from the HELM window")
+        if request.method in WRITE_METHODS and origin:
+            origin_host = urlsplit(origin).netloc.lower()
+            allowed_hosts = {(request.headers.get("host") or "").lower()}
+            if in_server_mode:
+                fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
+                if fwd_host:
+                    allowed_hosts.add(fwd_host)
+            if origin_host not in allowed_hosts:
+                return _refuse(403, "Request refused: it did not come from the HELM window")
 
     token = sharing.enter(who)
     try:
@@ -302,8 +372,8 @@ def _insert(conn, table: str, values: dict) -> int:
 
 
 def _stamp() -> dict:
-    """When, and by whom when the tracker knows (the name set for sharing, or the other PC's sign-in)."""
-    return {"updated_at": datetime.now().isoformat(timespec="seconds"), "updated_by": sharing.caller().name}
+    """When, and by whom when the tracker knows (the name set for sharing, or the signed-in operator)."""
+    return {"updated_at": config.now_local().isoformat(timespec="seconds"), "updated_by": sharing.caller().name}
 
 
 def _touch(conn, movement_id: int) -> None:
@@ -440,14 +510,21 @@ async def heartbeat_bye(request: Request):
 # --------------------------------------------------------------------------- sharing with a second PC
 
 def _session(who: sharing.Caller, settings: dict) -> dict:
+    in_server_mode = server_mode()
+    configured = bool(settings["host_passcode_hash"] or settings.get("admin_passcode_hash"))
     return {
-        "sharing": on_network() and bool(settings["host_enabled"]),
+        "sharing": True if in_server_mode else (on_network() and bool(settings["host_enabled"])),
+        "server_mode": in_server_mode,
+        "setup_required": in_server_mode and not configured,
+        "admin_passcode_set": bool(settings.get("admin_passcode_hash")),
         "is_host": who.is_host,
+        "is_admin": who.is_admin,
         "signed_in": who.is_host or who.name is not None,
         "name": who.name,
         "host_pc": sharing.host_name(),
-        "host_user": settings["host_user_name"] or None,
+        "host_user": None if in_server_mode else (settings["host_user_name"] or None),
         "share_error": getattr(app.state, "share_error", None) if who.is_host else None,
+        "version": feed.version,
     }
 
 
@@ -460,25 +537,49 @@ def session_info():
 def sign_in(request: Request, response: Response, payload: dict = Body(...)):
     who = sharing.caller()
     settings = config.load_settings()
-    if who.is_host:
+    in_server_mode = server_mode()
+    if not in_server_mode and who.is_host:
         return _session(who, settings)
-    if not settings["host_enabled"]:
+    if in_server_mode:
+        if not (settings["host_passcode_hash"] or settings.get("admin_passcode_hash")):
+            raise HTTPException(503, "Server passcode is not configured yet. Set FOT_PASSCODE on the server and restart.")
+    elif not settings["host_enabled"]:
         raise HTTPException(403, "Sharing is switched off on the host PC")
+
     peer = request.client.host if request.client else ""
     if sign_in_guard.locked(peer):
         raise HTTPException(429, "Too many wrong passcodes. Wait a few minutes and try again.")
-    name = " ".join(str(payload.get("name") or "").split())[:sharing.NAME_MAX]
+    raw_name = payload.get("name")
+    if (raw_name is None or str(raw_name).strip() == "") and who.name:
+        name = who.name
+    else:
+        name = " ".join(str(raw_name or "").split())[:sharing.NAME_MAX]
     if not name:
         raise HTTPException(422, "Enter your name")
-    if not sharing.verify_passcode(str(payload.get("passcode") or ""), settings["host_passcode_hash"]):
+
+    raw_pass = str(payload.get("passcode") or "")
+    admin_hash = settings.get("admin_passcode_hash") or ""
+    team_hash = settings.get("host_passcode_hash") or ""
+    matched_admin = bool(in_server_mode and admin_hash and sharing.verify_passcode(raw_pass, admin_hash))
+    matched_team = bool(team_hash and sharing.verify_passcode(raw_pass, team_hash))
+    if not matched_admin and not matched_team:
         sign_in_guard.failed(peer)
         log.warning("Wrong tracker passcode from %s", peer)
         raise HTTPException(401, "Wrong passcode")
+
     sign_in_guard.passed(peer)
-    log.info("%s signed in from %s", name, peer)
-    response.set_cookie(sharing.COOKIE, sharing.make_token(name, settings), max_age=sharing.SESSION_DAYS * 86400,
-                        httponly=True, samesite="strict", path="/")
+    log.info("%s signed in from %s%s", name, peer, " (admin)" if matched_admin else "")
+    response.set_cookie(
+        sharing.COOKIE,
+        sharing.make_token(name, settings, admin=matched_admin),
+        max_age=sharing.SESSION_DAYS * 86400,
+        httponly=True,
+        secure=_is_https(request),
+        samesite="strict",
+        path="/",
+    )
     who.name = name
+    who.is_admin = _resolve_server_admin(settings, name, matched_admin) if in_server_mode else False
     return _session(who, settings)
 
 
@@ -504,7 +605,10 @@ def host_stop(request: Request):
 @app.get("/api/meta")
 def meta():
     with db.session() as conn:
-        tanks = [dict(r) for r in conn.execute("SELECT * FROM tanks ORDER BY sort_order")]
+        tanks = [
+            {**dict(r), "critical_heel": domain.tank_critical_heel(dict(r))}
+            for r in conn.execute("SELECT * FROM tanks ORDER BY sort_order")
+        ]
         added = lists.added(conn)
     # Each list is its built-in entries followed by what the desk added in Settings.
     merged = {name: list(spec[1]) + added[name] for name, spec in lists.LISTS.items()}
@@ -549,7 +653,8 @@ def remove_list_entry(name: str, payload: dict = Body(...)):
 TANK_GRADES = ("LSFO", "HSFO")
 TANK_NUMBERS = {  # field: (label, may be left blank)
     "gross_safe_fill": ("gross safe fill", False), "net_safe_fill": ("net safe fill", False),
-    "min_circ": ("min circulation", False), "rate_in": ("rate in", True), "rate_out": ("rate out", True),
+    "min_circ": ("min circulation", False), "critical_heel": ("critical heel", True),
+    "rate_in": ("rate in", True), "rate_out": ("rate out", True),
     "rate_strip": ("strip rate", True),
 }
 
@@ -575,7 +680,7 @@ def update_tank(tank_id: str, payload: dict = Body(...)):
             number = float(raw)
         except (TypeError, ValueError):
             raise HTTPException(422, f"Tank {tank_id}: the {label} is not a number") from None
-        if isinstance(raw, bool) or number != number or number < 0 or (number == 0 and name != "min_circ"):
+        if isinstance(raw, bool) or number != number or number < 0 or (number == 0 and name not in ("min_circ", "critical_heel")):
             raise HTTPException(422, f"Tank {tank_id}: the {label} must be more than zero")
         values[name] = number
     unknown = set(payload) - set(values)
@@ -591,9 +696,18 @@ def update_tank(tank_id: str, payload: dict = Body(...)):
                 raise HTTPException(422, f"Tank {tank_id}: net safe fill cannot be more than gross safe fill")
             if merged["min_circ"] >= merged["gross_safe_fill"]:
                 raise HTTPException(422, f"Tank {tank_id}: min circulation must be below gross safe fill")
+            if merged.get("critical_heel") is not None:
+                if "critical_heel" in payload:
+                    if merged["critical_heel"] >= merged["gross_safe_fill"]:
+                        raise HTTPException(422, f"Tank {tank_id}: critical heel must be below gross safe fill")
+                    if merged["critical_heel"] > merged["min_circ"]:
+                        raise HTTPException(422, f"Tank {tank_id}: critical heel cannot exceed min circulation")
+                elif merged["critical_heel"] > merged["min_circ"]:
+                    values["critical_heel"] = merged["min_circ"]
             if values:
                 _update(conn, "tanks", tank_id, values)
-        return dict(conn.execute("SELECT * FROM tanks WHERE id = ?", (tank_id,)).fetchone())
+        updated_row = dict(conn.execute("SELECT * FROM tanks WHERE id = ?", (tank_id,)).fetchone())
+        return {**updated_row, "critical_heel": domain.tank_critical_heel(updated_row)}
 
 
 @app.get("/api/board")
@@ -2130,7 +2244,12 @@ def document_file(doc_id: int):
     except ValueError:
         raise HTTPException(404, "The document's path is outside the document vault") from None
     if not path.is_file():
-        raise HTTPException(404, "The file is not on the host PC (OneDrive may not have downloaded it yet)")
+        msg = (
+            "The file is missing from server storage"
+            if server_mode()
+            else "The file is not on the host PC (OneDrive may not have downloaded it yet)"
+        )
+        raise HTTPException(404, msg)
     inline = path.suffix.lower() in INLINE_TYPES
     return FileResponse(path, filename=doc["filename"], content_disposition_type="inline" if inline else "attachment")
 
@@ -2875,7 +2994,12 @@ def _message_for(doc: dict) -> mailread.Message | None:
     except ValueError:
         raise mailread.Unreadable("The document's path is outside the document vault.") from None
     if not path.exists():
-        raise mailread.Unreadable("The file is not on this PC (OneDrive may not have downloaded it yet).")
+        msg = (
+            "The file is missing from server storage."
+            if server_mode()
+            else "The file is not on this PC (OneDrive may not have downloaded it yet)."
+        )
+        raise mailread.Unreadable(msg)
     message = mailread.read(path)
     if message is None:
         return None
@@ -3133,12 +3257,20 @@ def _parse_shorthand_specs(text: str) -> list[dict]:
     return list(by_key.values())
 
 
-def _tank_freshness_on(ds: domain.Dataset, tank_id: str, sample_date: str, target_iso: str, t: date) -> dict:
+def _tank_freshness_on(
+    ds: domain.Dataset,
+    tank_id: str,
+    sample_date: str,
+    target_iso: str,
+    t: date,
+    exclude_movement_ids: set[int] | tuple[int, ...] = (),
+) -> dict:
+    excl = set(exclude_movement_ids) if exclude_movement_ids else set()
     received_bbl = 0.0
     scheduled_bbl = 0.0
     moves = []
     for m in ds.movements.values():
-        if m["is_potential"]:
+        if m["id"] in excl or m["is_potential"]:
             continue
         d_str = m["move_date"]
         if not (sample_date < d_str <= target_iso):
@@ -3163,37 +3295,101 @@ def _tank_freshness_on(ds: domain.Dataset, tank_id: str, sample_date: str, targe
     }
 
 
-def _tank_context_map(ds: domain.Dataset, target_day: date, t: date) -> dict[str, dict]:
-    proj = domain.project(ds, max(target_day, t), include_potential=True)
-    proj_firm = domain.project(ds, max(target_day, t), include_potential=False)
+def _select_tank_coa_on(ds: domain.Dataset, tank_id: str, target_iso: str) -> tuple[dict | None, str]:
+    """Return (coa_row, basis) for `tank_id` as of `target_iso` (never preferring a future lab sample over an on/before sample)."""
+    hist = ds.tank_coas_by_tank.get(tank_id)
+    if not hist:
+        c = ds.tank_coas.get(tank_id)
+        if not c:
+            return None, "none"
+        hist = [c]
+    on_or_before = next((c for c in hist if (c.get("sample_date") or "") <= target_iso), None)
+    if on_or_before is not None:
+        return on_or_before, "lab_coa"
+    return hist[-1], "earliest_available"
+
+
+def _tank_context_map(
+    ds: domain.Dataset,
+    target_day: date,
+    t: date,
+    exclude_movement_id: int | None = None,
+) -> dict[str, dict]:
+    """Date-true shore tank balances AND latest lab COA specs as of `target_day`.
+
+    - Tank balances (`projected_bbl`, `firm_bbl`, `pumpable_bbl`, `ullage_bbl`) strictly reflect EOD `target_day`
+      (never including movements scheduled after `target_day`, and excluding `exclude_movement_id` if provided so
+      an already-scheduled blend never double-counts its own tank legs).
+    - Tank specs always come directly from each tank's latest lab COA sampled on or before `target_day`
+      (never overwritten with modeled/projected specs), with `freshness` reporting any post-sample receipts.
+    """
+    excl_ids = {int(exclude_movement_id)} if exclude_movement_id not in (None, "") else set()
+    proj_end = max(target_day, t)
+    proj = domain.project(ds, proj_end, include_potential=True, exclude_movement_ids=excl_ids)
+    proj_firm = domain.project(ds, proj_end, include_potential=False, exclude_movement_ids=excl_ids)
+    target_iso = target_day.isoformat()
+    prev_day = target_day - timedelta(days=1)
+
     out: dict[str, dict] = {}
     for tk in ds.tanks:
         tid = tk["id"]
         bal = proj.balance(target_day, tid)
         firm_bal = proj_firm.balance(target_day, tid)
-        coa_row = ds.tank_coas.get(tid)
-        specs = coa_row["specs_list"] if coa_row else []
-        fresh = _tank_freshness_on(ds, tid, coa_row["sample_date"], target_day.isoformat(), t) if coa_row else None
-        props = blending._extract_stream_props(specs) if specs else None
-        api_v, sg_v, _ = coa.api_and_sg(specs) if specs else (None, None, None)
+        open_bal = proj.balance(prev_day, tid)
+        coa_row, coa_basis = _select_tank_coa_on(ds, tid, target_iso)
+        specs = list(coa_row["specs_list"]) if coa_row else []
+        has_any_specs = bool(specs)
+
+        fresh = (
+            _tank_freshness_on(ds, tid, coa_row["sample_date"], target_iso, t, exclude_movement_ids=excl_ids)
+            if coa_row
+            else {
+                "total_bbl": 0.0,
+                "received_bbl": 0.0,
+                "scheduled_bbl": 0.0,
+                "moves": [],
+            }
+        )
+        fresh["modeled_bbl"] = 0.0
+        fresh["modeled_moves"] = []
+        fresh["unmodeled_bbl"] = fresh["total_bbl"]
+        fresh["unmodeled_moves"] = list(fresh["moves"])
+
+        props = blending._extract_stream_props(specs) if has_any_specs else None
+        api_v, sg_v, _ = coa.api_and_sg(specs) if has_any_specs else (None, None, None)
         by_k = {s.get("key"): s.get("value") for s in specs if isinstance(s, dict)}
+        crit_heel = domain.tank_critical_heel(tk)
+        above_circ = max(0.0, bal - tk["min_circ"])
+        drainable = max(0.0, bal - crit_heel)
+        strip_zone = max(0.0, min(max(0.0, bal), tk["min_circ"]) - crit_heel)
+        unpump_heel = min(max(0.0, bal), crit_heel)
         out[tid] = {
             **tk,
+            "critical_heel": round(crit_heel, 1),
+            "as_of_date": target_iso,
+            "opening_bbl": round(open_bal, 1),
+            "same_day_net_bbl": round(bal - open_bal, 1),
             "projected_bbl": round(bal, 1),
             "firm_bbl": round(firm_bal, 1),
-            "pumpable_bbl": round(max(0.0, bal - tk["min_circ"]), 1),
+            "pumpable_bbl": round(drainable, 1),
+            "above_min_circ_bbl": round(above_circ, 1),
+            "strip_zone_bbl": round(strip_zone, 1),
+            "unpumpable_heel_bbl": round(unpump_heel, 1),
             "ullage_bbl": round(max(0.0, tk["gross_safe_fill"] - bal), 1),
             "limit_state": domain.limit_state(tk, bal),
             "coa": {
                 "id": coa_row["id"],
                 "document_id": coa_row["document_id"],
                 "sample_date": coa_row["sample_date"],
-                "lab": coa_row.get("lab"),
+                "lab": coa_row.get("lab") or "Lab COA",
+                "is_projected": False,
+                "coa_basis": coa_basis,
                 "specs": specs,
+                "lab_specs": specs,
                 "api": round(api_v if api_v is not None else props["api"], 2) if props else None,
                 "sg": round(sg_v if sg_v is not None else props["sg"], 4) if props else None,
                 "dens15": round(props["dens15"], 1) if props else None,
-                "visc50": props["visc50"] if props else coa.spec_number(by_k.get("visc50")),
+                "visc50": round(props["visc50"], 2) if (props and props["visc50"] is not None) else coa.spec_number(by_k.get("visc50")),
                 "sulfur": coa.spec_number(by_k.get("sulfur")),
                 "flash_f": props["flash_f"] if props else None,
                 "pour_f": props["pour_f"] if props else None,
@@ -3205,8 +3401,8 @@ def _tank_context_map(ds: domain.Dataset, target_day: date, t: date) -> dict[str
 
 
 @app.get("/api/charybdis/context")
-def charybdis_context(on: str | None = None):
-    """Live shore tanks, vessels/barges/rail/trucks, counterparty composites, and movements for Charybdis."""
+def charybdis_context(on: str | None = None, exclude_movement_id: int | None = None):
+    """Date-aware shore tanks, cargo/parcels, counterparty composites, and movements for Charybdis."""
     t = today()
     target_day = domain.parse_date(on) or t
     with db.session() as conn:
@@ -3227,7 +3423,7 @@ def charybdis_context(on: str | None = None):
             )
         ]
 
-    tanks_map = _tank_context_map(ds, target_day, t)
+    tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=exclude_movement_id)
     unit_records = export_xlsx.domain_unit_records(ds)
     unit_records.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
 
@@ -3335,6 +3531,7 @@ def charybdis_context(on: str | None = None):
     return {
         "today": t.isoformat(),
         "target_date": target_day.isoformat(),
+        "excluded_movement_id": int(exclude_movement_id) if exclude_movement_id not in (None, "") else None,
         "tanks": list(tanks_map.values()),
         "delivery_units": unit_records[:160],
         "ununitized_movements": ununitized_moves[:80],
@@ -3356,7 +3553,8 @@ def charybdis_from_movement(movement_id: int):
         ds = domain.load(conn)
     m = ds.movements[movement_id]
     target_day = domain.parse_date(m["move_date"]) or t
-    tanks_map = _tank_context_map(ds, target_day, t)
+    # Exclude `movement_id` itself so shore tank balances/pumpable caps/heels reflect the pre-movement tank state on `move_date`
+    tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=movement_id)
     m_deals = ds.deals.get(movement_id, [])
     m_legs = ds.legs.get(movement_id, [])
     m_units = ds.units.get(movement_id, [])
@@ -3377,8 +3575,7 @@ def charybdis_from_movement(movement_id: int):
             recv_tank_id = in_legs[0]["tank_id"]
             rt = tanks_map.get(recv_tank_id)
             if rt and rt["projected_bbl"] > 0:
-                # Balance before this movement if on same day: approximate with current projected balance minus this leg
-                heel_bbl = max(0.0, rt["projected_bbl"] - domain.effective_bbl(in_legs[0]))
+                heel_bbl = max(0.0, rt["projected_bbl"])
                 if heel_bbl > 0:
                     components.append({
                         "source_kind": "HEEL",
@@ -3450,13 +3647,28 @@ def charybdis_evaluate(payload: dict = Body(...)):
     t = today()
     target_day = domain.parse_date(payload.get("target_date")) or t
     recv_id = payload.get("receiving_tank_id")
+    excl_mid = payload.get("movement_id")
+    blend_mode = str(payload.get("blend_mode") or "in_tank")
+    raw_comps = [dict(c) for c in (payload.get("components") or [])]
+    has_tank_comp = any(str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") for c in raw_comps)
+
     recv_tank = None
-    if recv_id:
+    if recv_id or has_tank_comp:
         with db.session() as conn:
             ds = domain.load(conn)
-        recv_tank = _tank_context_map(ds, target_day, t).get(recv_id)
+        tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
+        if recv_id:
+            recv_tank = tanks_map.get(recv_id)
+        if blend_mode != "what_if":
+            for c in raw_comps:
+                if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
+                    tk_info = tanks_map[c["tank_id"]]
+                    c["_above_min_circ_bbl"] = tk_info["above_min_circ_bbl"]
+                    c["_projected_bbl"] = tk_info["projected_bbl"]
+                    c["_min_circ"] = tk_info["min_circ"]
+                    c["_critical_heel"] = tk_info["critical_heel"]
 
-    comps = payload.get("components") or []
+    comps = raw_comps
     pred = blending.predict_blend(
         comps,
         model_config=payload.get("model_config"),
@@ -3488,6 +3700,82 @@ def charybdis_evaluate(payload: dict = Body(...)):
     return {**pred, "sweep": sweep}
 
 
+@app.post("/api/charybdis/calc/export.xlsx")
+def charybdis_export_xlsx(payload: dict = Body(...)):
+    """Generate and download an unlocked Excel Blend Sheet (.xlsx) for the active Charybdis blend or Hub."""
+    t = today()
+    target_day = domain.parse_date(payload.get("target_date")) or t
+    hub_only = bool(payload.get("hub_only"))
+    excl_mid = payload.get("movement_id")
+    recv_id = payload.get("receiving_tank_id")
+    blend_mode = str(payload.get("blend_mode") or "inline_out")
+    raw_comps = [dict(c) for c in (payload.get("components") or [])]
+
+    with db.session() as conn:
+        ds = domain.load(conn)
+        b_rows = [dict(r) for r in conn.execute("SELECT * FROM blends ORDER BY pinned DESC, updated_at DESC, id DESC")]
+        saved_views = [_blend_view(conn, r, ds, t) for r in b_rows]
+    tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
+    recv_tank = tanks_map.get(recv_id) if recv_id else None
+
+    if blend_mode != "what_if":
+        for c in raw_comps:
+            if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
+                tk_info = tanks_map[c["tank_id"]]
+                c["_above_min_circ_bbl"] = tk_info["above_min_circ_bbl"]
+                c["_projected_bbl"] = tk_info["projected_bbl"]
+                c["_min_circ"] = tk_info["min_circ"]
+                c["_critical_heel"] = tk_info["critical_heel"]
+
+    eval_res: dict = {}
+    if not hub_only:
+        pred = blending.predict_blend(
+            raw_comps,
+            model_config=payload.get("model_config"),
+            spec_profile=payload.get("spec_profile"),
+            custom_limits=payload.get("custom_limits"),
+            blend_mode=blend_mode,
+            target_total_bbl=payload.get("target_total_bbl"),
+            sell_price_per_bbl=payload.get("sell_price_per_bbl"),
+            receiving_tank=recv_tank,
+            sliders=payload.get("sliders"),
+        )
+        sweep_cfg = payload.get("sweep")
+        sweep = None
+        if len(raw_comps) >= 2:
+            idx_a = int(sweep_cfg.get("comp_a_idx", 0)) if isinstance(sweep_cfg, dict) else 0
+            idx_b = int(sweep_cfg.get("comp_b_idx", 1)) if isinstance(sweep_cfg, dict) else 1
+            if idx_a == idx_b:
+                idx_b = 1 if idx_a == 0 else 0
+            if 0 <= idx_a < len(raw_comps) and 0 <= idx_b < len(raw_comps):
+                sweep = blending.sweep_two_components(
+                    raw_comps,
+                    comp_a_idx=idx_a,
+                    comp_b_idx=idx_b,
+                    total_bbl=payload.get("target_total_bbl"),
+                    model_config=payload.get("model_config"),
+                    spec_profile=payload.get("spec_profile"),
+                    custom_limits=payload.get("custom_limits"),
+                )
+        eval_res = {**pred, "sweep": sweep}
+
+    xlsx_bytes = export_xlsx.build_charybdis_blend_workbook(
+        draft={**payload, "target_date": target_day.isoformat()},
+        eval_res=eval_res,
+        tanks=list(tanks_map.values()),
+        saved_blends=[b for b in saved_views if b.get("status") != "archived"],
+        hub_only=hub_only,
+    )
+    slug_base = "Charybdis_Hub" if hub_only else (payload.get("blend_code") or payload.get("name") or "Blend_Study")
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", str(slug_base)).strip("_")[:36] or "Charybdis_Blend"
+    filename = f"Charybdis_{slug}_{target_day.isoformat()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @app.post("/api/charybdis/calc/solve-ratio")
 def charybdis_solve_ratio(payload: dict = Body(...)):
     """2-stream algebraic target solver (MechCodex / Refutas / OMS index inversion)."""
@@ -3510,40 +3798,212 @@ def charybdis_solve_ratio(payload: dict = Body(...)):
 
 @app.post("/api/charybdis/calc/optimize")
 def charybdis_optimize(payload: dict = Body(...)):
-    """Multi-stream LP optimizer (min_cost, min_cutter, max_heavy, min_sulfur_giveaway)."""
+    """First-principles multi-stream & optional tank-pool optimizer with sister strategy alternatives."""
     t = today()
     target_day = domain.parse_date(payload.get("target_date")) or t
     recv_id = payload.get("receiving_tank_id")
-    recv_tank = None
-    if recv_id:
-        with db.session() as conn:
-            ds = domain.load(conn)
-        recv_tank = _tank_context_map(ds, target_day, t).get(recv_id)
+    excl_mid = payload.get("movement_id")
+    blend_mode = str(payload.get("blend_mode") or "in_tank")
+    cfg_clean = blending.clean_model_config(payload.get("model_config"))
+    use_min_circ = cfg_clean.get("drain_floor_mode") == "min_circ"
+    raw_comps = [copy.deepcopy(dict(c)) for c in (payload.get("components") or [])]
 
+    with db.session() as conn:
+        ds = domain.load(conn)
+    tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
+    recv_tank = tanks_map.get(recv_id) if recv_id else None
+
+    def tank_cap_bbl(tk_info: dict) -> float:
+        return float(tk_info["above_min_circ_bbl"] if use_min_circ else tk_info["pumpable_bbl"])
+
+    # Enforce shore tank drainable availability on `target_day` unless running unconstrained What-If Lab
+    for c in raw_comps:
+        if str(c.get("source_kind") or "").upper() in ("TANK", "HEEL") and c.get("tank_id") in tanks_map:
+            tk_info = tanks_map[c["tank_id"]]
+            if not c.get("grade") and tk_info.get("grade"):
+                c["grade"] = tk_info["grade"]
+            if blend_mode != "what_if" and str(c.get("source_kind") or "").upper() == "TANK":
+                pump = tank_cap_bbl(tk_info)
+                cur_max = c.get("max_bbl")
+                if cur_max in (None, "") or float(cur_max) > pump:
+                    c["max_bbl"] = pump
+
+    # Optional Shore Tank Pool Discovery: append eligible candidate shore tanks (excluding receiving tank in in_tank mode)
+    allow_pool = bool(payload.get("allow_candidate_tanks", False))
+    excluded_tanks = {str(tid) for tid in (payload.get("excluded_tank_ids") or [])}
+    existing_tanks = {
+        str(c.get("tank_id"))
+        for c in raw_comps
+        if str(c.get("source_kind") or "").upper() in ("TANK", "HEEL") and c.get("tank_id")
+    }
+    if allow_pool:
+        for tid, tk in tanks_map.items():
+            if tid in existing_tanks or tid in excluded_tanks:
+                continue
+            if blend_mode == "in_tank" and recv_id and tid == recv_id:
+                continue
+            tk_coa = tk.get("coa")
+            if not tk_coa or not tk_coa.get("specs"):
+                continue
+            cap_v = None if blend_mode == "what_if" else tank_cap_bbl(tk)
+            if cap_v is not None and cap_v <= 1.0:
+                continue
+            raw_comps.append({
+                "source_kind": "TANK",
+                "tank_id": tid,
+                "grade": tk.get("grade"),
+                "coa_id": tk_coa.get("id"),
+                "label": f"Tank {tid} ({tk['grade']})",
+                "volume_bbl": 0.0,
+                "input_qty": 0.0,
+                "input_unit": "BBL",
+                "max_bbl": cap_v,
+                "is_fixed": False,
+                "specs": copy.deepcopy(tk_coa["specs"]),
+                "_is_candidate": True,
+            })
+
+    common_kwargs = dict(
+        volume_mode=payload.get("volume_mode"),
+        target_total_bbl=payload.get("target_total_bbl"),
+        min_total_bbl=payload.get("min_total_bbl"),
+        max_total_bbl=payload.get("max_total_bbl"),
+        whole_railcars=bool(payload.get("whole_railcars", True)),
+        min_active_bbl=payload.get("min_active_bbl"),
+        max_active_streams=payload.get("max_active_streams"),
+        prefer_fewer_streams=bool(payload.get("prefer_fewer_streams", True)),
+        grade_economics=bool(payload.get("grade_economics", True)),
+        price_basis=str(payload.get("price_basis") or "bbl"),
+        sell_price_per_bbl=payload.get("sell_price_per_bbl"),
+        sell_price_per_mt=payload.get("sell_price_per_mt"),
+        unpriced_mode=str(payload.get("unpriced_mode") or "zero"),
+        conserve_indices=payload.get("conserve_indices"),
+        burn_indices=payload.get("burn_indices"),
+        custom_weights=payload.get("custom_weights"),
+        giveaway_spec=payload.get("giveaway_spec"),
+        headroom_pct=payload.get("headroom_pct"),
+        spec_aims=payload.get("spec_aims"),
+        soft_specs=payload.get("soft_specs"),
+        missing_spec_policy=payload.get("missing_spec_policy"),
+        model_config=payload.get("model_config"),
+        spec_profile=payload.get("spec_profile"),
+        custom_limits=payload.get("custom_limits"),
+        receiving_tank=recv_tank,
+        blend_mode=blend_mode,
+    )
+
+    req_obj = str(payload.get("objective") or "min_change")
     try:
-        opt = blending.optimize_blend(
-            payload.get("components") or [],
-            objective=str(payload.get("objective") or "min_cost"),
-            target_total_bbl=payload.get("target_total_bbl"),
-            min_total_bbl=payload.get("min_total_bbl"),
-            max_total_bbl=payload.get("max_total_bbl"),
-            whole_railcars=bool(payload.get("whole_railcars", True)),
-            model_config=payload.get("model_config"),
-            spec_profile=payload.get("spec_profile"),
-            custom_limits=payload.get("custom_limits"),
-            receiving_tank=recv_tank,
-        )
+        opt = blending.optimize_blend(raw_comps, objective=req_obj, **common_kwargs)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
 
-    new_comps = opt["prediction"]["components"]
+    def extract_clean_components(opt_dict: dict) -> tuple[list[dict], list[str]]:
+        solved_list = opt_dict["prediction"]["components"]
+        out_comps: list[dict] = []
+        added_tids: list[str] = []
+        for orig_c, solved_c in zip(raw_comps, solved_list):
+            v_b = float(solved_c.get("volume_bbl") or 0.0)
+            if orig_c.get("_is_candidate") and v_b <= 1e-2:
+                continue
+            merged = copy.deepcopy(orig_c)
+            merged.pop("_is_candidate", None)
+            merged["volume_bbl"] = solved_c["volume_bbl"]
+            merged["input_qty"] = solved_c["input_qty"]
+            merged["input_unit"] = solved_c["input_unit"]
+            if orig_c.get("_is_candidate") and orig_c.get("tank_id"):
+                added_tids.append(str(orig_c["tank_id"]))
+            out_comps.append(merged)
+        return out_comps, added_tids
+
+    new_comps, added_tanks = extract_clean_components(opt)
     eval_out = charybdis_evaluate({**payload, "components": new_comps})
+
+    # Compute 2–3 distinct, feasible sister strategy alternatives for 1-click comparison in Studio
+    alternatives: list[dict] = []
+    if payload.get("include_alternatives", True):
+        def sig_of(comp_list: list[dict]) -> dict[str, float]:
+            return {
+                f"{c.get('source_kind')}:{c.get('tank_id') or c.get('label') or idx}": float(c.get("volume_bbl") or 0.0)
+                for idx, c in enumerate(comp_list)
+                if float(c.get("volume_bbl") or 0.0) > 1.0
+            }
+
+        seen_sigs = [sig_of(new_comps)]
+        has_any_cost = any(c.get("cost_per_bbl") not in (None, "") for c in raw_comps)
+        has_prev_vol = any(not c.get("_is_candidate") and float(c.get("volume_bbl") or 0.0) > 0 for c in raw_comps)
+        clim = blending.clean_custom_limits(payload.get("custom_limits"))
+        first_max_spec = next((k for k, b in clim.items() if "max" in b), "sulfur")
+
+        sister_specs: list[tuple[str, str, dict]] = []
+        if req_obj != "min_change" and has_prev_vol:
+            sister_specs.append(("Closest to Current", "min_change", {}))
+        if req_obj != "min_cost" and has_any_cost:
+            sister_specs.append(("Lowest Cost", "min_cost", {}))
+        if req_obj not in ("min_giveaway", "min_sulfur_giveaway"):
+            g_lbl = {"sulfur": "Max Sulfur (Min Giveaway)", "visc50": "Max Visc (Min Giveaway)", "alsi": "Max Al+Si"}.get(
+                first_max_spec, f"Tight {first_max_spec.upper()}"
+            )
+            sister_specs.append((g_lbl, "min_giveaway", {"giveaway_spec": first_max_spec}))
+        if req_obj != "max_volume":
+            sister_specs.append(("Max On-Spec Volume", "max_volume", {"volume_mode": "free", "target_total_bbl": None}))
+
+        for alt_lbl, alt_obj, overrides in sister_specs:
+            if len(alternatives) >= 3:
+                break
+            try:
+                alt_kw = {**common_kwargs, **overrides}
+                alt_res = blending.optimize_blend(raw_comps, objective=alt_obj, **alt_kw)
+                if alt_res["status"] != "optimal":
+                    continue
+                alt_comps, alt_added = extract_clean_components(alt_res)
+                alt_sig = sig_of(alt_comps)
+                all_keys = set().union(alt_sig.keys(), *(s.keys() for s in seen_sigs))
+                is_distinct = all(
+                    max((abs(alt_sig.get(k, 0.0) - prev_s.get(k, 0.0)) for k in all_keys), default=0.0) >= 150.0
+                    for prev_s in seen_sigs
+                )
+                if not is_distinct:
+                    continue
+                seen_sigs.append(alt_sig)
+                alt_pred = alt_res["prediction"]
+                alternatives.append({
+                    "label": alt_lbl,
+                    "objective": alt_obj,
+                    "volume_mode": alt_res["volume_mode"],
+                    "total_bbl": alt_pred["total_bbl"],
+                    "cost_per_bbl": (alt_pred.get("economics") or {}).get("blend_cost_per_bbl"),
+                    "headline": alt_pred["headline"],
+                    "binding_specs": alt_res["binding_specs"],
+                    "bottlenecks": alt_res["bottlenecks"],
+                    "added_tanks": alt_added,
+                    "components": alt_comps,
+                })
+            except Exception:
+                continue
+
     return {
+        "engine_version": 2,
         "status": opt["status"],
         "objective": opt["objective"],
+        "volume_mode": opt["volume_mode"],
+        "headroom_pct": opt["headroom_pct"],
+        "effective_aims": opt["effective_aims"],
+        "buffer_flexed": opt["buffer_flexed"],
+        "active_streams": opt.get("active_streams", 0),
+        "streams_consolidated": opt.get("streams_consolidated", 0),
+        "target_grade": opt.get("target_grade"),
+        "hsfo_in_lsfo_bbl": opt.get("hsfo_in_lsfo_bbl", 0.0),
+        "lsfo_in_hsfo_bbl": opt.get("lsfo_in_hsfo_bbl", 0.0),
         "message": opt["message"],
         "violated_specs": opt["violated_specs"],
+        "infeasibility_details": opt["infeasibility_details"],
+        "soft_missed": opt["soft_missed"],
         "binding_specs": opt["binding_specs"],
+        "bottlenecks": opt["bottlenecks"],
+        "missing_cost_streams": opt["missing_cost_streams"],
+        "added_tanks": added_tanks,
+        "alternatives": alternatives,
         "evaluation_result": eval_out,
     }
 
@@ -3771,21 +4231,25 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
     comps_out = []
     drift_items = []
     target_iso = row.get("target_date") or t.isoformat()
+    target_day = domain.parse_date(target_iso) or t
+    excl_mid = row.get("movement_id")
+    tanks_on_date = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
 
     for cr in comp_rows:
         sp = json.loads(cr["specs_snapshot"] or "[]")
         tid = cr.get("tank_id")
         drift = None
         if tid and cr["source_kind"] in ("TANK", "HEEL"):
-            live_coa = ds.tank_coas.get(tid)
+            tk_ctx = tanks_on_date.get(tid)
+            live_coa = tk_ctx.get("coa") if tk_ctx else None
             if live_coa:
-                fresh = _tank_freshness_on(ds, tid, live_coa["sample_date"], target_iso, t)
-                if cr.get("coa_id") and live_coa["id"] != cr["coa_id"]:
-                    drift = f"Tank {tid} has a newer COA ({live_coa['sample_date']})"
-                elif fresh["total_bbl"] > 0:
-                    drift = f"Tank {tid} received +{fresh['total_bbl']:,.0f} bbl since sample {live_coa['sample_date']}"
+                fresh = live_coa.get("freshness") or {"total_bbl": 0.0, "unmodeled_bbl": 0.0}
+                if cr.get("coa_id") and live_coa.get("id") and live_coa["id"] != cr["coa_id"]:
+                    drift = f"Tank {tid} has a newer COA on/before {target_iso} ({live_coa['sample_date']})"
+                elif fresh.get("total_bbl", 0.0) > 0:
+                    drift = f"Tank {tid} received +{fresh['total_bbl']:,.0f} bbl since COA {live_coa['sample_date']}"
                 if drift:
-                    drift_items.append({"tank_id": tid, "reason": drift, "latest_coa_id": live_coa["id"]})
+                    drift_items.append({"tank_id": tid, "reason": drift, "latest_coa_id": live_coa.get("id")})
         comps_out.append({
             **cr,
             "is_fixed": bool(cr["is_fixed"]),
@@ -3796,7 +4260,7 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
     model_cfg = blending.clean_model_config(row.get("model_config"))
     custom_lim = blending.clean_custom_limits(row.get("custom_limits"))
     recv_id = row.get("receiving_tank_id")
-    recv_tank = _tank_context_map(ds, domain.parse_date(target_iso) or t, t).get(recv_id) if recv_id else None
+    recv_tank = tanks_on_date.get(recv_id) if recv_id else None
 
     pred = blending.predict_blend(
         comps_out,
@@ -3957,14 +4421,17 @@ def duplicate_blend(blend_id: int, payload: dict = Body(default={})):
 
 @app.post("/api/blends/{blend_id}/refresh-live")
 def refresh_blend_live_specs(blend_id: int):
-    """Update a saved blend's component COA snapshots from today's latest shore tank and delivery unit COAs."""
+    """Update a saved blend's component snapshots from the shore tank balances & specs as of the blend's `target_date`."""
     t = today()
     with db.session() as conn:
         with _writing(conn):
             row = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
             if not row:
                 raise HTTPException(404, f"Blend {blend_id} not found")
+            row_d = dict(row)
             ds = domain.load(conn)
+            b_day = domain.parse_date(row_d.get("target_date")) or t
+            tanks_on_date = _tank_context_map(ds, b_day, t, exclude_movement_id=row_d.get("movement_id"))
             comps = [dict(r) for r in conn.execute(
                 "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (blend_id,)
             )]
@@ -3972,10 +4439,20 @@ def refresh_blend_live_specs(blend_id: int):
             for c in comps:
                 sp = json.loads(c["specs_snapshot"] or "[]")
                 coa_id = c["coa_id"]
-                if c["tank_id"] and c["source_kind"] in ("TANK", "HEEL") and c["tank_id"] in ds.tank_coas:
-                    live_c = ds.tank_coas[c["tank_id"]]
-                    sp = live_c["specs_list"]
-                    coa_id = live_c["id"]
+                vol_bbl = c["volume_bbl"]
+                inp_qty = c["input_qty"]
+                max_bbl = c["max_bbl"]
+                min_bbl = c["min_bbl"]
+                if c["tank_id"] and c["source_kind"] in ("TANK", "HEEL") and c["tank_id"] in tanks_on_date:
+                    tk_ctx = tanks_on_date[c["tank_id"]]
+                    live_c = tk_ctx.get("coa")
+                    if live_c:
+                        sp = live_c["specs"]
+                        coa_id = live_c.get("id")
+                    if c["source_kind"] == "HEEL":
+                        max_bbl = max(float(vol_bbl or 0.0), round(max(0.0, tk_ctx["projected_bbl"]), 2))
+                    elif row_d.get("blend_mode") != "what_if":
+                        max_bbl = tk_ctx["pumpable_bbl"]
                 elif c["delivery_unit_id"]:
                     u_row = conn.execute("SELECT specs FROM delivery_units WHERE id = ?", (c["delivery_unit_id"],)).fetchone()
                     if u_row:
@@ -3983,9 +4460,13 @@ def refresh_blend_live_specs(blend_id: int):
                 updated_comps.append({
                     **c,
                     "coa_id": coa_id,
+                    "volume_bbl": vol_bbl,
+                    "input_qty": inp_qty,
+                    "min_bbl": min_bbl,
+                    "max_bbl": max_bbl,
                     "specs": sp,
                 })
-            vals, clean_c = _clean_blend_payload(conn, {"components": updated_comps}, dict(row))
+            vals, clean_c = _clean_blend_payload(conn, {"components": updated_comps}, row_d)
             _update(conn, "blends", blend_id, vals)
             conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (blend_id,))
             for c in clean_c:
@@ -4357,28 +4838,33 @@ def export_download():
                         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
-SECRET_SETTINGS = ("host_passcode_hash", "host_secret")
+SECRET_SETTINGS = ("host_passcode_hash", "admin_passcode_hash", "host_secret")
+SERVER_LOCKED_SETTINGS = ("db_path", "cloud_root", "host_enabled", "host_port", "host_user_name")
 
 
 @app.get("/api/settings")
 def get_settings():
     s = config.load_settings()
-    sharing_now = on_network()
+    in_server_mode = server_mode()
+    sharing_now = True if in_server_mode else on_network()
     reasons = []
-    if Path(s["db_path"]).resolve() != db.active_path().resolve():
-        reasons.append("use the new database path")
-    if bool(s["host_enabled"]) != sharing_now:
-        reasons.append("start sharing" if s["host_enabled"] else "stop sharing")
-    elif sharing_now and getattr(app.state, "port", s["host_port"]) != s["host_port"]:
-        reasons.append("use the new sharing port")
+    if not in_server_mode:
+        if Path(s["db_path"]).resolve() != db.active_path().resolve():
+            reasons.append("use the new database path")
+        if bool(s["host_enabled"]) != sharing_now:
+            reasons.append("start sharing" if s["host_enabled"] else "stop sharing")
+        elif sharing_now and getattr(app.state, "port", s["host_port"]) != s["host_port"]:
+            reasons.append("use the new sharing port")
     return {
         **{k: v for k, v in s.items() if k not in SECRET_SETTINGS},
+        "server_mode": in_server_mode,
         "active_db_path": str(db.active_path()),
         "restart_required": bool(reasons),
         "restart_reasons": reasons,
         "detected_cloud_root": str(config.detect_cloud_root()),
         "app_home": str(config.app_home()),
         "host_passcode_set": bool(s["host_passcode_hash"]),
+        "admin_passcode_set": bool(s.get("admin_passcode_hash")),
         "passcode_min": sharing.PASSCODE_MIN,
         "sharing_now": sharing_now,
         "share_error": getattr(app.state, "share_error", None),
@@ -4388,15 +4874,44 @@ def get_settings():
 
 
 @app.put("/api/settings")
-def put_settings(payload: dict = Body(...)):
+def put_settings(request: Request, response: Response, payload: dict = Body(...)):
+    in_server_mode = server_mode()
     payload = {k: v for k, v in dict(payload).items() if k not in SECRET_SETTINGS}
+    if in_server_mode:
+        for locked in SERVER_LOCKED_SETTINGS:
+            payload.pop(locked, None)
+
     passcode = payload.pop("host_passcode", None)
     if passcode not in (None, ""):
         passcode = str(passcode).strip()
         if len(passcode) < sharing.PASSCODE_MIN:
             raise ValueError(f"The passcode needs at least {sharing.PASSCODE_MIN} characters")
-        payload["host_passcode_hash"] = sharing.hash_passcode(passcode)  # also signs the other PC out
-    config.save_settings(payload)
+        payload["host_passcode_hash"] = sharing.hash_passcode(passcode)
+
+    admin_passcode = payload.pop("admin_passcode", None)
+    clear_admin = bool(payload.pop("clear_admin_passcode", False))
+    if in_server_mode:
+        if clear_admin:
+            payload["admin_passcode_hash"] = ""
+        elif admin_passcode not in (None, ""):
+            admin_passcode = str(admin_passcode).strip()
+            if len(admin_passcode) < sharing.PASSCODE_MIN:
+                raise ValueError(f"The admin passcode needs at least {sharing.PASSCODE_MIN} characters")
+            payload["admin_passcode_hash"] = sharing.hash_passcode(admin_passcode)
+
+    saved = config.save_settings(payload)
+    who = sharing.caller()
+    if in_server_mode and who.name and ("host_passcode_hash" in payload or "admin_passcode_hash" in payload):
+        # Keep the admin who rotated the passcode signed in while invalidating everyone else's old cookies.
+        response.set_cookie(
+            sharing.COOKIE,
+            sharing.make_token(who.name, saved, admin=bool(saved.get("admin_passcode_hash"))),
+            max_age=sharing.SESSION_DAYS * 86400,
+            httponly=True,
+            secure=_is_https(request),
+            samesite="strict",
+            path="/",
+        )
     return get_settings()
 
 

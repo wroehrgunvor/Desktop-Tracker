@@ -1,7 +1,7 @@
-// Certificates of analysis & Cargo Quality Tracker:
+// Certificates of analysis & Cargo / Parcel Quality Tracker:
 //   1. Shore Tanks — latest certificate per shore tank, freshness (receipts since sample), and tank COA history.
-//   2. Vessels & Barges Quality — per-delivery vessel/barge objects & cargo COA specs (API, Visc, Sulfur, MCR, Metals…),
-//      filterable by counterparty (e.g. Marathon turnaround), grade, side, carrier & dates, with 1-click .xlsx export.
+//   2. Cargo & Parcel Quality — per-delivery cargo / parcel objects (vessel, barge, rail, truck & transfer) & COA specs (API, Visc, Sulfur, MCR, Metals…),
+//      filterable by counterparty (e.g. Marathon turnaround), grade, side, type & dates, with 1-click .xlsx export.
 import { get, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
 import { h, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
@@ -179,7 +179,7 @@ export async function focusCoaTracker(detail = {}) {
 export async function showCoas() {
   try {
     data = await get('/coas');
-    // Auto-select Vessels & Barges on very first visit if shore tanks are empty and delivery units exist
+    // Auto-select Cargo & Parcel Quality on very first visit if shore tanks are empty and delivery units exist
     if (activeMode === 'tanks' && !data.coas.length && (data.delivery_units || []).length) {
       activeMode = 'units';
     }
@@ -205,7 +205,7 @@ function renderModeBar() {
       h('button', {
         class: `coa-seg-btn ${activeMode === 'units' ? 'active' : ''}`,
         onclick: () => setMode('units'),
-      }, 'Vessels & Barges Quality', h('span', { class: 'seg-count' }, String(unitCount))),
+      }, 'Cargo & Parcel Quality', h('span', { class: 'seg-count' }, String(unitCount))),
       h('button', {
         class: `coa-seg-btn ${activeMode === 'tanks' ? 'active' : ''}`,
         onclick: () => setMode('tanks'),
@@ -213,13 +213,13 @@ function renderModeBar() {
     waitCount
       ? h('button', {
           class: 'pill warn coa-wait-pill',
-          title: 'COA / COQ files in HELM not yet filed against a tank or vessel/barge',
+          title: 'COA / COQ files in HELM not yet filed against a shore tank or cargo / parcel',
           onclick: () => setMode('tanks'),
         }, `${waitCount} unfiled COA${waitCount > 1 ? 's' : ''}`)
       : null,
     h('span', { class: 'spacer' }),
     activeMode === 'units'
-      ? h('span', { class: 'small muted' }, 'Track API · Viscosity · Sulfur · MCR · Metals across deliveries & export for analysts')
+      ? h('span', { class: 'small muted' }, 'Track API · Viscosity · Sulfur · MCR · Metals across cargo & parcel COAs & export for analysts')
       : h('span', { class: 'small muted' }, 'Latest certificate per shore tank & receipts since sample date'));
 }
 
@@ -304,7 +304,7 @@ function renderWaiting() {
   if (!docs.length) return;
   const moveOpts = (data.movements || []).map((m) => [String(m.id), movementOptionLabel(m)]);
   els.waiting.replaceChildren(
-    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been filed against a tank or vessel / barge')),
+    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been filed against a shore tank or cargo / parcel')),
     h('div', { class: 'coa-waiting' }, docs.map((d) => {
       const moveSel = h('select', {
         class: 'wait-move-sel',
@@ -333,7 +333,7 @@ function renderWaiting() {
             : null),
         h('span', { class: 'small muted' }, `added ${fmtDate(d.added_at.slice(0, 10))}`),
         h('button', { class: 'btn xs primary', onclick: () => coaDialog(d.id) }, 'File to Tank'),
-        h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Vessel / Barge'),
+        h('button', { class: 'btn xs', onclick: () => unitCoaDialog({ documentId: d.id, movementId: d.movement_id }) }, 'File to Cargo / Parcel'),
         h('button', { class: 'btn xs', onclick: () => openDoc(d.id) }, 'Open'),
         h('button', { class: 'btn xs', title: `Copy ${d.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(d.id, d.filename) }, 'Copy'),
         d.movement_id ? null : h('button', { class: 'btn xs danger', title: 'Delete this file from the document vault', onclick: () => discard(d) }, '×'));
@@ -416,7 +416,7 @@ async function removeTankCoa(c) {
   }
 }
 
-// ---------------------------------------------------------------- Vessels & Barges Quality Tracker view
+// ---------------------------------------------------------------- Cargo & Parcel Quality Tracker view
 
 function specNum(val) {
   if (val == null) return null;
@@ -543,18 +543,18 @@ function renderUnitsView() {
   // 1. Top action / drop bar
   els.unitTop.replaceChildren(
     h('span', { class: 'coa-drop-text', onclick: () => els.picker.click() },
-      h('b', {}, 'Drop a Vessel / Barge COA anywhere on this tab'),
+      h('b', {}, 'Drop a Cargo / Parcel COA anywhere on this tab'),
       h('span', { class: 'muted' }, ' — PDF, email (.msg / .eml) or spreadsheet · or enter figures manually without a file')),
     h('div', { class: 'coa-unit-actions' },
       h('button', { class: 'btn xs', type: 'button', onclick: () => els.picker.click() }, '+ Upload COA…'),
       h('button', {
         class: 'btn xs primary', type: 'button',
-        title: 'Add a vessel or barge on a delivery and enter its quality specs manually (or from a file)',
+        title: 'Add a cargo / parcel unit (vessel, barge, rail, truck, or tank transfer) on a delivery and enter its quality specs manually (or from a file)',
         onclick: () => unitCoaDialog({}),
       }, '+ Manual Specs…'),
       h('button', {
         class: 'btn xs export-xlsx-btn', type: 'button',
-        title: 'Download an unlocked, analyst-ready Excel Quality Tracking Sheet for the current filter (chronological, with weighted averages & min/max)',
+        title: 'Download an unlocked, analyst-ready Excel Cargo & Parcel Quality Tracking Sheet for the current filter (chronological, with weighted averages & min/max)',
         onclick: exportQualitySheet,
       }, '⬇ Export Quality Sheet (.xlsx)')));
 
@@ -576,7 +576,7 @@ function renderUnitsView() {
   const searchInput = h('input', {
     type: 'search',
     class: 'coa-search',
-    placeholder: 'Search counterparty (e.g. Marathon), barge / vessel, move code, trade #…',
+    placeholder: 'Search counterparty (e.g. Marathon), cargo / parcel, move code, trade #…',
     value: filters.q,
     oninput: (e) => { filters.q = e.target.value; renderUnitsResults(); },
   });
@@ -597,7 +597,7 @@ function renderUnitsView() {
     ['RAIL', 'Rail'],
     ['TRUCK', 'Trucks'],
     ['TRANSFER', 'Transfers'],
-  ], filters.unitType, { blank: true, blankLabel: 'All carriers' }));
+  ], filters.unitType, { blank: true, blankLabel: 'All types' }));
   const fromInp = h('input', {
     type: 'date', value: filters.dateFrom, title: 'Sample / delivery date from',
     onchange: (e) => { filters.dateFrom = e.target.value; renderUnitsView(); },
@@ -660,8 +660,8 @@ function renderUnitsResults() {
 
   els.unitSummary.replaceChildren(
     h('div', { class: 'coa-stat-card primary' },
-      h('div', { class: 'st-lbl' }, filters.counterparty ? `${filters.counterparty} Deliveries` : 'Deliveries Shown'),
-      h('div', { class: 'st-val' }, `${sum.count}`, h('span', { class: 'st-unit' }, sum.count === 1 ? ' unit' : ' units')),
+      h('div', { class: 'st-lbl' }, filters.counterparty ? `${filters.counterparty} Parcels` : 'Cargoes / Parcels'),
+      h('div', { class: 'st-val' }, `${sum.count}`, h('span', { class: 'st-unit' }, sum.count === 1 ? ' parcel' : ' parcels')),
       h('div', { class: 'st-sub' },
         sum.totalBbl ? `${fmtNum(sum.totalBbl, 0)} bbl` : 'volume optional',
         ` · ${sum.withSpecs} with specs`)),
@@ -729,10 +729,10 @@ function renderUnitsResults() {
   els.unitTable.replaceChildren(
     h('div', { class: 'coa-table-head' },
       h('h3', {},
-        `Cargo Quality Tracking (${rows.length})`,
+        `Cargo & Parcel COAs (${rows.length})`,
         h('span', { class: 'small muted' }, 'click any row to view or edit specs · chronological Excel export includes all columns')),
       rows.length
-        ? h('button', { class: 'btn xs', onclick: exportQualitySheet }, '⬇ Export filtered (.xlsx)')
+        ? h('button', { class: 'btn xs', title: 'Download an Excel Cargo & Parcel Quality Tracking Sheet for the current filter', onclick: exportQualitySheet }, '⬇ Export filtered (.xlsx)')
         : null),
     rows.length
       ? h('div', { class: 'scroll' },
@@ -740,7 +740,7 @@ function renderUnitsResults() {
             h('thead', {}, h('tr', {},
               h('th', {}, 'Date'),
               h('th', {}, 'Counterparty / Deal'),
-              h('th', {}, 'Vessel / Barge'),
+              h('th', {}, 'Cargo / Parcel'),
               h('th', { class: 'num' }, 'Vol (bbl)'),
               h('th', { class: 'num grp-grav', title: 'API Gravity (°API)' }, 'API'),
               h('th', { class: 'num grp-grav', title: 'Specific Gravity 60/60°F' }, 'SG'),
@@ -770,7 +770,7 @@ function renderUnitsResults() {
               const viscNum = specNum(sm.visc50) ?? specNum(sm.visc100) ?? specNum(sm.visc40) ?? specNum(sm.visc);
 
               return h('tr', {
-                title: 'Click to view or edit full COA specs for this vessel / barge',
+                title: 'Click to view or edit full COA specs for this cargo / parcel',
                 onclick: () => unitCoaDialog({ movementId: r.movement_id, unit: r }),
               },
                 h('td', { class: 'nowrap' },
@@ -853,8 +853,8 @@ function renderUnitsResults() {
             }))))
       : h('div', { class: 'empty' },
           (data.delivery_units || []).length
-            ? 'No vessels or barges match the current filters.'
-            : 'No vessel or barge COAs entered yet. Click "+ Manual Specs…", drop a COA above, or add vessels/barges inside any movement on the Operations Board.'));
+            ? 'No cargo / parcel COAs match the current filters.'
+            : 'No cargo / parcel COAs entered yet. Click "+ Manual Specs…", drop a COA above, or add cargo / parcel units inside any movement on the Operations Board.'));
 }
 
 async function removeUnitFromTab(r) {
@@ -893,7 +893,7 @@ async function dropped(files) {
     if (activeMode === 'units') {
       const saved = await unitCoaDialog({ documentId: x.document_id });
       if (!saved && x.status === 'added') {
-        toast(`${x.filename} was kept under "Not yet filed" — file it later against a barge, vessel or tank`, { timeout: 9000 });
+        toast(`${x.filename} was kept under "Not yet filed" — file it later against a cargo / parcel or shore tank`, { timeout: 9000 });
       }
     } else {
       const saved = await coaDialog(x.document_id);
@@ -906,7 +906,7 @@ async function dropped(files) {
 
 // ---------------------------------------------------------------- Shore tank COA review dialog
 
-/** Opens the shore-tank review dialog for a document (with 1-click option to file to a Vessel / Barge instead). */
+/** Opens the shore-tank review dialog for a document (with 1-click option to file to a Cargo / Parcel instead). */
 export async function coaDialog(documentId) {
   let r;
   try {
@@ -1010,9 +1010,9 @@ export async function coaDialog(documentId) {
         !was ? h('button', {
           class: 'btn xs',
           style: { marginLeft: 'auto' },
-          title: 'File this certificate against a delivery\'s Vessel or Barge instead of a shore tank',
+          title: 'File this certificate against a delivery\'s Cargo / Parcel unit instead of a shore tank',
           onclick: () => { switchToUnit = true; closeModal?.(); },
-        }, 'File to Vessel / Barge instead →') : null),
+        }, 'File to Cargo / Parcel instead →') : null),
       lead,
       h('div', { class: 'form-grid' },
         h('div', { class: 'f' }, h('label', {}, 'Tank'), tank, tankHint),
@@ -1069,7 +1069,7 @@ export async function coaDialog(documentId) {
   return saved;
 }
 
-// ---------------------------------------------------------------- Vessel / Barge COA dialog (manual OR file-backed)
+// ---------------------------------------------------------------- Cargo / Parcel COA dialog (manual OR file-backed)
 
 function movementOptionLabel(m) {
   const cp = m.counterparty || (m.deals || []).map((d) => d.counterparty).filter(Boolean).join(' / ');
@@ -1099,7 +1099,7 @@ function makeMovementPicker(movementsList, initialMid, { blankLabel = '— Choos
   const filterInp = h('input', {
     type: 'search',
     class: 'coa-move-filter',
-    placeholder: 'Filter deliveries (code, cp, barge)…',
+    placeholder: 'Filter deliveries (code, cp, cargo / parcel)…',
     oninput: () => rebuildOptions(),
   });
   const openBtn = h('button', {
@@ -1149,7 +1149,7 @@ function makeMovementPicker(movementsList, initialMid, { blankLabel = '— Choos
   };
 }
 
-/** Create or edit a delivery's Vessel / Barge object and its COA specs (manual entry OR read from a file).
+/** Create or edit a delivery's Cargo / Parcel object and its COA specs (manual entry OR read from a file).
  *  Resolves to the updated movement detail object when saved, or null when cancelled. */
 export async function unitCoaDialog({
   movement = null,
@@ -1512,7 +1512,7 @@ export async function unitCoaDialog({
           }, options(
             uList.map((u) => [String(u.id), `Update existing ${u.unit_type.toLowerCase()}: ${u.name}`]),
             editingUnit ? String(editingUnit.id) : '',
-            { blank: true, blankLabel: '+ Add as a new vessel / barge on this delivery' },
+            { blank: true, blankLabel: '+ Add as a new cargo / parcel unit on this delivery' },
           ));
           existingUnitSlot.classList.remove('hidden');
           existingUnitSlot.replaceChildren(h('label', {}, 'Target unit on this delivery'), sel);
@@ -1581,8 +1581,8 @@ export async function unitCoaDialog({
         moveSlotEl,
         existingUnitSlot,
         multiUnitSlot,
-        h('div', { class: 'f' }, h('label', {}, 'Carrier'), carrierSel),
-        h('div', { class: 'f span2' }, h('label', {}, 'Vessel / barge name'), nameInp),
+        h('div', { class: 'f' }, h('label', {}, 'Unit / carrier type'), carrierSel),
+        h('div', { class: 'f span2' }, h('label', {}, 'Cargo / parcel name'), nameInp),
         h('div', { class: 'f' }, h('label', {}, 'Parcel volume (bbl)'), volInp),
         h('div', { class: 'f' }, h('label', {}, 'Sample date'), sampleInp),
         h('div', { class: 'f' }, h('label', {}, 'Lab / inspector'), labInp),
@@ -1604,13 +1604,13 @@ export async function unitCoaDialog({
     const save = async () => {
       const mid = lockedBanner ? (movement?.id || null) : movePicker.getValue();
       if (!mid) {
-        toast('Choose the delivery / movement this vessel or barge belongs to', { kind: 'warn' });
+        toast('Choose the delivery / movement this cargo / parcel belongs to', { kind: 'warn' });
         movePicker.focus();
         return true;
       }
       const nm = nameInp.value.trim();
       if (!nm) {
-        toast('Enter the vessel or barge name (e.g. KIRBY 28150)', { kind: 'warn' });
+        toast('Enter the cargo / parcel name (e.g. KIRBY 28150, MT NORD, or Blend → 100-16)', { kind: 'warn' });
         nameInp.focus();
         return true;
       }
@@ -1655,12 +1655,12 @@ export async function unitCoaDialog({
     };
 
     openModal({
-      title: editingUnit ? `Edit ${editingUnit.unit_type.toLowerCase()} ${editingUnit.name}` : 'Vessel / Barge & Cargo COA Specs',
+      title: editingUnit ? `Edit ${editingUnit.unit_type.toLowerCase()} ${editingUnit.name}` : 'Cargo / Parcel COA Specs',
       body,
       wide: true,
       actions: [
         { label: 'Cancel' },
-        { label: editingUnit ? 'Save changes' : 'Save vessel / barge', primary: true, run: save },
+        { label: editingUnit ? 'Save changes' : 'Save cargo / parcel', primary: true, run: save },
       ],
       onClose: () => resolve(savedMovement),
     });

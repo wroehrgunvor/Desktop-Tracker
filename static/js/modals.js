@@ -122,12 +122,12 @@ export function helpModal() {
           'An inspector update or final report offers to move the movement to the day the transfer finished; ',
           'a final report PDF (NMK, AmSpec, Camin) also offers the gauged barrels for each tank as the actuals. ',
           'A scanned PDF has no text and cannot be read. Nothing changes until you confirm.'),
-        h('h4', {}, 'COAs & Cargo Quality'),
+        h('h4', {}, 'COAs & Cargo / Parcel Quality'),
         h('div', { class: 'help-text' },
           'Track both ', h('b', {}, 'Shore Tanks'), ' (latest certificate per tank & barrels received since sample) and ',
-          h('b', {}, 'Vessels & Barges Quality'), ' (1+ vessels or barges per delivery, synced with Transport). ',
+          h('b', {}, 'Cargo & Parcel Quality'), ' (vessels, barges, rail cuts, trucks & tank transfers per movement, synced with Transport). ',
           'Drop a COA PDF/email or enter API, viscosity, sulfur, MCR and metals manually without a file. ',
-          'Filter by counterparty (e.g. Marathon), grade or dates and click ', h('b', {}, 'Export Quality Sheet (.xlsx)'), ' for an analyst-ready tracking workbook.'),
+          'Filter by counterparty (e.g. Marathon), grade, carrier type or dates and click ', h('b', {}, 'Export Quality Sheet (.xlsx)'), ' for an analyst-ready tracking workbook.'),
         h('h4', {}, 'Adjustments'),
         h('div', { class: 'help-text' }, 'The ', h('b', {}, 'Adjustments'), ' tab converts between barrels and metric tons at any API gravity, and works out an API adjustment ',
           '(price × actual SG ÷ contract SG) or a viscosity adjustment (a slider in $/bbl per cSt on average + premium). It is a calculator: nothing typed there is saved. ',
@@ -168,9 +168,10 @@ export function helpModal() {
 
 export async function restoreModal() {
   const snaps = await get('/backup/snapshots');
+  const serverMode = !!state.session.server_mode;
   let chosen = snaps[0]?.name || null;
   const list = h('div', {},
-    snaps.length === 0 ? h('div', { class: 'empty' }, 'No cloud backups found yet.') :
+    snaps.length === 0 ? h('div', { class: 'empty' }, serverMode ? 'No backup snapshots found yet.' : 'No cloud backups found yet.') :
       h('table', { class: 'sub' },
         h('thead', {}, h('tr', {}, h('th', {}), h('th', {}, 'Snapshot'), h('th', {}, 'Saved'), h('th', { class: 'num' }, 'Size'))),
         h('tbody', {}, snaps.map((s, i) => h('tr', {},
@@ -179,9 +180,9 @@ export async function restoreModal() {
           h('td', {}, fmtDateTime(s.modified)),
           h('td', { class: 'num' }, `${fmtNum(s.size / 1024)} KB`))))));
   openModal({
-    title: 'Restore from Cloud Backup',
+    title: serverMode ? 'Restore from Backup' : 'Restore from Cloud Backup',
     body: h('div', {},
-      h('div', { class: 'note warn' }, 'Restoring replaces the live local database. The current database is backed up to ',
+      h('div', { class: 'note warn' }, 'Restoring replaces the live database. The current database is backed up to ',
         h('span', { class: 'mono' }, 'Backups\\PreRestore'), ' first, so this can be undone.'),
       list),
     actions: [
@@ -282,10 +283,46 @@ function sharingSection(s) {
   return { el, values };
 }
 
+/** Settings → "Server Access & Passcodes" (shown in server mode instead of desktop "Share with another PC"). */
+function serverAccessSection(s) {
+  const teamPass = h('input', {
+    type: 'password', autocomplete: 'new-password',
+    placeholder: s.host_passcode_set ? 'already set — type a new one to rotate (signs out team)' : `at least ${s.passcode_min} characters`,
+  });
+  const adminPass = h('input', {
+    type: 'password', autocomplete: 'new-password',
+    placeholder: s.admin_passcode_set
+      ? 'already set — type a new one to rotate'
+      : `optional — set (min ${s.passcode_min} chars) to restrict Settings, Tanks & Restore to admins`,
+  });
+  const clearAdmin = s.admin_passcode_set ? h('input', { type: 'checkbox' }) : null;
+  const el = h('div', { class: 'share-box' },
+    h('h4', {}, 'Server Access & Passcodes'),
+    h('div', { class: 'lead' },
+      'Team members sign in with their name and the Team passcode. ',
+      'Set an optional separate Admin passcode to restrict Settings, Tank limits, Lists, and Backup Restore to admins only.'),
+    h('div', { class: 'form-grid' },
+      h('div', { class: 'f span2' }, h('label', {}, 'Team passcode'), teamPass),
+      h('div', { class: 'f span2' }, h('label', {}, 'Admin passcode (optional)'), adminPass)),
+    clearAdmin
+      ? h('label', { class: 'check-label', style: { marginTop: '8px', marginBottom: '0' } },
+          clearAdmin, 'Remove separate admin passcode (let all signed-in team members open Settings)')
+      : null);
+  const values = () => {
+    const out = {};
+    if (teamPass.value.trim()) out.host_passcode = teamPass.value.trim();
+    if (clearAdmin?.checked) out.clear_admin_passcode = true;
+    else if (adminPass.value.trim()) out.admin_passcode = adminPass.value.trim();
+    return out;
+  };
+  return { el, values };
+}
+
 const TANK_FIELDS = [
   ['gross_safe_fill', 'Gross safe fill', 'The limit HELM warns against (red when a balance goes over it)'],
   ['net_safe_fill', 'Net safe fill', 'Kept for reference; shown when you hover over a tank card'],
   ['min_circ', 'Min circulation', 'Amber when a balance drops below it'],
+  ['critical_heel', 'Critical heel', 'Unpumpable critical-zone floor (1–3 kb); Charybdis drains down to this level'],
   ['rate_in', 'Rate in /hr', ''],
   ['rate_out', 'Rate out /hr', ''],
   ['rate_strip', 'Strip /hr', ''],
@@ -386,33 +423,40 @@ function listsSection() {
 
 export async function settingsModal() {
   const s = await get('/settings');
+  const serverMode = !!s.server_mode;
   const tanks = tanksSection();
   const lists = listsSection();
   const f = {
-    db_path: h('input', { type: 'text', value: s.db_path }),
-    cloud_root: h('input', { type: 'text', value: s.cloud_root }),
+    db_path: h('input', { type: 'text', value: s.db_path, readOnly: serverMode, disabled: serverMode }),
+    cloud_root: h('input', { type: 'text', value: s.cloud_root, readOnly: serverMode, disabled: serverMode }),
     backup_debounce_s: h('input', { type: 'number', min: 10, max: 3600, value: s.backup_debounce_s }),
     backup_retention_days: h('input', { type: 'number', min: 1, max: 365, value: s.backup_retention_days }),
     paperwork_since: h('input', { type: 'date', value: s.paperwork_since }),
   };
-  // A tracker that has not been restarted since sharing was added does not know these settings yet.
-  const share = s.host_addresses ? sharingSection(s) : null;
+  // Server mode shows team/admin passcodes; desktop mode shows "Share with another PC".
+  const share = serverMode ? serverAccessSection(s) : (s.host_addresses ? sharingSection(s) : null);
   const reasons = s.restart_reasons || (s.restart_required ? ['use the new database path'] : []);
   let closeSettings = null;
   const restoreBtn = h('button', {
     class: 'btn',
-    title: 'Replace the local database with an earlier backup from OneDrive (saves a PreRestore safety copy first)',
+    title: serverMode
+      ? 'Replace the live server database with an earlier backup snapshot (saves a PreRestore safety copy first)'
+      : 'Replace the local database with an earlier backup from OneDrive (saves a PreRestore safety copy first)',
     onclick: () => { closeSettings?.(); restoreModal().catch((e) => toast(e.message, { kind: 'error' })); },
-  }, 'Restore from Cloud Backup…');
+  }, serverMode ? 'Restore from Backup…' : 'Restore from Cloud Backup…');
   const body = h('div', {},
     reasons.length
       ? h('div', { class: 'note warn' }, h('b', {}, `Restart needed to ${reasons.join(' and ')}: `), `${restartHow(s)}.`,
           reasons.includes('use the new database path') ? ` Running on ${s.active_db_path}` : '')
       : null,
     h('div', { class: 'form-grid' },
-      h('div', { class: 'f span4' }, h('label', {}, 'Live database (local disk only)'), f.db_path),
-      h('div', { class: 'f span4' }, h('label', {}, 'Cloud sync root (OneDrive)'), f.cloud_root,
-        h('span', { class: 'small muted' }, 'Auto-detected: ', s.detected_cloud_root)),
+      h('div', { class: 'f span4' },
+        h('label', {}, serverMode ? 'Live database (managed by server)' : 'Live database (local disk only)'),
+        f.db_path),
+      h('div', { class: 'f span4' },
+        h('label', {}, serverMode ? 'Document vault & backup root (managed by server)' : 'Cloud sync root (OneDrive)'),
+        f.cloud_root,
+        serverMode ? null : h('span', { class: 'small muted' }, 'Auto-detected: ', s.detected_cloud_root)),
       h('div', { class: 'f' }, h('label', {}, 'Auto-backup after idle (s)'), f.backup_debounce_s),
       h('div', { class: 'f' }, h('label', {}, 'Keep daily backups (days)'), f.backup_retention_days),
       h('div', { class: 'f' }, h('label', {}, 'Track open paperwork from'), f.paperwork_since),
@@ -421,7 +465,7 @@ export async function settingsModal() {
     tanks.el,
     lists.el,
     share?.el,
-    h('div', { class: 'small muted', style: { marginTop: '10px' } }, 'Settings file: ', s.app_home, '\\settings.json'));
+    h('div', { class: 'small muted', style: { marginTop: '10px' } }, 'Settings file: ', s.app_home, serverMode ? '/settings.json' : '\\settings.json'));
   closeSettings = openModal({
     title: 'Settings',
     body,
@@ -441,14 +485,17 @@ export async function settingsModal() {
           }
           for (const c of tankChanges) await put(`/tanks/${encodeURIComponent(c.id)}`, c.body);
           if (tankChanges.length) await loadMeta();
-          const r = await put('/settings', {
-            db_path: f.db_path.value,
-            cloud_root: f.cloud_root.value,
+          const settingsPayload = {
             backup_debounce_s: Number(f.backup_debounce_s.value),
             backup_retention_days: Number(f.backup_retention_days.value),
             paperwork_since: f.paperwork_since.value,
+            ...(serverMode ? {} : { db_path: f.db_path.value, cloud_root: f.cloud_root.value }),
             ...(share ? share.values() : {}),
-          });
+          };
+          const r = await put('/settings', settingsPayload);
+          if (serverMode) {
+            state.session.admin_passcode_set = !!r.admin_passcode_set;
+          }
           const todo = r.restart_reasons || (r.restart_required ? ['use the new database path'] : []);
           toast(todo.length ? `Saved. To ${todo.join(' and ')}, ${restartHow(r)}.` : 'Settings saved',
             { timeout: todo.length ? 12000 : 4500 });

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import email
 import email.policy
 import hashlib
@@ -162,6 +161,8 @@ def _remove_empty_parents(folder: Path) -> None:
 
 
 def open_native(rel_path: str) -> None:
+    if config.is_server_mode() or sys.platform != "win32":
+        raise OSError("Native desktop file open is only available on a local Windows PC")
     p = abs_path(rel_path)
     if not p.exists():
         raise FileNotFoundError(f"File is not available locally: {p}")
@@ -169,6 +170,8 @@ def open_native(rel_path: str) -> None:
 
 
 def reveal(rel_path: str) -> None:
+    if config.is_server_mode() or sys.platform != "win32":
+        raise OSError("Explorer folder reveal is only available on a local Windows PC")
     p = abs_path(rel_path)
     subprocess.Popen(["explorer", "/select,", str(p)])
 
@@ -185,6 +188,7 @@ def _win32_set_clipboard_files(paths: list[Path]) -> None:
     matching Explorer Ctrl+C so Ctrl+V attaches the file directly in Outlook."""
     if sys.platform != "win32":
         raise OSError("Windows file clipboard is only supported on Windows")
+    from ctypes import wintypes
 
     CF_HDROP = 15
     GMEM_MOVEABLE = 0x0002
@@ -265,6 +269,8 @@ _clipboard_writer = _win32_set_clipboard_files
 
 def copy_file_to_clipboard(rel_path: str, filename: str | None = None) -> Path:
     """Copy a vault file onto the host PC's Windows clipboard so Ctrl+V pastes it into Outlook."""
+    if config.is_server_mode():
+        raise OSError("Direct Windows clipboard copy is only available in local desktop mode")
     p = abs_path(rel_path)
     if not p.is_file():
         raise FileNotFoundError("The file is not on the host PC (OneDrive may not have downloaded it yet)")

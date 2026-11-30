@@ -11,7 +11,7 @@ import { initTodo, showTodo } from './todo.js';
 import { initTerms, showTerms, focusTerm } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker } from './coas.js';
 import { initAdjust, applyToAdjust } from './adjust.js';
-import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout } from './charybdis.js';
+import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout, exportCharybdisXlsx } from './charybdis.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
@@ -23,6 +23,14 @@ function setView(view) {
     document.getElementById(`view-${v}`).classList.toggle('active', v === view);
   }
   for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.view === view);
+  const expBtn = document.getElementById('btn-export');
+  if (expBtn) {
+    const inChy = isCharybdisPopout() || view === 'charybdis';
+    expBtn.textContent = inChy ? 'Export Blend .xlsx' : 'Export .xlsx';
+    expBtn.title = inChy
+      ? 'Download an Excel Blend Sheet (.xlsx) for this Charybdis blend'
+      : 'Write the read-only Excel snapshot for the team';
+  }
   if (view !== 'board') closeDrawer();
   if (view === 'tanks') showProjection();
   if (view === 'todo') showTodo();
@@ -38,6 +46,7 @@ async function refreshBackup() {
   const pill = document.getElementById('backup-pill');
   try {
     const s = await get('/backup/status');
+    const serverMode = !!(s.server_mode || state.session.server_mode);
     let cls = 'ok';
     let text;
     if (s.last_error) { cls = 'danger'; text = '✕ Backup failed'; }
@@ -47,12 +56,12 @@ async function refreshBackup() {
       const sameDay = state.meta?.today && s.last_success_at.slice(0, 10) === state.meta.today;
       text = `✓ Saved ${sameDay ? stamp.slice(-5) : stamp.split(' ')[0]}`;
     } else { cls = ''; text = 'Not backed up'; }
-    if (!s.cloud_in_onedrive && !s.last_error) { cls = 'warn'; text += ' · local'; }
+    if (!serverMode && !s.cloud_in_onedrive && !s.last_error) { cls = 'warn'; text += ' · local'; }
     btn.className = `sync-btn ${cls}`;
     pill.textContent = text;
     btn.title = [
-      'Click to back up to OneDrive now (Ctrl+S)',
-      `Cloud root: ${s.cloud_root}`,
+      serverMode ? 'Click to save a backup snapshot now (Ctrl+S)' : 'Click to back up to OneDrive now (Ctrl+S)',
+      `${serverMode ? 'Storage root' : 'Cloud root'}: ${s.cloud_root}`,
       s.last_success_at ? `Last success: ${fmtDateTime(s.last_success_at)} (${s.last_reason})` : null,
       s.last_error ? `Error: ${s.last_error}` : null,
       s.last_export_error ? `Excel snapshot: ${s.last_export_error}` : null,
@@ -68,7 +77,8 @@ async function backupNow() {
   btn.disabled = true;
   try {
     const s = await post('/backup/now');
-    toast(`Backed up to OneDrive${s.last_export_error ? ' (Excel snapshot skipped: ' + s.last_export_error + ')' : ''}`,
+    const where = (s.server_mode || state.session.server_mode) ? 'Backup snapshot saved' : 'Backed up to OneDrive';
+    toast(`${where}${s.last_export_error ? ' (Excel snapshot skipped: ' + s.last_export_error + ')' : ''}`,
       { kind: s.last_export_error ? 'warn' : '' });
   } catch (err) {
     toast(err.message, { kind: 'error', timeout: 9000 });
@@ -79,6 +89,14 @@ async function backupNow() {
 }
 
 async function exportNow() {
+  if (isCharybdisPopout() || state.view === 'charybdis') {
+    try {
+      await exportCharybdisXlsx();
+    } catch (err) {
+      toast(err.message, { kind: 'error', timeout: 9000 });
+    }
+    return;
+  }
   if (isRemote()) {
     // On another PC the snapshot comes to this browser as a download (the host's copy is refreshed too).
     try { await downloadSnapshot(); } catch (err) { toast(err.message, { kind: 'error', timeout: 9000 }); }

@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -39,30 +40,42 @@ def _replace_with_retry(src: Path, dst: Path, attempts=8) -> None:
             time.sleep(0.25 * (i + 1))
 
 
+def _staging_tmp(name: str) -> Path:
+    stage = config.app_home() / "staging"
+    stage.mkdir(parents=True, exist_ok=True)
+    return stage / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+
+
 def _snapshot(live_path: Path, dest: Path) -> None:
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.unlink(missing_ok=True)
-    src = db.connect(live_path)
+    # Stage the SQLite backup on local disk first so SQLite never opens a write lock on an SMB/NFS share,
+    # then atomically swap the completed single-file snapshot into Backups/.
+    local_tmp = _staging_tmp(dest.name)
+    dest_tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    local_tmp.unlink(missing_ok=True)
+    dest_tmp.unlink(missing_ok=True)
     try:
-        dst = sqlite3.connect(tmp)
+        src = db.connect(live_path)
         try:
-            src.backup(dst)
-            dst.execute("PRAGMA journal_mode = DELETE")  # single self-contained file in OneDrive
-            ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
-            if ok != "ok":
-                raise RuntimeError(f"Snapshot integrity check failed: {ok}")
+            dst = sqlite3.connect(local_tmp)
+            try:
+                src.backup(dst)
+                dst.execute("PRAGMA journal_mode = DELETE")  # single self-contained file in storage
+                ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+                if ok != "ok":
+                    raise RuntimeError(f"Snapshot integrity check failed: {ok}")
+            finally:
+                dst.close()
         finally:
-            dst.close()
+            src.close()
+        shutil.copyfile(local_tmp, dest_tmp)
+        _replace_with_retry(dest_tmp, dest)
     finally:
-        src.close()
-    try:
-        _replace_with_retry(tmp, dest)
-    finally:
-        tmp.unlink(missing_ok=True)
+        local_tmp.unlink(missing_ok=True)
+        dest_tmp.unlink(missing_ok=True)
 
 
 def prune(folder: Path, retention_days: int, today: date | None = None) -> list[str]:
-    today = today or date.today()
+    today = today or config.today_local()
     cutoff = today - timedelta(days=retention_days - 1)
     removed = []
     for f in folder.glob("tracker_*.db"):
@@ -145,7 +158,7 @@ class BackupEngine:
             seq = self._write_seq
             settings = config.load_settings()
             folder = Path(settings["cloud_root"]) / "Backups"
-            started = datetime.now()
+            started = config.now_local()
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 live = db.active_path()
@@ -195,6 +208,7 @@ class BackupEngine:
             "auto_due_in_s": due_in,
             "cloud_root": str(cloud_root),
             "cloud_in_onedrive": config.is_inside_onedrive(cloud_root),
+            "server_mode": config.is_server_mode(),
         }
 
     # -- restore --------------------------------------------------------------
@@ -222,24 +236,30 @@ class BackupEngine:
         if name not in names:
             raise ValueError(f"Unknown snapshot: {name}")
         snapshot = backups_dir() / name
-        validate_snapshot(snapshot)
-        with self._lock:
-            safety_dir = backups_dir() / "PreRestore"
-            safety_dir.mkdir(parents=True, exist_ok=True)
-            safety = safety_dir / f"tracker_pre_restore_{datetime.now():%Y%m%d_%H%M%S}.db"
-            _snapshot(db.active_path(), safety)
+        local_copy = _staging_tmp(f"restore_{name}")
+        local_copy.unlink(missing_ok=True)
+        try:
+            shutil.copyfile(snapshot, local_copy)
+            validate_snapshot(local_copy)
+            with self._lock:
+                safety_dir = backups_dir() / "PreRestore"
+                safety_dir.mkdir(parents=True, exist_ok=True)
+                safety = safety_dir / f"tracker_pre_restore_{config.now_local():%Y%m%d_%H%M%S}.db"
+                _snapshot(db.active_path(), safety)
 
-            uri = "file:" + snapshot.resolve().as_posix() + "?mode=ro"
-            src = sqlite3.connect(uri, uri=True)
-            dst = db.connect()
-            try:
-                src.backup(dst)
-                dst.execute("PRAGMA journal_mode = WAL")
-                # A snapshot taken by an older version is brought up to the current schema straight away
-                # (the pre-restore copy above already covers the way back).
-                db.init_db(dst, safety_copy=False)
-            finally:
-                src.close()
-                dst.close()
+                uri = "file:" + local_copy.resolve().as_posix() + "?mode=ro"
+                src = sqlite3.connect(uri, uri=True)
+                dst = db.connect()
+                try:
+                    src.backup(dst)
+                    dst.execute("PRAGMA journal_mode = WAL")
+                    # A snapshot taken by an older version is brought up to the current schema straight away
+                    # (the pre-restore copy above already covers the way back).
+                    db.init_db(dst, safety_copy=False)
+                finally:
+                    src.close()
+                    dst.close()
+        finally:
+            local_copy.unlink(missing_ok=True)
         self.mark_dirty()
         return {"restored": name, "safety_backup": str(safety)}

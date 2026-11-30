@@ -76,7 +76,7 @@ class PlattsSpecsTest(unittest.TestCase):
             self.assertIn("USGC_NO6_10", codes)
             self.assertIn("USGC_SLURRY", codes)
 
-            # Seed BOSTCO HSFO Tank 100-14 with heavy 10.8 API (>991 kg/m3 RMG 380 cap of ~11.3 API) and 0.88% S
+            # Seed BOSTCO HSFO Tank 100-14 with heavy 10.8 API (>991 kg/m3 RMG 380 cap of 11.2 API) and 0.88% S
             self._seed_tank_coa("100-14", "2026-11-20", [
                 {"key": "api", "label": "API gravity", "value": "10.8", "unit": "°API"},
                 {"key": "visc50", "label": "Viscosity @ 50°C", "value": "310", "unit": "cSt"},
@@ -99,7 +99,7 @@ class PlattsSpecsTest(unittest.TestCase):
                 "tank_id": "100-14", "planned_bbl": -45000,
             }).json()
 
-            # Auto-maps HSFO -> USGC_HSFO and flags 10.8 °API < 11.3 °API (991 kg/m3 ceiling)
+            # Auto-maps HSFO -> USGC_HSFO and flags 10.8 °API < 11.2 °API (991 kg/m3 ceiling)
             pc = m["platts_check"]
             self.assertIsNotNone(pc)
             self.assertEqual(pc["profile_code"], "USGC_HSFO")
@@ -285,7 +285,7 @@ class PlattsSpecsTest(unittest.TestCase):
 
     def test_5_only_upcoming_offspec_deals_are_flagged_never_past_or_completed_deals(self):
         with self.TestClient(self.app) as c:
-            # Ensure Tank 100-14 currently holds off-spec HSFO (10.5 API < 11.3 API Platts floor)
+            # Ensure Tank 100-14 currently holds off-spec HSFO (10.5 API < 11.2 API Platts floor)
             self._seed_tank_coa("100-14", "2026-11-23", [
                 {"key": "api", "label": "API gravity", "value": "10.5", "unit": "°API"},
                 {"key": "visc50", "label": "Viscosity @ 50°C", "value": "320", "unit": "cSt"},
@@ -387,6 +387,22 @@ class PlattsSpecsTest(unittest.TestCase):
 
             self.assertEqual(board_by_id[bad_m["id"]]["platts_status"]["status"], "fail")
             self.assertIn(bad_m["id"], todo_platts_ids)
+
+    def test_6_rmg380_11_2_api_boundary_matches_platts_and_astm_d1250(self):
+        """Platts USGC/USAC RMG 380 (991.0 kg/m³ @ 15°C under ASTM D1250) sets min API = 11.2 °API, not 11.3."""
+        from app import platts_specs
+
+        at_112 = platts_specs.evaluate_specs([{"key": "api", "value": "11.2", "unit": "°API"}], "USGC_HSFO")
+        self.assertNotEqual(at_112["status"], "fail")
+        at_112_mf = platts_specs.evaluate_specs(
+            [{"key": "api", "value": "11.2", "unit": "°API"}, {"key": "sediment", "value": "0.04", "unit": "wt%"}],
+            "USGC_MF_05",
+        )
+        self.assertNotEqual(at_112_mf["status"], "fail")
+
+        below_112 = platts_specs.evaluate_specs([{"key": "api", "value": "11.1", "unit": "°API"}], "USGC_HSFO")
+        self.assertEqual(below_112["status"], "fail")
+        self.assertEqual([b["key"] for b in below_112["breaches"]], ["density_api"])
 
 
 if __name__ == "__main__":

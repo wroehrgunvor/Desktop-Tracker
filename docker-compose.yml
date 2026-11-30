@@ -1,0 +1,19 @@
+services:
+  helm:
+    build: .
+    container_name: helm-tracker
+    restart: unless-stopped
+    ports:
+      - "${FOT_BIND_IP:-127.0.0.1}:${FOT_PORT:-8765}:8765"
+    environment:
+      FOT_SERVER_MODE: "1"
+      FOT_TIMEZONE: "${FOT_TIMEZONE:-America/Chicago}"
+      FOT_PASSCODE: "${FOT_PASSCODE:-}"
+      FOT_ADMIN_PASSCODE: "${FOT_ADMIN_PASSCODE:-}"
+      FOT_TRUSTED_PROXIES: "${FOT_TRUSTED_PROXIES:-*}"
+    volumes:
+      # Keep /data/db on local VM block storage (SSD/NVMe) — never on an SMB/NFS network share.
+      - ./data/home:/data/home
+      - ./data/db:/data/db
+      # Documents, daily DB snapshots, and Fuel Oil Schedule - Latest.xlsx (local disk or mounted share).
+      - ${FOT_HOST_STORAGE_DIR:-./data/storage}:/data/storage

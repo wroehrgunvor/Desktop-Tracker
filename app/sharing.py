@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import socket
 import threading
@@ -23,7 +24,9 @@ import time
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime
+from pathlib import Path
+
+from . import config
 
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
 COOKIE = "fot_session"
@@ -31,6 +34,33 @@ SESSION_DAYS = 30
 PASSCODE_MIN = 6
 PBKDF2_ROUNDS = 200_000
 NAME_MAX = 40
+
+
+def compute_app_version() -> str:
+    """Short fingerprint of backend + frontend code so open browsers know when an update was deployed."""
+    explicit = os.environ.get("FOT_APP_VERSION", "").strip()
+    if explicit:
+        return explicit[:40]
+    root = Path(__file__).resolve().parent.parent
+    h = hashlib.sha256()
+    candidates: list[Path] = []
+    app_dir = root / "app"
+    static_dir = root / "static"
+    if app_dir.is_dir():
+        candidates.extend(app_dir.rglob("*.py"))
+    if static_dir.is_dir():
+        for ext in ("*.html", "*.js", "*.css", "*.webmanifest"):
+            candidates.extend(static_dir.rglob(ext))
+    for p in sorted(candidates, key=lambda x: x.relative_to(root).as_posix()):
+        try:
+            h.update(p.relative_to(root).as_posix().encode("utf-8"))
+            h.update(p.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:12]
+
+
+APP_VERSION = compute_app_version()
 
 
 # --------------------------------------------------------------------------- passcode and sign-in cookie
@@ -52,34 +82,90 @@ def verify_passcode(passcode: str, stored: str) -> bool:
     return hmac.compare_digest(candidate.hex(), digest)
 
 
-def _sign(body: str, settings: dict) -> str:
-    # The passcode hash is part of the key, so changing the passcode signs everybody out.
-    key = f"{settings.get('host_secret', '')}|{settings.get('host_passcode_hash', '')}".encode("utf-8")
+def _sign(body: str, settings: dict, *, admin: bool = False) -> str:
+    # The passcode hash is part of the key, so changing a passcode signs out cookies issued with it.
+    pw_hash = (
+        settings.get("admin_passcode_hash") or settings.get("host_passcode_hash", "")
+        if admin
+        else settings.get("host_passcode_hash", "")
+    )
+    key = f"{settings.get('host_secret', '')}|{pw_hash}".encode("utf-8")
     return hmac.new(key, body.encode("ascii"), hashlib.sha256).hexdigest()
 
 
-def make_token(name: str, settings: dict, now: float | None = None) -> str:
+def make_token(name: str, settings: dict, now: float | None = None, *, admin: bool = False) -> str:
     expires = int((now if now is not None else time.time()) + SESSION_DAYS * 86400)
-    raw = json.dumps({"n": name, "x": expires}, separators=(",", ":")).encode("utf-8")
+    payload: dict[str, object] = {"n": name, "x": expires}
+    if admin:
+        payload["a"] = 1
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return f"{body}.{_sign(body, settings)}"
+    return f"{body}.{_sign(body, settings, admin=admin)}"
 
 
-def read_token(token: str | None, settings: dict, now: float | None = None) -> str | None:
-    """The signed-in person's name, or None if the cookie is missing, altered, expired or outdated."""
-    if not token or not settings.get("host_secret") or not settings.get("host_passcode_hash"):
+def read_session_token(token: str | None, settings: dict, now: float | None = None) -> tuple[str, bool] | None:
+    """(name, token_admin) for a valid cookie, or None if missing, altered, expired or invalidated."""
+    if not token or not settings.get("host_secret"):
         return None
     body, _, signature = token.partition(".")
-    if not signature or not hmac.compare_digest(_sign(body, settings), signature):
+    if not signature:
         return None
     try:
         data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
         name, expires = str(data["n"]), int(data["x"])
+        admin = bool(data.get("a"))
     except (ValueError, KeyError, TypeError):
+        return None
+    required_hash = (
+        settings.get("admin_passcode_hash") or settings.get("host_passcode_hash")
+        if admin
+        else settings.get("host_passcode_hash")
+    )
+    if not required_hash:
+        return None
+    if not hmac.compare_digest(_sign(body, settings, admin=admin), signature):
         return None
     if expires < (now if now is not None else time.time()) or not name:
         return None
-    return name
+    return name, admin
+
+
+def read_token(token: str | None, settings: dict, now: float | None = None) -> str | None:
+    """The signed-in person's name, or None if the cookie is missing, altered, expired or outdated."""
+    parsed = read_session_token(token, settings, now=now)
+    return parsed[0] if parsed else None
+
+
+def bootstrap_server_auth() -> dict:
+    """Seed server passcodes from FOT_PASSCODE / FOT_ADMIN_PASSCODE env vars when not yet set (or when reset is requested)."""
+    settings = config.load_settings()
+    force_reset = os.environ.get("FOT_RESET_PASSCODE", "").strip().lower() in ("1", "true", "yes", "on")
+    env_pass = os.environ.get("FOT_PASSCODE", "").strip()
+    env_admin = os.environ.get("FOT_ADMIN_PASSCODE", "").strip()
+    updates: dict[str, object] = {}
+
+    if env_pass and (not settings.get("host_passcode_hash") or force_reset):
+        if len(env_pass) < PASSCODE_MIN:
+            raise ValueError(f"FOT_PASSCODE must be at least {PASSCODE_MIN} characters")
+        updates["host_passcode_hash"] = hash_passcode(env_pass)
+
+    if env_admin and (not settings.get("admin_passcode_hash") or force_reset):
+        if len(env_admin) < PASSCODE_MIN:
+            raise ValueError(f"FOT_ADMIN_PASSCODE must be at least {PASSCODE_MIN} characters")
+        updates["admin_passcode_hash"] = hash_passcode(env_admin)
+
+    has_any_hash = bool(
+        updates.get("host_passcode_hash")
+        or updates.get("admin_passcode_hash")
+        or settings.get("host_passcode_hash")
+        or settings.get("admin_passcode_hash")
+    )
+    if has_any_hash and not settings.get("host_secret"):
+        updates["host_secret"] = secrets.token_hex(32)
+
+    if updates:
+        return config.save_settings(updates)
+    return settings
 
 
 class SignInGuard:
@@ -111,6 +197,7 @@ class SignInGuard:
 @dataclass
 class Caller:
     is_host: bool = True            # the request comes from the PC that runs the tracker
+    is_admin: bool = True           # allowed to manage settings, tanks, lists, and backup restore
     name: str | None = None         # the host's own name, or the name the other person signed in with
     client: str = ""                # one id per open window, so a window can skip its own changes
     touched: set[int] = field(default_factory=set)  # movements this request changed
@@ -139,6 +226,7 @@ class ChangeFeed:
 
     def __init__(self, keep: int = 300, present_s: float = 15.0):
         self.boot = secrets.token_hex(6)
+        self.version = APP_VERSION
         self.rev = 0
         self.present_s = present_s
         self._items: deque[dict] = deque(maxlen=keep)
@@ -150,7 +238,7 @@ class ChangeFeed:
             self.rev += 1
             self._items.append({
                 "rev": self.rev, "kind": kind, "by": who.name, "client": who.client,
-                "movements": sorted(movement_ids), "at": datetime.now().isoformat(timespec="seconds"),
+                "movements": sorted(movement_ids), "at": config.now_local().isoformat(timespec="seconds"),
             })
             return self.rev
 
@@ -180,7 +268,14 @@ class ChangeFeed:
         # A window that was away too long (or talking to a previous run) cannot be told what it missed.
         reset = bool(boot) and (boot != self.boot or since > rev or (0 <= since < oldest - 1))
         changes = [] if since < 0 or reset else [c for c in items if c["rev"] > since]
-        return {"boot": self.boot, "rev": rev, "reset": reset, "changes": changes, "others": self.others(who)}
+        return {
+            "boot": self.boot,
+            "version": self.version,
+            "rev": rev,
+            "reset": reset,
+            "changes": changes,
+            "others": self.others(who),
+        }
 
 
 # --------------------------------------------------------------------------- where the other PC finds it

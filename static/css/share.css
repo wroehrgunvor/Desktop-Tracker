@@ -1,9 +1,10 @@
 /* Sharing the tracker with a second PC: sign-in screen, who is online, live-change cues, conflicts. */
 
-/* Things that act on the host PC itself are not offered on the other PC. */
-body.remote #btn-restore,
-body.remote #btn-settings,
-body.remote .host-only { display: none !important; }
+/* Desktop OS actions (Explorer reveal) stay hidden on any remote browser or server session;
+   Settings & Restore stay hidden unless the user has admin rights (host PC locally, or admin on server). */
+body.remote .host-only,
+body.not-admin #btn-restore,
+body.not-admin #btn-settings { display: none !important; }
 
 /* ---- sign-in / "sharing is off" screen (other PC only) */
 .gate {
