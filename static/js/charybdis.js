@@ -645,8 +645,6 @@ export function initCharybdis() {
   });
 
   on('board', () => {
-    const badge = document.getElementById('charybdis-count');
-    if (badge) badge.textContent = (state.board?.potential_blends_count || 0) > 0 ? String(state.board.potential_blends_count) : '';
     if (state.view === 'charybdis') refreshContextQuietly();
   });
   on('blend-change', () => {
@@ -932,15 +930,6 @@ function routeToMainMovement(movementId) {
 }
 
 function routeToMainAdjust(payload) {
-  if (isCharybdisPopout()) {
-    if (hasOpenPeer('main')) {
-      postBus('open-adjust-main', payload, CLIENT);
-      toast('Sent blend figures to Adjustments on Main HELM window');
-    } else {
-      window.open('/#adjust', 'helm-main');
-    }
-    return;
-  }
   document.dispatchEvent(new CustomEvent('open-adjust', { detail: payload }));
 }
 

@@ -118,6 +118,85 @@ class BostcoTopologyTest(unittest.TestCase):
         # With the 12" LSFO line the ship dock may not be known yet: ship visits still apply.
         rate, _ = bostco._observed_rate(ds, bostco.CORRIDOR_BY_ID["SD12_SEG"], None, "load", 45000)
         self.assertGreater(rate, 1000)
+        # Same for the 20" Area 1 VGO / Fuel Oil ship line.
+        rate20, _ = bostco._observed_rate(ds, bostco.CORRIDOR_BY_ID["SD12_20"], None, "load", 45000)
+        self.assertGreater(rate20, 1000)
+
+    def test_scada_routing_sd12_20_jumpered_coarse_12in_and_transfers(self):
+        # 1. 20" VGO / Fuel Oil ship line (Area 1 only, general service, stripper A/B, serves SD1/SD2)
+        sd20_segs = ["MANIFOLD 3 TO END", "COASTGUARD VALVE TO SD1/2"]
+        sd20_vols = [593, 538]
+        self.assertEqual(topo.classify_segments(sd20_segs, sd20_vols), "SD12_20")
+        self.assertEqual(topo.classify_segments(["COASTGUARD VALVE TO SD1/2"], [538]), "SD12_20")
+        self.assertEqual(topo.classify_segments(["COASTGUARD VALVE TO SD1/2"], [212]), "SD12_SEG")
+        r20 = topo.classify_order_routing(sd20_segs, sd20_vols)
+        self.assertEqual(r20["corridor_id"], "SD12_20")
+        self.assertEqual(r20["dock_id"], "SD1/2")
+        self.assertTrue(r20["has_cg_valve"])
+        self.assertFalse(r20["is_jumpered"])
+        self.assertFalse(r20["is_dock_line_transfer"])
+        self.assertNotIn("SD12_20", topo.LSFO_DEDICATED)
+        self.assertTrue(topo.line_serves_dock("SD12_20", "SD1"))
+        self.assertTrue(topo.line_serves_dock("SD12_20", "SD2"))
+        self.assertFalse(topo.line_serves_dock("SD12_20", "BD1"))
+        c20 = bostco.CORRIDOR_BY_ID["SD12_20"]
+        self.assertEqual(c20["service"], "ANY")
+        self.assertEqual(c20["stripper"], "AB")
+        self.assertEqual(c20["strip_hours_default"], 3.5)
+        self.assertEqual(c20["typical_linefill_bbl"], 1131.0)
+        self.assertTrue(bostco._corridor_matches_mtype("SD12_20", "VESSEL", dock_id="SD1/2"))
+        self.assertFalse(bostco._corridor_matches_mtype("SD12_20", "BARGE", dock_id="SD1/2"))
+
+        # 2. Jumpered BD1A -> SD2 (3,959 bbl): preserves BD1A pipe while matching VESSEL via dock_id=SD2
+        jmp_segs = [
+            "BD1A MANIFOLD 10-BRIDGE 6", "BD1A BRIDGE 6 TO BRIDGE 5", "BD1A BRIDGE 5 TO END",
+            "COASTGUARD VALVE TO SD2", "MANIFOLD 1 TO SPINE",
+        ]
+        jmp_vols = [779, 415, 632, 1723, 410]
+        rjmp = topo.classify_order_routing(jmp_segs, jmp_vols)
+        self.assertEqual(rjmp["corridor_id"], "BD1A")
+        self.assertEqual(rjmp["dock_id"], "SD2")
+        self.assertTrue(rjmp["has_cg_valve"])
+        self.assertTrue(rjmp["is_jumpered"])
+        self.assertFalse(rjmp["is_dock_line_transfer"])
+        self.assertTrue(bostco._corridor_matches_mtype("BD1A", "VESSEL", dock_id="SD2", is_jumpered=True))
+        self.assertFalse(bostco._corridor_matches_mtype("BD1A", "BARGE", dock_id="SD2", is_jumpered=True))
+
+        # 3. Coarse 12" header terminating at BD1 (24 bbl, note space) or BK2/3 (76 bbl, SCADA typo) -> BARGE
+        bd1_segs = ["MANIFOLD 5 TO BRIDGE 5", "COASTGUARD VALVE TO SD1/2", "COAST GUARD VALVE TO BD1", "BRIDGE 5 TO END"]
+        bd1_vols = [98, 212, 24, 361]
+        self.assertTrue(topo.has_coastguard_valve(bd1_segs))
+        self.assertEqual(topo.coastguard_dock(bd1_segs), "BD1")
+        rbd1 = topo.classify_order_routing(bd1_segs, bd1_vols)
+        self.assertEqual(rbd1["corridor_id"], "SD12_SEG")
+        self.assertEqual(rbd1["dock_id"], "BD1")
+        self.assertFalse(rbd1["is_dock_line_transfer"])
+        self.assertTrue(bostco._corridor_matches_mtype(rbd1["corridor_id"], "BARGE", dock_id=rbd1["dock_id"]))
+        self.assertFalse(bostco._corridor_matches_mtype(rbd1["corridor_id"], "VESSEL", dock_id=rbd1["dock_id"]))
+
+        bk23_segs = ["BRIDGE 5 TO END", "COASTGUARD VALVE TO BK2/3"]
+        bk23_vols = [361, 76]
+        self.assertEqual(topo.coastguard_dock(bk23_segs), "BD2/3")
+        rbk = topo.classify_order_routing(bk23_segs, bk23_vols)
+        self.assertEqual(rbk["corridor_id"], "SD12_SEG")
+        self.assertEqual(rbk["dock_id"], "BD2/3")
+        self.assertTrue(bostco._corridor_matches_mtype(rbk["corridor_id"], "BARGE", dock_id=rbk["dock_id"]))
+        self.assertFalse(bostco._corridor_matches_mtype(rbk["corridor_id"], "VESSEL", dock_id=rbk["dock_id"]))
+
+        # 4. Dock-line order with NO Coastguard valve -> internal transfer matching TANK TRANSFER / PIPELINE
+        xfer_segs = ["BD1B MANIFOLD 10-BRIDGE 6", "BD1B BRIDGE 6 TO BRIDGE 5", "BD1B BRIDGE 5 TO END"]
+        xfer_vols = [780, 415, 647]
+        self.assertFalse(topo.has_coastguard_valve(xfer_segs))
+        self.assertIsNone(topo.coastguard_dock(xfer_segs))
+        rxfer = topo.classify_order_routing(xfer_segs, xfer_vols)
+        self.assertEqual(rxfer["corridor_id"], "BD1B")
+        self.assertIsNone(rxfer["dock_id"])
+        self.assertFalse(rxfer["has_cg_valve"])
+        self.assertTrue(rxfer["is_dock_line_transfer"])
+        self.assertTrue(bostco._corridor_matches_mtype("BD1B", "TANK TRANSFER", is_dock_line_transfer=True))
+        self.assertTrue(bostco._corridor_matches_mtype("BD1B", "INTERNAL", is_dock_line_transfer=True))
+        self.assertTrue(bostco._corridor_matches_mtype("BD1B", "PIPELINE", is_dock_line_transfer=True))
+        self.assertFalse(bostco._corridor_matches_mtype("BD1B", "BARGE", is_dock_line_transfer=True))
 
 
 class BostcoTerminalRulesTest(unittest.TestCase):
@@ -343,12 +422,189 @@ class BostcoTerminalRulesTest(unittest.TestCase):
             ov = c.get("/api/terminal/overview?horizon_days=30&past_days=7").json()
             self.assertEqual(ov["topology"]["tank_manifold"]["200-3"], "M1")
             self.assertEqual(ov["topology"]["docks"]["SD1"]["max_loa_ft"], 870)
+            self.assertEqual(ov["topology"]["docks"]["SD1"]["max_beam_ft"], 150)
             g_ship = next(g for g in ov["gantt_movements"] if g["id"] == ship)
             self.assertEqual(g_ship["vessel_loa_ft"], 885)
             self.assertTrue(g_ship["gates"])
             self.assertIn("advisories", g_ship)
             self.assertFalse(any(a["rule"] in ("BD1_SELF_QUEUE", "RAIL_HEADER_LOCKOUT", "SHIP_STRIP_OVERLAP")
                                  for a in ov["active_alerts"]))
+
+    def test_sd1_beam_150_vac_truck_rate_cap_and_operational_gates(self):
+        from app.api import app
+
+        with TestClient(app) as c:
+            # 1. Ship Dock 1 current restriction: 870' x 150' accepts 148' beam, rejects 152' beam.
+            ship_ok = self._move(c, [("200-3", -120000)], movement_type="VESSEL", move_date="2026-12-20",
+                                 corridor_id="SD1B_MAIN", transport="MT LOCKHOLMEN")
+            c.put(f"/api/movements/{ship_ok}", json={
+                "vessel_loa_ft": 850, "vessel_beam_ft": 148, "vessel_rate_cap_bph": 3700, "t4_number": "T4-101",
+            })
+            chk_ok = self._check(c, ship_ok)
+            self.assertNotIn("VESSEL_FIT", self._rules(chk_ok))
+            self.assertEqual({g["key"]: g["status"] for g in chk_ok["gates"]}["fit"], "ok")
+            # Vessel rate cap caps planned rate below shore/dock-log rate (ECOFUTURE 3,700 bph example).
+            self.assertEqual(chk_ok["execution"]["est_rate_bbl_hr"], 3700)
+            self.assertEqual(chk_ok["execution"]["rate_basis"], "vessel / shore rate cap")
+
+            c.put(f"/api/movements/{ship_ok}", json={"vessel_beam_ft": 152})
+            chk_wide = self._check(c, ship_ok)
+            self.assertIn("VESSEL_FIT", self._rules(chk_wide))
+
+            # 2. Vac-truck PTO routes to NO_LINE ("Vac truck (no pipe)") and does not block the 16" transfer pipe.
+            vac = self._move(c, [("30-1", 5000)], movement_type="TANK TRANSFER", move_date="2026-12-21",
+                             description="Maersk PTO 100-24 to 30-1", notes="Transfer via vac truck")
+            pipe_xfer = self._move(c, [("100-16", -20000), ("200-7", 20000)], movement_type="TANK TRANSFER",
+                                   move_date="2026-12-21", description="100-16 to 200-7")
+            chk_vac = self._check(c, vac)
+            self.assertEqual(chk_vac["execution"]["corridor_id"], "NO_LINE")
+            self.assertIn("Vac truck", chk_vac["execution"]["route_text"])
+            self.assertNotIn("LINE_BUSY", self._rules(self._check(c, pipe_xfer)))
+
+            # 3. 24-hour docs cutoff gate fires on an unberthed marine move due today with missing docs.
+            today_iso = c.get("/api/terminal/overview?horizon_days=14&past_days=7").json()["today"]
+            due_soon = self._move(c, [("100-16", 35000)], movement_type="BARGE", move_date=today_iso, transport="KIRBY 555")
+            gates_soon = {g["key"]: g for g in self._check(c, due_soon)["gates"]}
+            self.assertIn("cutoff_24h", gates_soon)
+            self.assertEqual(gates_soon["cutoff_24h"]["status"], "warn")
+            self.assertIn("compartment-level", gates_soon["h2s"]["detail"].lower())
+
+            # 4. Rail active-tank gate fires when a rail cut targets a tank busy on an overlapping move.
+            barge_30_1 = self._move(c, [("30-1", -12000)], movement_type="BARGE", move_date="2026-12-23",
+                                    commenced_at="2026-12-23T08:00", transport="KIRBY 901")
+            rail_30_1 = self._move(c, [("30-1", 10000)], movement_type="RAIL", move_date="2026-12-23",
+                                   commenced_at="2026-12-23T09:00", description="Whytecliff railcars")
+            rail_gates = {g["key"]: g for g in self._check(c, rail_30_1)["gates"]}
+            self.assertIn("rail_tank", rail_gates)
+            self.assertEqual(rail_gates["rail_tank"]["status"], "warn")
+            self.assertTrue(barge_30_1)
+
+    def test_portal_csv_parser_rollup_and_matching_upgrades(self):
+        from app.api import app
+
+        sample_csv = "\n".join([
+            '"Date","Line Segment","Volume","UOM","Container","Product","ALT Product","Before Status","After Status","TERM_NBR","ORDER_NBR","ORDER_DTL_NBR","ORDER_SEQUENCE_NBR","Order #","Tracked?","Gauge Link"',
+            # 1. Mixed physical EMPTY->EMPTY + NO LINE FULL->FULL (should roll up to EMPTY -> EMPTY, reading ALT Product & Order #)
+            '"12/04/2026 08:00","BD2A BRIDGE 5 TO END","637","BBL","","FUEL OIL","VGO-ALT","EMPTY","EMPTY","024","160001","1","10","160001-10X","Y",""',
+            '"12/04/2026 08:00","COASTGUARD VALVE TO BD2","182","BBL","","FUEL OIL","VGO-ALT","EMPTY","EMPTY","024","160001","1","10","160001-10X","Y",""',
+            '"12/04/2026 08:00","NO LINE","0","BBL","200-7","FUEL OIL","VGO-ALT","FULL","FULL","024","160001","2","20","160001-20X","N",""',
+            # 2. Packed-line EMPTY->FULL
+            '"12/05/2026 10:00","BRIDGE 4 TO END","280","BBL","","FUEL OIL","","EMPTY","FULL","024","160002","1","10","160002-10","Y",""',
+            '"12/05/2026 10:00","COASTGUARD VALVE TO SD1/2","212","BBL","","FUEL OIL","","EMPTY","FULL","024","160002","1","10","160002-10","Y",""',
+            # 3. Stripped packed-line FULL->EMPTY
+            '"12/06/2026 10:00","BRIDGE 4 TO END","280","BBL","100-16","FUEL OIL","","FULL","EMPTY","024","160003","1","10","160003-10","Y",""',
+            '"12/06/2026 10:00","COASTGUARD VALVE TO SD1/2","212","BBL","100-16","FUEL OIL","","FULL","EMPTY","024","160003","1","10","160003-10","Y",""',
+            # 4. SD12_20 (593 + 538) -> VESSEL
+            '"12/08/2026 12:00","MANIFOLD 3 TO END","593","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160004","1","10","160004-10","Y",""',
+            '"12/08/2026 12:00","COASTGUARD VALVE TO SD1/2","538","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160004","1","10","160004-10","Y",""',
+            # 5. Jumpered BD1A -> SD2 (3,959 bbl) -> VESSEL
+            '"12/12/2026 14:00","BD1A MANIFOLD 10-BRIDGE 6","779","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160005","1","10","160005-10","Y",""',
+            '"12/12/2026 14:00","BD1A BRIDGE 6 TO BRIDGE 5","415","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160005","1","10","160005-10","Y",""',
+            '"12/12/2026 14:00","BD1A BRIDGE 5 TO END","632","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160005","1","10","160005-10","Y",""',
+            '"12/12/2026 14:00","COASTGUARD VALVE TO SD2","1723","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160005","1","10","160005-10","Y",""',
+            '"12/12/2026 14:00","MANIFOLD 1 TO SPINE","410","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160005","1","10","160005-10","Y",""',
+            # 6. Coarse 12" header terminating at BK2/3 (76 bbl) -> BARGE
+            '"12/16/2026 11:00","BRIDGE 5 TO END","361","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160006","1","10","160006-10","Y",""',
+            '"12/16/2026 11:00","COASTGUARD VALVE TO BK2/3","76","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160006","1","10","160006-10","Y",""',
+            # 7. Coarse 12" header terminating at BD1 (24 bbl) -> BARGE
+            '"12/20/2026 11:00","MANIFOLD 5 TO BRIDGE 5","98","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160007","1","10","160007-10","Y",""',
+            '"12/20/2026 11:00","COASTGUARD VALVE TO SD1/2","212","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160007","1","10","160007-10","Y",""',
+            '"12/20/2026 11:00","COAST GUARD VALVE TO BD1","24","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160007","1","10","160007-10","Y",""',
+            '"12/20/2026 11:00","BRIDGE 5 TO END","361","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160007","1","10","160007-10","Y",""',
+            # 8. Dock-line order without Coastguard valve -> TANK TRANSFER
+            '"12/24/2026 16:00","BD1B MANIFOLD 10-BRIDGE 6","780","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160008","1","10","160008-10","Y",""',
+            '"12/24/2026 16:00","BD1B BRIDGE 6 TO BRIDGE 5","415","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160008","1","10","160008-10","Y",""',
+            '"12/24/2026 16:00","BD1B BRIDGE 5 TO END","647","BBL","","FUEL OIL","","EMPTY","EMPTY","024","160008","1","10","160008-10","Y",""',
+        ])
+
+        with TestClient(app) as c:
+            # Create candidate movements spaced well apart so each order has one clear target.
+            v_sd20 = self._move(c, [("200-3", -50000)], move_date="2026-12-08", movement_type="VESSEL",
+                                transport="MT VGO RUNNER", corridor_id="SD12_20")
+            v_jmp = self._move(c, [("200-3", -80000)], move_date="2026-12-12", movement_type="VESSEL",
+                               transport="MT JUMPER SD2", description="Ship Dock 2 LSFO")
+            b_bk23 = self._move(c, [("200-7", -25000)], move_date="2026-12-16", movement_type="BARGE",
+                                transport="KIRBY 230", corridor_id="BD2A")
+            b_bd1 = self._move(c, [("30-1", -20000)], move_date="2026-12-20", movement_type="BARGE",
+                               transport="KIRBY 101", corridor_id="BD1A")
+            t_xfer = self._move(c, [("100-14", -15000), ("200-7", 15000)], move_date="2026-12-24",
+                                movement_type="TANK TRANSFER", description="100-14 to 200-7")
+
+            # Also verify SD12_20 Area 1 reach check: ok for 200-3 (M1), danger lockout for 30-1 (M5).
+            self.assertNotIn("SD12_20_AREA1", self._rules(self._check(c, v_sd20)))
+            bad_sd20 = self._move(c, [("30-1", -20000)], move_date="2026-12-28", movement_type="VESSEL",
+                                  transport="MT WEST TANK", corridor_id="SD12_20")
+            self.assertIn("SD12_20_AREA1", self._rules(self._check(c, bad_sd20)))
+
+            # Import CSV without auto_link first to inspect raw candidates and DB columns.
+            with db.session() as conn:
+                from app import domain
+                ds = domain.load(conn)
+                res = bostco.import_line_segment_csv(conn, sample_csv, "test_upgrade.csv", ds, auto_link=False)
+                self.assertEqual(res["orders_in_file"], 8)
+                ev = conn.execute(
+                    "SELECT alt_product, order_full FROM bostco_line_events WHERE order_nbr = 160001 AND line_segment != 'NO LINE' LIMIT 1"
+                ).fetchone()
+                self.assertEqual(ev["alt_product"], "VGO-ALT")
+                self.assertEqual(ev["order_full"], "160001-10X")
+
+                orders = {o["order_nbr"]: o for o in bostco.portal_orders_rollup(conn, ds)}
+
+                # Status transitions ignore NO LINE rows when physical segments exist
+                self.assertEqual(orders[160001]["status_transition"], "EMPTY -> EMPTY")
+                self.assertEqual(orders[160002]["status_transition"], "EMPTY -> FULL")
+                self.assertEqual(orders[160003]["status_transition"], "FULL -> EMPTY")
+
+                # SD12_20 matches VESSEL
+                self.assertEqual(orders[160004]["corridor_id"], "SD12_20")
+                self.assertEqual(orders[160004]["dock_id"], "SD1/2")
+                self.assertEqual([x["movement_id"] for x in orders[160004]["candidates"]], [v_sd20])
+
+                # Jumpered BD1A -> SD2 matches VESSEL (ranks SD2 vessel #1 with high confidence)
+                self.assertEqual(orders[160005]["corridor_id"], "BD1A")
+                self.assertEqual(orders[160005]["dock_id"], "SD2")
+                self.assertTrue(orders[160005]["is_jumpered"])
+                self.assertEqual(orders[160005]["candidates"][0]["movement_id"], v_jmp)
+                self.assertEqual(orders[160005]["candidates"][0]["confidence"], "high")
+
+                # Coarse 12" BK2/3 and BD1 match BARGE
+                self.assertEqual(orders[160006]["dock_id"], "BD2/3")
+                self.assertEqual([x["movement_id"] for x in orders[160006]["candidates"]], [b_bk23])
+                self.assertEqual(orders[160007]["dock_id"], "BD1")
+                self.assertEqual([x["movement_id"] for x in orders[160007]["candidates"]], [b_bd1])
+
+                # Non-Coastguard dock-line order matches TANK TRANSFER
+                self.assertTrue(orders[160008]["is_dock_line_transfer"])
+                self.assertIsNone(orders[160008]["dock_id"])
+                self.assertEqual([x["movement_id"] for x in orders[160008]["candidates"]], [t_xfer])
+
+    def test_board_alerts_only_hard_blockers_while_terminal_badge_tracks_schedule(self):
+        from app.api import app
+
+        with TestClient(app) as c:
+            # Soft overlap: two barges explicitly overlapping on BD1A -> Terminal alert, NOT a Board warning.
+            b1 = self._move(
+                c, [("100-16", -40000)], move_date="2026-12-03", corridor_id="BD1A",
+                commenced_at="2026-12-03T08:00", transport="KIRBY 1",
+            )
+            b2 = self._move(
+                c, [("100-16", -40000)], move_date="2026-12-03", corridor_id="BD1A",
+                commenced_at="2026-12-03T10:00", transport="KIRBY 2",
+            )
+            # Hard blocker: HSFO tank on LSFO-only line -> BOTH Terminal alert AND Board warning.
+            b_hsfo = self._move(
+                c, [("100-14", -30000)], move_date="2026-12-04", corridor_id="BD1A",
+                transport="KIRBY HSFO",
+            )
+
+            self.assertIn("LINE_BUSY", self._rules(self._check(c, b2)))
+            self.assertIn("LSFO_LINE_SEGREGATION", self._rules(self._check(c, b_hsfo)))
+
+            board = c.get("/api/board").json()
+            by_id = {m["id"]: m for m in board["movements"]}
+            self.assertFalse(any(w["code"] == "bostco_lockout" for w in by_id[b2]["warnings"]))
+            self.assertTrue(any(w["code"] == "bostco_lockout" for w in by_id[b_hsfo]["warnings"]))
+            self.assertGreaterEqual(board["terminal_alerts_count"], 2)
 
 
 if __name__ == "__main__":

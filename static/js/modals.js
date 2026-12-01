@@ -4,7 +4,7 @@ import { h, setChildren, options, toast, fmtDateTime, fmtNum, parseNumber } from
 
 let openStack = [];
 
-export function openModal({ title, body, actions = [], wide = false, onClose }) {
+export function openModal({ title, body, actions = [], wide = false, xwide = false, onClose }) {
   const root = document.getElementById('modal-root');
   const close = () => {
     backdrop.remove();
@@ -27,7 +27,7 @@ export function openModal({ title, body, actions = [], wide = false, onClose }) 
         }
       },
     }, a.label)));
-  const modal = h('div', { class: `modal ${wide ? 'wide' : ''}` },
+  const modal = h('div', { class: `modal ${xwide ? 'xwide' : wide ? 'wide' : ''}` },
     h('header', {}, title, h('button', { class: 'x', onclick: close, title: 'Close (Esc)' }, '×')),
     h('div', { class: 'body' }, body),
     actions.length ? footer : null);
@@ -113,8 +113,8 @@ export function helpModal() {
           ') deciding whether each action is ours or we are waiting on the counterparty; after it the actuals, final report and linkage. ',
           'A line goes by itself when its data is in. For what HELM cannot see, such as a COA you have sent, click the ', h('b', {}, '✓'),
           ' at the start of the line to tick it off; ', h('b', {}, 'Done'), ' at the top shows the ticked-off lines, and clicking a ✓ there puts its line back. ',
-          'Beside it sits a summary of active term contracts for the month; open the ', h('b', {}, 'Term Contracts'),
-          ' tab to add, edit or archive contracts, override a single month\'s target, shift volume between deals, split a barge across two deals, or schedule the next lifting.'),
+          'Unlinked documents also wait here until linked to a movement. Open the ', h('b', {}, 'Term Contracts'),
+          ' tab to manage monthly contract targets, shift volume between deals, split a barge across two deals, or schedule the next lifting.'),
         h('h4', {}, 'Emails and PDFs'),
         h('div', { class: 'help-text' }, 'Save the email from Outlook (drag it to the desktop), or take the PDF itself, and drop it on the board — or use ', h('b', {}, 'Read email / PDF…'), '. ',
           'A deal recap opens a pre-filled New Deal movement, or shows what differs from the one already scheduled. ',
@@ -128,10 +128,10 @@ export function helpModal() {
           h('b', {}, 'Cargo & Parcel Quality'), ' (vessels, barges, rail cuts, trucks & tank transfers per movement, synced with Transport). ',
           'Drop a COA PDF/email or enter API, viscosity, sulfur, MCR and metals manually without a file. ',
           'Filter by counterparty (e.g. Marathon), grade, carrier type or dates and click ', h('b', {}, 'Export Quality Sheet (.xlsx)'), ' for an analyst-ready tracking workbook.'),
-        h('h4', {}, 'Adjustments'),
-        h('div', { class: 'help-text' }, 'The ', h('b', {}, 'Adjustments'), ' tab converts between barrels and metric tons at any API gravity, and works out an API adjustment ',
-          '(price × actual SG ÷ contract SG) or a viscosity adjustment (a slider in $/bbl per cSt on average + premium). It is a calculator: nothing typed there is saved. ',
-          'Tick ', h('b', {}, 'Platts'), ', ', h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on a deal leg to show an indicator on the right side of the Movement column (', h('b', {}, 'Platts'), ' and purple ', h('b', {}, 'A'), ', ', h('b', {}, 'V'), ', ', h('b', {}, 'F'), ' or combinations); once moved, To Do asks for any slider adjustment to be worked out.')),
+        h('h4', {}, 'Calculator & price sliders'),
+        h('div', { class: 'help-text' }, 'Click ', h('b', {}, 'Calculator'), ' in the top bar (or press ', h('b', {}, 'C'), ') from anywhere in HELM to convert between barrels and metric tons at any API gravity, or work out an API adjustment ',
+          '(price × actual SG ÷ contract SG) or viscosity adjustment (a slider in $/bbl per cSt on average + premium). Nothing typed there is saved. ',
+          'Tick ', h('b', {}, 'Platts'), ', ', h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on a deal leg to show an indicator on the right side of the Movement column; clicking ', h('b', {}, 'Work out slider →'), ' opens the calculator right over the open movement.')),
       h('div', {},
         h('h4', {}, 'Keys in the schedule'),
         key('↑ ↓ ← →', 'Move the cell cursor'),
@@ -149,7 +149,8 @@ export function helpModal() {
         key('/', 'Search'),
         key('T', 'Jump to today'),
         key('A', 'Show only movements that need action'),
-        key('1 2 3 4 5 6 7 8', 'Switch between the eight views (7 = Charybdis, 8 = Terminal & Delays)'),
+        key('C', 'Open unit & price-slider Calculator'),
+        key('1 2 3 4 5 6 7', 'Switch between the seven views (6 = Charybdis, 7 = Terminal)'),
         key('?', 'This help'),
         key('Ctrl S', 'Back up to OneDrive now (always)'),
         h('h4', {}, 'Backups'),

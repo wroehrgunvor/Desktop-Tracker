@@ -29,6 +29,7 @@ const RACK_X1 = 846;
 const DOCK_X = 852;
 const DOCK_W = 102;
 const FORK_X = 838;   // where the 12" LSFO line splits to Ship Dock 1 and Ship Dock 2
+const FORK_X_20 = 830;   // where the 20" Area 1 VGO/FO line splits to Ship Dock 1 and Ship Dock 2
 const RAIL_TIE_X = 168;   // the rail lines come down from the rack beside Manifold 8
 
 // One lane per pipe, ordered so that no lane has to cross another to reach its dock. y is for the base height.
@@ -37,7 +38,8 @@ const BASE_LANES = [
   { id: 'BD1A',       y: 184, x0: 70, x1: DOCK_X, label: '16" 1A', dock: 'BD1' },
   { id: 'BD1B',       y: 204, x0: 70, x1: DOCK_X, label: '16" 1B', dock: 'BD1' },
   { id: 'SD1B_MAIN',  y: 242, x0: 70, x1: DOCK_X, label: '36" B', dock: 'SD1' },
-  { id: 'SD12_SEG',   y: 280, x0: 70, x1: FORK_X, label: '12" LSFO', dock: null },
+  { id: 'SD12_SEG',   y: 268, x0: 70, x1: FORK_X, label: '12" LSFO', dock: null },
+  { id: 'SD12_20',    y: 292, x0: STATION_X.M3, x1: FORK_X_20, label: '20" VGO/FO', dock: null },
   { id: 'SD2A_MAIN',  y: 318, x0: 70, x1: DOCK_X, label: '36" A', dock: 'SD2' },
   { id: 'BD2A',       y: 356, x0: 70, x1: DOCK_X, label: '16" 2A', dock: 'BD2' },
   { id: 'BD2B',       y: 376, x0: 70, x1: DOCK_X, label: '16" 2B', dock: 'BD2' },
@@ -48,8 +50,8 @@ const BASE_LANES = [
 const DOCK_H = 46;
 const BASE_DOCKS = [
   { id: 'BD1', y: 171, lines: ['BD1A', 'BD1B'] },
-  { id: 'SD1', y: 229, lines: ['SD1B_MAIN', 'SD12_SEG'] },
-  { id: 'SD2', y: 285, lines: ['SD2A_MAIN', 'SD12_SEG'] },
+  { id: 'SD1', y: 229, lines: ['SD1B_MAIN', 'SD12_SEG', 'SD12_20'] },
+  { id: 'SD2', y: 285, lines: ['SD2A_MAIN', 'SD12_SEG', 'SD12_20'] },
   { id: 'BD2', y: 343, lines: ['BD2A', 'BD2B'] },
   { id: 'BD3', y: 401, lines: ['BD3A', 'BD3B'] },
 ];
@@ -64,6 +66,7 @@ let RACK;
 let LANES;
 let LANE_BY_ID;
 let FORK_Y;
+let FORK_Y_20;
 let DOCK_BOXES;
 let TANK_Y;
 let PEER_Y;
@@ -77,7 +80,8 @@ function setLayout(viewH) {
   LANE_BY_ID = Object.fromEntries(LANES.map((l) => [l.id, l]));
   DOCK_BOXES = BASE_DOCKS.map((d) => ({ ...d, y: sy(d.y + DOCK_H / 2) - DOCK_H / 2 }));
   const dockY = Object.fromEntries(DOCK_BOXES.map((d) => [d.id, d.y]));
-  FORK_Y = { SD1: dockY.SD1 + DOCK_H - 9, SD2: dockY.SD2 + 9 };   // the 12" line enters each ship dock box
+  FORK_Y = { SD1: dockY.SD1 + DOCK_H - 9, SD2: dockY.SD2 + 9 };         // 12" LSFO enters each ship dock box
+  FORK_Y_20 = { SD1: dockY.SD1 + DOCK_H - 15, SD2: dockY.SD2 + 15 };    // 20" VGO/FO enters just inside
   TANK_Y = RACK.y1 + 30;
   PEER_Y = TANK_Y + 54;
 }
@@ -240,9 +244,10 @@ function computeFlow(m, ctx) {
   const discharge = ex.direction === 'discharge' || (!outT.length && inT.length > 0);
   const tanks = discharge ? (inT.length ? inT : known) : (outT.length ? outT : known);
   let tail;   // from the lane to the dock, west to east
-  if (cid === 'SD12_SEG') {
-    const fy = FORK_Y[flow.dockId];
-    tail = fy ? [[FORK_X, lane.y], [FORK_X, fy], [DOCK_X, fy]] : [[FORK_X, lane.y]];
+  if (cid === 'SD12_SEG' || cid === 'SD12_20') {
+    const fx = cid === 'SD12_20' ? FORK_X_20 : FORK_X;
+    const fy = (cid === 'SD12_20' ? FORK_Y_20 : FORK_Y)[flow.dockId];
+    tail = fy ? [[fx, lane.y], [fx, fy], [DOCK_X, fy]] : [[fx, lane.y]];
   } else {
     tail = [[DOCK_X, lane.y]];
   }
@@ -327,6 +332,8 @@ export function renderOilFlowMap(ctx) {
     for (const lane of LANES) {
       if (lane.id === 'RAIL_RC') {
         if (selTank.xm >= STATION_X.M8 && selTank.xm <= STATION_X.M5) reachLanes.add(lane.id);
+      } else if (lane.id === 'SD12_20') {
+        if (selTank.xm >= STATION_X.M3) reachLanes.add(lane.id);
       } else if (!(highSulfur && lsfoOnly.has(lane.id))) {
         reachLanes.add(lane.id);
       }
@@ -430,20 +437,31 @@ export function renderOilFlowMap(ctx) {
     const reach = selTank && reachLanes.has(lane.id);
     const faded = dim && !busyLanes.has(lane.id) && !isSel && !reach;
     const pts = [[lane.x0, lane.y], [lane.x1, lane.y]];
+    if (lane.id === 'SD12_20') {
+      add(
+        svg('path', { d: pathD([[70, lane.y], [lane.x0, lane.y]]), fill: 'none', stroke: '#dde3ec', 'stroke-width': 1, 'stroke-dasharray': '2,4', opacity: faded ? 0.35 : 0.8 }),
+        svg('circle', { cx: lane.x0, cy: lane.y, r: 2, fill: COLOR.idle, opacity: faded ? 0.45 : 1 }),
+      );
+    }
     add(svg('path', {
       d: pathD(pts), fill: 'none', stroke: isLsfo ? COLOR.idleLsfo : COLOR.idle, 'stroke-width': 1.5,
       'stroke-linecap': 'round', opacity: faded ? 0.45 : 1,
     }));
-    if (lane.id === 'SD12_SEG') {
-      for (const fy of Object.values(FORK_Y)) {
-        add(svg('path', { d: pathD([[FORK_X, lane.y], [FORK_X, fy], [DOCK_X, fy]]), fill: 'none', stroke: COLOR.idleLsfo, 'stroke-width': 1.5, opacity: faded ? 0.45 : 1 }));
+    if (lane.id === 'SD12_SEG' || lane.id === 'SD12_20') {
+      const fx = lane.id === 'SD12_20' ? FORK_X_20 : FORK_X;
+      const fyMap = lane.id === 'SD12_20' ? FORK_Y_20 : FORK_Y;
+      const stroke = isLsfo ? COLOR.idleLsfo : COLOR.idle;
+      for (const fy of Object.values(fyMap)) {
+        add(svg('path', { d: pathD([[fx, lane.y], [fx, fy], [DOCK_X, fy]]), fill: 'none', stroke, 'stroke-width': 1.5, opacity: faded ? 0.45 : 1 }));
       }
     }
     if (lane.id === 'RAIL_RC') {
       add(svg('path', { d: pathD([[RAIL_TIE_X, RAIL_BOX.y + RAIL_BOX.h], [RAIL_TIE_X, lane.y]]), fill: 'none', stroke: COLOR.idle, 'stroke-width': 1.5, opacity: faded ? 0.45 : 1 }));
     }
     if (isSel) {
-      const selPts = lane.id === 'SD12_SEG' ? [[lane.x0, lane.y], [FORK_X, lane.y]] : pts;
+      const selPts = lane.id === 'SD12_SEG' ? [[lane.x0, lane.y], [FORK_X, lane.y]]
+        : lane.id === 'SD12_20' ? [[lane.x0, lane.y], [FORK_X_20, lane.y]]
+        : pts;
       add(svg('path', { d: pathD(selPts), fill: 'none', stroke: COLOR.explore, 'stroke-width': 3, 'stroke-dasharray': '6,3', 'stroke-linecap': 'round' }));
     }
     if (lane.label) {
@@ -465,6 +483,7 @@ export function renderOilFlowMap(ctx) {
       if (lane.id === 'SPINE_XFER') segs.push([[lane.x0, lane.y], [lane.x1, lane.y]]);
       else if (lane.id === 'RAIL_RC') segs.push([[RAIL_TIE_X, lane.y], from]);
       else if (lane.id === 'SD12_SEG') segs.push([from, [FORK_X, lane.y]], [[FORK_X, FORK_Y.SD1], [FORK_X, FORK_Y.SD2]], [[FORK_X, FORK_Y.SD1], [DOCK_X, FORK_Y.SD1]], [[FORK_X, FORK_Y.SD2], [DOCK_X, FORK_Y.SD2]]);
+      else if (lane.id === 'SD12_20') segs.push([from, [FORK_X_20, lane.y]], [[FORK_X_20, FORK_Y_20.SD1], [FORK_X_20, FORK_Y_20.SD2]], [[FORK_X_20, FORK_Y_20.SD1], [DOCK_X, FORK_Y_20.SD1]], [[FORK_X_20, FORK_Y_20.SD2], [DOCK_X, FORK_Y_20.SD2]]);
       else segs.push([from, [lane.x1, lane.y]]);
       for (const s of segs) add(svg('path', { d: pathD(s), fill: 'none', stroke: COLOR.explore, 'stroke-width': 2.4, 'stroke-dasharray': '5,3', opacity: 0.85 }));
       add(svg('circle', { cx: selTank.cx, cy: lane.y, r: 2.4, fill: COLOR.explore }));

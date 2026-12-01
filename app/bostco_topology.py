@@ -112,9 +112,9 @@ DOCKS: dict[str, dict[str, Any]] = {
     },
     "SD1": {
         "name": "Ship Dock 1", "short": "SD1", "kind": "ship", "bridge": "B2", "junction": "M2",
-        "capacity": 1, "max_loa_ft": 870.0, "max_beam_ft": 140.0, "min_loa_ft": 460.0, "draft_ft": 41.0,
+        "capacity": 1, "max_loa_ft": 870.0, "max_beam_ft": 150.0, "min_loa_ft": 460.0, "draft_ft": 41.0,
         "design_loa_ft": 1000.0, "design_beam_ft": 150.0,
-        "notes": "3 x 16\" arms. Current restriction 870' x 140'. Dredged to 41' as of 6/2026.",
+        "notes": "3 x 16\" arms. Current restriction 870' x 150' (BOSTCO clearance eff. 6/26; 101 slide 31 cited 140'). Dredged to 41' as of 6/2026.",
     },
     "SD2": {
         "name": "Ship Dock 2", "short": "SD2", "kind": "ship", "bridge": "B2", "junction": "M2",
@@ -213,6 +213,10 @@ LINE_SEGMENTS: dict[str, list[dict[str, Any]]] = {
         _seg("BRIDGE 4 TO END", 280, "B4", "END"),
         _seg("COASTGUARD VALVE TO SD1/2", 212, "END", "DOCK"),
     ],
+    "SD12_20": [
+        _seg("MANIFOLD 3 TO END", 593, "M3", "END"),
+        _seg("COASTGUARD VALVE TO SD1/2", 538, "END", "DOCK"),
+    ],
     "SPINE_XFER": [
         _seg("MANIFOLD 10 TO MANIFOLD 9", 153, "M10", "M9"),
         _seg("MANIFOLD 9 TO MANIFOLD 8", 160, "M9", "M8"),
@@ -246,7 +250,7 @@ LINE_DOCK: dict[str, str] = {
 def line_serves_dock(corridor_id: str | None, dock_id: str | None) -> bool:
     if not corridor_id or not dock_id:
         return False
-    if corridor_id == "SD12_SEG":
+    if corridor_id in ("SD12_SEG", "SD12_20"):
         return dock_id in ("SD1", "SD2")
     return LINE_DOCK.get(corridor_id) == dock_id
 
@@ -256,10 +260,13 @@ _GENERIC_BY_VOLUME: dict[str, list[tuple[float, str]]] = {
     "BRIDGE 6 TO MANIFOLD 5": [(171.0, "RAIL_RC"), (170.0, "SD12_SEG"), (281.0, "SPINE_XFER")],
     "MANIFOLD 5 TO BRIDGE 5": [(140.0, "SPINE_XFER"), (98.0, "SD12_SEG")],
     "BRIDGE 5 TO END": [(361.0, "SD12_SEG")],
+    "COASTGUARD VALVE TO SD1/2": [(212.0, "SD12_SEG"), (538.0, "SD12_20")],
 }
+_SD12_20_ONLY = ("MANIFOLD 3 TO END",)
 _SD12_ONLY = (
-    "COASTGUARD VALVE TO SD1/2", "BRIDGE 4 TO END", "BRDIGE 5 TO BRIDGE 4", "BRIDGE 5 TO BRIDGE 4",
+    "BRIDGE 4 TO END", "BRDIGE 5 TO BRIDGE 4", "BRIDGE 5 TO BRIDGE 4",
     "MANIFOLD 4 TO BRIDGE 5", "MANIFOLD 5 TO MANIFOLD 4",
+    "COAST GUARD VALVE TO BD1", "COASTGUARD VALVE TO BK2/3", "COASTGUARD VALVE TO BD2/3",
 )
 _XFER_ONLY = (
     "MANIFOLD 10 TO MANIFOLD 9", "MANIFOLD 9 TO MANIFOLD 8", "MANIFOLD 8 TO MANIFOLD 7", "MANIFOLD 7 TO MANIFOLD 6",
@@ -269,6 +276,51 @@ _NAMED_PREFIX = (
     ("BD1A", "BD1A"), ("BD1B", "BD1B"), ("BD2A", "BD2A"), ("BD2B", "BD2B"), ("BD3A", "BD3A"), ("BD3B", "BD3B"),
     ("SD1B", "SD1B_MAIN"), ("SD1A", "SD1B_MAIN"), ("SD2A", "SD2A_MAIN"), ("SD2B", "SD2A_MAIN"),
 )
+
+
+def _normalize_cg_segment(segment: str | None) -> str:
+    return " ".join(str(segment or "").upper().split()).replace("COAST GUARD", "COASTGUARD")
+
+
+def has_coastguard_valve(segments: list[str]) -> bool:
+    """True when an order crossed any Coast Guard isolation valve out to a marine dock."""
+    return any("COASTGUARD" in _normalize_cg_segment(s) for s in segments)
+
+
+def coastguard_dock(segments: list[str]) -> str | None:
+    """Dock endpoint read from Coast Guard valve segment(s), normalizing 'COAST GUARD' and SCADA 'BK2/3' -> 'BD2/3'.
+
+    Returns one of 'SD1', 'SD2', 'SD1/2', 'BD1', 'BD2', 'BD3', 'BD2/3', or None.
+    When an order on the 12" MDO/Bunker header lists both the SD1/2 trunk and a specific branch stub
+    (e.g. COASTGUARD VALVE TO SD1/2 + COAST GUARD VALVE TO BD1), the specific branch dock wins.
+    """
+    found: list[str] = []
+    for raw in segments:
+        norm = _normalize_cg_segment(raw)
+        if "COASTGUARD" not in norm:
+            continue
+        tail = norm.split(" TO ", 1)[1] if " TO " in norm else norm
+        dock: str | None = None
+        if "SD1/2" in tail:
+            dock = "SD1/2"
+        elif "SD1" in tail:
+            dock = "SD1"
+        elif "SD2" in tail:
+            dock = "SD2"
+        elif "BK2/3" in tail or "BD2/3" in tail:
+            dock = "BD2/3"
+        elif "BD1" in tail:
+            dock = "BD1"
+        elif "BD2" in tail:
+            dock = "BD2"
+        elif "BD3" in tail:
+            dock = "BD3"
+        if dock and dock not in found:
+            found.append(dock)
+    if not found:
+        return None
+    specific = [d for d in found if d != "SD1/2"]
+    return specific[0] if specific else found[0]
 
 
 def classify_segments(segments: list[str], volumes: list[float | None] | None = None) -> str:
@@ -288,6 +340,8 @@ def classify_segments(segments: list[str], volumes: list[float | None] | None = 
     for prefix, cid in _NAMED_PREFIX:
         if any(n.startswith(prefix + " ") for n, _ in real):
             return cid
+    if any(n in _SD12_20_ONLY for n, _ in real):
+        return "SD12_20"
     if any(n in _SD12_ONLY for n, _ in real):
         return "SD12_SEG"
     if any(n in _XFER_ONLY for n, _ in real):
@@ -304,7 +358,65 @@ def classify_segments(segments: list[str], volumes: list[float | None] | None = 
             votes[best[1]] = votes.get(best[1], 0) + 1
     if votes:
         return max(votes.items(), key=lambda kv: kv[1])[0]
+    if any(n in ("COASTGUARD VALVE TO SD1/2", "BRIDGE 5 TO END") for n, _ in real):
+        return "SD12_SEG"
     return "SPINE_XFER"
+
+
+def classify_order_routing(
+    segments: list[str],
+    volumes: list[float | None] | None = None,
+) -> dict[str, Any]:
+    """Classify both the physical pipe occupied and the marine dock / transfer routing of a portal order.
+
+    Returns {corridor_id, dock_id, has_cg_valve, is_jumpered, is_dock_line_transfer, note}.
+    """
+    corridor_id = classify_segments(segments, volumes)
+    has_cg = has_coastguard_valve(segments)
+    cg_dock = coastguard_dock(segments) if has_cg else None
+    is_dock_line = corridor_id.startswith(("BD", "SD"))
+    is_dock_line_transfer = bool(is_dock_line and not has_cg)
+    is_jumpered = False
+    dock_id: str | None = None
+    note = ""
+
+    if is_dock_line_transfer:
+        dock_id = None
+        note = f"Internal transfer via idle {corridor_id} line (no Coastguard valve)"
+    elif corridor_id == "SD12_20":
+        dock_id = cg_dock or "SD1/2"
+        note = '20" Area 1 VGO / Fuel Oil ship line'
+    elif corridor_id == "SD12_SEG":
+        dock_id = cg_dock or "SD1/2"
+        if dock_id and dock_id.startswith("BD"):
+            note = f'12" header stub to {dock_id}'
+    elif corridor_id.startswith("BD"):
+        expected = LINE_DOCK.get(corridor_id)
+        if cg_dock and cg_dock != expected:
+            is_jumpered = True
+            dock_id = cg_dock
+            note = f"Jumpered {corridor_id} -> {cg_dock}"
+        else:
+            dock_id = cg_dock or expected
+    elif corridor_id.startswith("SD"):
+        expected = LINE_DOCK.get(corridor_id)
+        if cg_dock and cg_dock != expected and not line_serves_dock(corridor_id, cg_dock):
+            is_jumpered = True
+            dock_id = cg_dock
+            note = f"Jumpered {corridor_id} -> {cg_dock}"
+        else:
+            dock_id = cg_dock or expected
+    elif corridor_id == "RAIL_RC":
+        dock_id = "RAIL"
+
+    return {
+        "corridor_id": corridor_id,
+        "dock_id": dock_id,
+        "has_cg_valve": has_cg,
+        "is_jumpered": is_jumpered,
+        "is_dock_line_transfer": is_dock_line_transfer,
+        "note": note,
+    }
 
 
 # --------------------------------------------------------------------------- routes
@@ -341,6 +453,9 @@ def route_span(corridor_id: str | None, tank_ids: list[str], peer_tank_ids: list
         if not tank_pos:
             return NODE_POS["M8"], NODE_POS["M5"]
         return min(NODE_POS["M8"], tank_pos[0]), max(NODE_POS["M8"], tank_pos[-1])
+    if cid == "SD12_20":
+        west = tank_pos[0] if tank_pos else NODE_POS["M3"]
+        return west, NODE_POS["DOCK"]
     west = tank_pos[0] if tank_pos else NODE_POS["M10"]
     return west, NODE_POS["DOCK"]
 

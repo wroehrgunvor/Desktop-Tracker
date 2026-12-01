@@ -123,6 +123,11 @@ CORRIDOR_CATALOG: list[dict[str, Any]] = [
         "Multi-grade ship loads add 4-12 h of line verification stops.",
     ),
     _corridor(
+        "SD12_20", 'Ship Docks 1/2 on 20" VGO / Fuel Oil line', 'SD1/2 · 20" VGO/FO', "SD1_2", None, '20" VGO/FO line', 20, 5000.0, 12000.0, 3.0,
+        "General-service 20\" ship line serving Area 1 only (Manifold 3 to Ship Docks 1/2, ~1,131 bbl line-fill), "
+        "stripped by the common strippers A/B (nominal 3.5 h). Cannot reach tanks west of Manifold 3.",
+    ),
+    _corridor(
         "SPINE_XFER", 'Tank-to-tank on the 16" transfer line', "Transfer line", "INTERNAL", None, '16" transfer line', 16, 2800.0, None, 1.5,
         "Segmented with a valve at every manifold (M1-M10), so two transfers only collide where their sections overlap. "
         "Strips into the receiving tank.",
@@ -151,6 +156,7 @@ LINE_ALTERNATIVES = {
     "SD1B_MAIN": 'the other 36" line (A) runs to Ship Dock 2; LSFO parcels can use the 12" LSFO line',
     "SD2A_MAIN": 'the other 36" line (B) runs to Ship Dock 1; LSFO parcels can use the 12" LSFO line',
     "SD12_SEG": 'LSFO lines 1A/3A can be jumpered to the 36" ship lines (LSFO stripping expansion)',
+    "SD12_20": '36" lines A (SD2) and B (SD1) also serve Ship Docks 1/2; LSFO parcels can use the 12" LSFO line',
 }
 
 
@@ -447,7 +453,7 @@ def infer_corridor(
 
     if mtype == "RAIL":
         return "RAIL_RC", True
-    if mtype == "TRUCK" or any(w in blob for w in ("VAC TRUCK", "SCAVENGER", "CIRCULAT")):
+    if mtype == "TRUCK" or any(w in blob for w in ("VAC TRUCK", "VACUUM TRUCK", "VAC-TRUCK", "VIA TRUCK", "BY TRUCK", "SCAVENGER", "CIRCULAT")):
         return "NO_LINE", True
     if mtype in ("TANK TRANSFER", "INTERNAL", "BOOK") or (len({1 if _leg_bbl(l) > 0 else -1 for l in legs if _leg_bbl(l) != 0}) == 2 and mtype == "PIPELINE"):
         # 30-1 and 30-2 are a pair on Manifold 5 and move product between them without a spine line (Portal Order 153302).
@@ -577,7 +583,7 @@ def _observed_rate(
     of the same kind, else the two closest in size.
     """
     visits = getattr(ds, "dock_rate_obs", None) or []
-    kind = (topo.DOCKS.get(dock_id or "") or {}).get("kind") or ("ship" if corridor.get("id") == "SD12_SEG" else None)
+    kind = (topo.DOCKS.get(dock_id or "") or {}).get("kind") or ("ship" if corridor.get("id") in ("SD12_SEG", "SD12_20") else None)
     if kind not in ("ship", "barge") or direction not in ("load", "discharge") or gross_bbl <= 0:
         return None
     same_way = [v for v in visits if v.get("kind") == kind and v.get("direction") == direction]
@@ -610,11 +616,14 @@ def _planning_rate(
     direction: str,
     legs: list[dict[str, Any]],
     gross_bbl: float = 0.0,
+    rate_cap_bph: float | None = None,
 ) -> tuple[float, str]:
-    """Rate to plan a pump window with: the lowest of the tank pump rate, the line limit and what the dock log shows."""
+    """Rate to plan a pump window with: the lowest of any vessel/shore cap, tank pump rate, line limit and dock log."""
     if not corridor:
-        return 3500.0, "planning default"
+        return (max(float(rate_cap_bph), 400.0), "vessel / shore rate cap") if rate_cap_bph and rate_cap_bph > 0 else (3500.0, "planning default")
     cands: list[tuple[float, str]] = []
+    if rate_cap_bph and rate_cap_bph > 0:
+        cands.append((float(rate_cap_bph), "vessel / shore rate cap"))
     tank_rates = []
     for leg in legs:
         t = ds.tank_by_id.get(leg["tank_id"])
@@ -655,7 +664,7 @@ def movement_execution(ds, movement: dict[str, Any], today: date | None = None) 
     peers = peer_tanks_in_text(movement, tank_ids) if corridor_id == "SPINE_XFER" else []
     direction = _direction(legs, deals)
     dock_id = (corridor or {}).get("dock_id")
-    if corridor_id == "SD12_SEG":
+    if corridor_id in ("SD12_SEG", "SD12_20"):
         blob = f"{movement.get('transport') or ''} {movement.get('description') or ''} {movement.get('notes') or ''}".upper()
         dock_id = log_dock if log_dock in ("SD1", "SD2") else ("SD2" if "SHIP DOCK 2" in blob or re.search(r"\bSD\s*2\b", blob) else
                                                               "SD1" if "SHIP DOCK 1" in blob or re.search(r"\bSD\s*1\b", blob) else None)
@@ -713,7 +722,8 @@ def movement_execution(ds, movement: dict[str, Any], today: date | None = None) 
         turnaround_h = 0.0
 
     # Forward estimate for the schedule and for movements still in progress
-    est_rate, rate_basis = _planning_rate(ds, corridor, dock_id, direction, legs, gross_bbl)
+    vessel_rate_cap = movement.get("vessel_rate_cap_bph")
+    est_rate, rate_basis = _planning_rate(ds, corridor, dock_id, direction, legs, gross_bbl, rate_cap_bph=vessel_rate_cap)
     est_pump_h = round(max(2.0, gross_bbl / est_rate) if gross_bbl > 0 else 4.0, 1)
     verify_h = float(corridor["verify_hours_default"]) if corridor else 1.5
     strip_nominal_h = float(corridor["strip_hours_default"]) if corridor else 3.0
@@ -772,6 +782,13 @@ def movement_execution(ds, movement: dict[str, Any], today: date | None = None) 
         topo.route_description(corridor_id, tank_ids, dock_id, direction != "discharge", peers, out_ids, in_ids)
         if corridor else None
     )
+    if route and corridor_id == "NO_LINE":
+        blob_u = " ".join(str(movement.get(k) or "") for k in ("description", "transport", "notes")).upper()
+        if (movement.get("movement_type") or "").upper() == "TRUCK" or any(
+            w in blob_u for w in ("VAC TRUCK", "VACUUM TRUCK", "VAC-TRUCK", "VIA TRUCK", "BY TRUCK")
+        ):
+            t_lbl = " + ".join(tank_ids)
+            route = {**route, "text": f"{t_lbl} · Vac truck (no pipe)" if t_lbl else "Vac truck (no pipe)"}
     fmt = "%Y-%m-%dT%H:%M"
 
     return {
@@ -789,6 +806,7 @@ def movement_execution(ds, movement: dict[str, Any], today: date | None = None) 
         "route_bridges": route["bridges"] if route else [],
         "linefill_bbl": topo.route_linefill(corridor_id, tank_ids, peers) if corridor else None,
         "gross_bbl": round(gross_bbl, 1),
+        "vessel_rate_cap_bph": float(vessel_rate_cap) if vessel_rate_cap else None,
         "est_rate_bbl_hr": round(est_rate, 0),
         "rate_basis": rate_basis,
         "notice_lag_hours": notice_lag_h,
@@ -952,13 +970,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                     "title": f"Predecessor {pred['move_code']} overlap ({lag_h:g}h)",
                     "detail": msg,
                 })
-                if is_open:
-                    board_warns[mid].append({
-                        "code": "bostco_lockout",
-                        "severity": "danger" if lag_h >= 4 else "warning",
-                        "title": f"Predecessor {pred['move_code']} overlap ({lag_h:g}h)",
-                        "detail": msg,
-                    })
 
         # 2. BOSTCO-specific Piping, Berth, Rail & Working-Ullage Guardrails
         if is_bostco and in_horizon:
@@ -967,6 +978,7 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
 
             # 2a. Tank Net Working Capacity (IFR / <10 API) + Shoreline Strip Buffer
             # domain.analyze() already flags > gross_safe_fill; here we catch > net_safe_fill (WEB 280/281 stop risk)
+            headroom_issues: list[tuple[str, str, float]] = []
             if proj and move_day >= proj.start:
                 for leg in ds.legs.get(mid, []):
                     vol = _leg_bbl(leg)
@@ -978,11 +990,15 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                     after_bal = proj.after.get((mid, leg["tank_id"]), proj.balance(move_day, leg["tank_id"]))
                     strip_buf = 0.5 * float(ex.get("linefill_bbl") or 0.0)
                     peak_bal = after_bal + strip_buf
-                    if after_bal <= tank["gross_safe_fill"] and peak_bal > tank["net_safe_fill"]:
+                    if after_bal > tank["gross_safe_fill"]:
+                        headroom_issues.append((tank["id"], "danger", round(after_bal - tank["gross_safe_fill"])))
+                    elif peak_bal > tank["net_safe_fill"]:
                         over_net = round(peak_bal - tank["net_safe_fill"])
+                        headroom_issues.append((tank["id"], "warn", over_net))
                         msg = (
                             f"Tank {tank['id']} reaches ~{peak_bal:,.0f} bbl (after move {after_bal:,.0f} + {strip_buf:,.0f} bbl strip buffer), "
-                            f"{over_net:,.0f} bbl above net working fill ({tank['net_safe_fill']:,.0f} bbl) — mid-discharge tank-full stop risk"
+                            f"{over_net:,.0f} bbl above net working fill ({tank['net_safe_fill']:,.0f} bbl) — mid-discharge tank-full stop risk. "
+                            f"Space in another tank does not authorize switching without a revised T4 nomination."
                         )
                         lockout_items.append({
                             "rule": "WORKING_ULLAGE_NET",
@@ -990,13 +1006,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                             "title": f"Tank {tank['id']} net working fill risk (+{over_net:,.0f} bbl)",
                             "detail": msg,
                         })
-                        if is_open and after_bal > tank["net_safe_fill"]:
-                            board_warns[mid].append({
-                                "code": "bostco_lockout",
-                                "severity": "warning",
-                                "title": f"{tank['id']} over net working fill (+{round(after_bal - tank['net_safe_fill']):,.0f} bbl)",
-                                "detail": msg,
-                            })
 
             # 2b. Same pipe, same dock, shared pumps and tank settling against concurrent BOSTCO movements
             my_legs = ds.legs.get(mid, [])
@@ -1104,8 +1113,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                         )
                         title = f"Tank {tank_txt} not settled after {other['move_code']} ({early_h:g}h early)"
                         lockout_items.append({"rule": "TANK_SETTLING", "severity": "warning", "title": title, "detail": msg})
-                        if emit_board_overlap:
-                            board_warns[mid].append({"code": "bostco_lockout", "severity": "warning", "title": title, "detail": msg})
 
             # One flag per movement for a busy pipe, however many of ours are ahead of it on that pipe.
             if line_busy_with:
@@ -1123,8 +1130,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                 more = f" +{len(codes) - 1} more" if len(codes) > 1 else ""
                 title = f"{cor['line_name']} busy with {codes[0]}{more} (free in {wait_h:g}h)"
                 lockout_items.append({"rule": "LINE_BUSY", "severity": "warning", "title": title, "detail": msg})
-                if line_busy_board:
-                    board_warns[mid].append({"code": "bostco_lockout", "severity": "warning", "title": title, "detail": msg})
 
             # A second ship on the same line is already flagged as a busy line; say "dock full" only when that is news.
             dock_full = (
@@ -1143,8 +1148,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                 )
                 title = f"{dock['name']} full on arrival ({len(dock_peers)} alongside)"
                 lockout_items.append({"rule": "DOCK_FULL", "severity": "warning", "title": title, "detail": msg})
-                if is_open and has_explicit_timing:
-                    board_warns[mid].append({"code": "bostco_lockout", "severity": "warning", "title": title, "detail": msg})
 
             # 2c. High-sulphur product on an LSFO-only line
             if cor and cor.get("service") == "LSFO":
@@ -1161,6 +1164,22 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                     lockout_items.append({"rule": "LSFO_LINE_SEGREGATION", "severity": "warning", "title": title, "detail": msg})
                     if is_open:
                         board_warns[mid].append({"code": "bostco_lockout", "severity": "warning", "title": title, "detail": msg})
+
+            # 2c2. 20" VGO / Fuel Oil ship line serves Area 1 only (Manifolds M3-M1)
+            if cid == "SD12_20":
+                west_tanks = sorted(
+                    t for t in my_tanks
+                    if topo.area_of(t) is not None and topo.area_of(t) != 1
+                )
+                if west_tanks:
+                    msg = (
+                        f'The 20" VGO / Fuel Oil ship line starts at Manifold 3 (Area 1 island) and cannot reach '
+                        f'tank {", ".join(west_tanks)} west of M3. Use a 36" ship line (SD1B/SD2A) or the 12" LSFO line instead.'
+                    )
+                    title = f'20" ship line cannot reach tank {", ".join(west_tanks)} (west of M3)'
+                    lockout_items.append({"rule": "SD12_20_AREA1", "severity": "danger", "title": title, "detail": msg})
+                    if is_open:
+                        board_warns[mid].append({"code": "bostco_lockout", "severity": "danger", "title": title, "detail": msg})
 
             # 2d. Planned strip waits for a stripper behind another of our movements
             if ex.get("strip_wait_hours", 0.0) >= 0.5 and not ex["strip_is_actual"]:
@@ -1221,13 +1240,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                         "title": "Weekend rail blackout (TSA Sch. A-1 §1.3)",
                         "detail": msg,
                     })
-                    if is_open and has_explicit_timing:
-                        board_warns[mid].append({
-                            "code": "bostco_lockout",
-                            "severity": "warning",
-                            "title": "Weekend rail blackout (Mon-Fri only)",
-                            "detail": msg,
-                        })
                 if (ex.get("rail_storage_usd") or 0.0) > 0:
                     msg = (
                         f"Rail dwell {ex['rail_dwell_days']:g}d exceeds 3-day free window across ~{ex['rail_cars_est']} cars: "
@@ -1248,8 +1260,20 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                             "detail": msg,
                         })
 
-            # 2g. Ship too long, too wide or too short for the dock it is planned on
-            gate_items, fit_problem = pre_arrival_gates(ds, m, ex, h2s)
+            # 2g. Ship too long, too wide or too short for the dock it is planned on, plus pre-arrival gates
+            rail_busy_tanks: list[tuple[str, str]] = []
+            if (m.get("movement_type") or "").upper() == "RAIL" and my_in:
+                for oid in bostco_active_ids:
+                    if oid == mid:
+                        continue
+                    oex = exec_by_id[oid]
+                    o_tanks = {l["tank_id"] for l in ds.legs.get(oid, []) if l.get("tank_id")}
+                    shared_t = sorted(my_in & o_tanks)
+                    if shared_t and _overlaps(ex["_start_dt"], ex["_strip_end_dt"], oex["_start_dt"], oex.get("_tank_ready_dt") or oex["_strip_end_dt"]) >= 1.0:
+                        rail_busy_tanks.append((shared_t[0], ds.movements[oid]["move_code"]))
+            gate_items, fit_problem = pre_arrival_gates(
+                ds, m, ex, h2s, today=today, headroom_issues=headroom_issues, rail_busy_tanks=rail_busy_tanks,
+            )
             if fit_problem:
                 lockout_items.append({"rule": "VESSEL_FIT", "severity": "danger", "title": fit_problem[0], "detail": fit_problem[1]})
                 if is_open:
@@ -1324,13 +1348,6 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                     "title": f"Terminal response lag {nlag:g}h ({nlag / 24.0:.1f}d)",
                     "detail": msg,
                 })
-                if is_open and in_horizon:
-                    board_warns[mid].append({
-                        "code": "bostco_tsa",
-                        "severity": "warning",
-                        "title": f"Terminal response lag {nlag:g}h (TSA Sec. 1.3)",
-                        "detail": msg,
-                    })
             elif (
                 is_open
                 and m.get("nominated_at")
@@ -1389,8 +1406,12 @@ def pre_arrival_gates(
     movement: dict[str, Any],
     ex: dict[str, Any],
     h2s: dict[str, Any],
+    *,
+    today: date | None = None,
+    headroom_issues: list[tuple[str, str, float]] | None = None,
+    rail_busy_tanks: list[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
-    """What BOSTCO needs before it will call a barge in, berth a ship or unload railcars (BOSTCO 101 deck).
+    """What BOSTCO needs before it will call a barge in, berth a ship or unload railcars (BOSTCO 101 + ops records).
 
     Returns (gates, fit_problem). Each gate is {key, label, status, detail} with status ok / todo / warn / danger.
     `fit_problem` is (title, detail) when a ship's entered dimensions do not fit the dock it is planned on.
@@ -1415,7 +1436,7 @@ def pre_arrival_gates(
     else:
         gates.append({
             "key": "order", "label": "Order", "status": "todo",
-            "detail": "No T4 or BOSTCO order number on this movement yet. Orders are worked first come, first served.",
+            "detail": "No T4 or BOSTCO order number on this movement yet. Vessel vetting does not substitute for a customer T4 nomination.",
         })
 
     # Inbound marine and rail need a COA with vapour-phase H2S (ASTM D5705).
@@ -1424,7 +1445,7 @@ def pre_arrival_gates(
         if vap is None:
             gates.append({
                 "key": "h2s", "label": "COA H2S", "status": "todo",
-                "detail": "Inbound cargo needs a COA showing vapour-phase H2S (ASTM D5705) before BOSTCO will take it.",
+                "detail": "Inbound cargo needs a COA showing compartment-level vapour-phase H2S (ASTM D5705) across all discharging compartments before BOSTCO will take it.",
             })
         elif vap > 100.0:
             gates.append({
@@ -1437,7 +1458,24 @@ def pre_arrival_gates(
                 "detail": "11-100 ppmv: needs an approved scavenger, EHS written pre-approval (ideally 24 h ahead) and SCBA.",
             })
         else:
-            gates.append({"key": "h2s", "label": f"H2S {vap:g} ppm", "status": "ok", "detail": "10 ppmv or less: accepted as is."})
+            gates.append({
+                "key": "h2s", "label": f"H2S {vap:g} ppm", "status": "ok",
+                "detail": "10 ppmv or less: compliant under TSA. Include compartment-level D5705 for all discharging compartments (BOSTCO has held low-composite cargos asking for compartment figures).",
+            })
+
+    # Receiving-tank headroom check (WEB 280/281 topped off 200-3 & 100-16 -> 11h 40m suspension)
+    if headroom_issues:
+        worst_sev = "danger" if any(s == "danger" for _, s, _ in headroom_issues) else "warn"
+        t_list = ", ".join(f"{tid} (+{over:,.0f} bbl)" for tid, _, over in headroom_issues)
+        gates.append({
+            "key": "headroom",
+            "label": "Tank headroom",
+            "status": worst_sev,
+            "detail": (
+                f"Projected fill exceeds safe working space on {t_list}. "
+                f"Available space in another tank does not authorize switching without a revised T4 nomination."
+            ),
+        })
 
     fit_problem: tuple[str, str] | None = None
     if mtype == "BARGE":
@@ -1458,10 +1496,11 @@ def pre_arrival_gates(
         loa = movement.get("vessel_loa_ft")
         beam = movement.get("vessel_beam_ft")
         limits_txt = " / ".join(f"{d['short']} {d['max_loa_ft']:g}' x {d['max_beam_ft']:g}'" for d in docks)
+        cofr_note = " Confirm valid U.S. COFR and written hose/reducer pre-approval if manifold height is below 22' (or 8\" hose reducer needed)."
         if not loa or not beam:
             gates.append({
                 "key": "fit", "label": "Ship fit", "status": "todo",
-                "detail": f"Enter length and beam to check against the current dock limits ({limits_txt}, minimum length 460').",
+                "detail": f"Enter length and beam to check against the current dock limits ({limits_txt}, minimum length 460').{cofr_note}",
             })
         else:
             loa, beam = float(loa), float(beam)
@@ -1469,7 +1508,7 @@ def pre_arrival_gates(
             if fits:
                 gates.append({
                     "key": "fit", "label": "Ship fit", "status": "ok",
-                    "detail": f"{loa:g}' x {beam:g}' fits {' and '.join(d['name'] for d in fits)} ({limits_txt}).",
+                    "detail": f"{loa:g}' x {beam:g}' fits {' and '.join(d['name'] for d in fits)} ({limits_txt}).{cofr_note}",
                 })
             else:
                 where = docks[0]["name"] if len(docks) == 1 else "either ship dock"
@@ -1490,9 +1529,35 @@ def pre_arrival_gates(
             "status": "ok" if cars <= topo.RAIL_MAX_CARS else "warn",
             "detail": (
                 f"About {cars} cars against {topo.RAIL_SPOTS} working spots. Union Pacific spots cars once a day, Mon-Fri "
-                f"around 5 pm, so this takes {spots} spotting{'s' if spots != 1 else ''}. Unload only."
+                f"around 5 pm, so this takes {spots} spotting{'s' if spots != 1 else ''}. Unload only; cars present on site "
+                f"still require a matching T4 order, open tank headroom, and an available rail line."
             ),
         })
+        if rail_busy_tanks:
+            busy_txt = ", ".join(f"{t} ({mc})" for t, mc in rail_busy_tanks[:3])
+            gates.append({
+                "key": "rail_tank",
+                "label": "Tank active",
+                "status": "warn",
+                "detail": f"Receiving tank is active or settling on {busy_txt}. Cars on site cannot unload until the tank and rail line are free.",
+            })
+
+    # 24-hour pre-arrival paperwork cutoff (BOSTCO bypass risk when docs are missing <24h before expected berthing)
+    if mtype in ("BARGE", "VESSEL") and today and not movement.get("berthed_at"):
+        missing_docs = [g["label"] for g in gates if g["key"] in ("order", "h2s", "fit") and g["status"] == "todo"]
+        start_dt = ex.get("_start_dt")
+        if missing_docs and start_dt:
+            hours_away = (start_dt - datetime.combine(today, time(8, 0))).total_seconds() / 3600.0
+            if -12.0 <= hours_away <= 24.0:
+                gates.append({
+                    "key": "cutoff_24h",
+                    "label": "24h docs cutoff",
+                    "status": "warn",
+                    "detail": (
+                        f"Missing {', '.join(missing_docs)} within 24 h of expected berthing. "
+                        f"BOSTCO can bypass a vessel if pre-arrival paperwork (T4 nomination, COFR, COA H2S, vetting) is incomplete."
+                    ),
+                })
     return gates, fit_problem
 
 
@@ -1543,8 +1608,25 @@ def _csv_float(value: Any) -> float | None:
         return None
 
 
-def _corridor_matches_mtype(corridor_id: str, movement_type: str) -> bool:
+def _corridor_matches_mtype(
+    corridor_id: str,
+    movement_type: str,
+    *,
+    dock_id: str | None = None,
+    is_jumpered: bool = False,
+    is_dock_line_transfer: bool = False,
+) -> bool:
     mtype = (movement_type or "").upper()
+    if is_dock_line_transfer:
+        return mtype in ("TANK TRANSFER", "INTERNAL", "BOOK", "PIPELINE")
+    if dock_id:
+        d = dock_id.upper()
+        if d.startswith("SD"):
+            return mtype == "VESSEL"
+        if d.startswith("BD"):
+            return mtype == "BARGE"
+        if d == "RAIL":
+            return mtype == "RAIL"
     if corridor_id.startswith("BD"):
         return mtype == "BARGE"
     if corridor_id.startswith("SD"):
@@ -1554,7 +1636,7 @@ def _corridor_matches_mtype(corridor_id: str, movement_type: str) -> bool:
     if corridor_id == "SPINE_XFER":
         return mtype in ("TANK TRANSFER", "INTERNAL", "BOOK", "PIPELINE")
     if corridor_id == "NO_LINE":
-        return mtype in ("TRUCK", "INTERNAL", "BARGE", "VESSEL", "RAIL")
+        return mtype in ("TRUCK", "INTERNAL", "TANK TRANSFER", "BARGE", "VESSEL", "RAIL")
     return True
 
 
@@ -1565,6 +1647,9 @@ def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list
         return []
     close_day = close_dt.date()
     corridor_id = order_row["corridor_id"]
+    dock_id = order_row.get("dock_id")
+    is_jumpered = bool(order_row.get("is_jumpered"))
+    is_dock_line_transfer = bool(order_row.get("is_dock_line_transfer"))
     containers = {c.strip() for c in (order_row.get("containers") or "").split(",") if c.strip()}
     order_nbr = int(order_row["order_nbr"])
 
@@ -1589,7 +1674,13 @@ def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list
         day_delta = (close_day - (ref_dt.date() if ref_dt else m_day)).days
         if day_delta < -2 or day_delta > 6:
             continue
-        if not _corridor_matches_mtype(corridor_id, m.get("movement_type") or ""):
+        if not _corridor_matches_mtype(
+            corridor_id,
+            m.get("movement_type") or "",
+            dock_id=dock_id,
+            is_jumpered=is_jumpered,
+            is_dock_line_transfer=is_dock_line_transfer,
+        ):
             continue
 
         score = 50.0 - abs(day_delta) * 7.5
@@ -1622,6 +1713,16 @@ def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list
         if ex_cid == corridor_id:
             score += 12.0
             reasons.append(f"corridor {corridor_id}")
+        elif is_jumpered and dock_id and topo.line_serves_dock(ex_cid, dock_id):
+            score += 12.0
+            reasons.append(f"jumpered {corridor_id} -> {dock_id}")
+        elif is_dock_line_transfer and ex_cid == "SPINE_XFER":
+            score += 10.0
+            reasons.append(f"dock-line transfer via {corridor_id}")
+        elif dock_id and dock_id.startswith("BD") and ex_cid and ex_cid.startswith("BD"):
+            if (dock_id == "BD2/3" and ex_cid.startswith(("BD2", "BD3"))) or topo.line_serves_dock(ex_cid, dock_id):
+                score += 10.0
+                reasons.append(f"dock {dock_id}")
 
         if score >= 25.0:
             scored.append((score, {
@@ -1715,14 +1816,14 @@ def import_line_segment_csv(
                 (r.get("UOM") or "BBL").strip(),
                 (r.get("Container") or "").strip(),
                 (r.get("Product") or "FUEL OIL").strip(),
-                (r.get("Alternative Product") or "").strip(),
+                (r.get("ALT Product") or r.get("Alternative Product") or "").strip(),
                 (r.get("Before Status") or "").strip(),
                 (r.get("After Status") or "").strip(),
                 term_nbr,
                 onbr,
                 dtl,
                 seq,
-                (r.get("Order") or f"{onbr}-{seq}").strip(),
+                (r.get("Order #") or r.get("Order") or f"{onbr}-{seq}").strip(),
                 (r.get("Tracked?") or "Y").strip(),
                 (r.get("Gauge Link") or "").strip(),
                 order_corridor.get(onbr, "SPINE_XFER"),
@@ -1785,19 +1886,30 @@ def link_portal_order(conn, order_nbr: int, movement_id: int | None, fill_milest
         (movement_id, order_nbr),
     )
     if movement_id is not None:
-        ev = conn.execute(
-            "SELECT event_iso, corridor_id FROM bostco_line_events WHERE order_nbr = ? ORDER BY id LIMIT 1",
+        evs = conn.execute(
+            "SELECT event_iso, corridor_id, line_segment, volume_bbl FROM bostco_line_events WHERE order_nbr = ? ORDER BY id",
             (order_nbr,),
-        ).fetchone()
-        if ev:
+        ).fetchall()
+        if evs:
+            ev = evs[0]
+            routing = topo.classify_order_routing(
+                [e["line_segment"] or "" for e in evs],
+                [float(e["volume_bbl"]) if e["volume_bbl"] is not None else None for e in evs],
+            )
             row = conn.execute(
                 "SELECT corridor_id, line_cleared_at, bostco_order_nbr FROM movements WHERE id = ?",
                 (movement_id,),
             ).fetchone()
             if row:
                 updates: dict[str, Any] = {"bostco_order_nbr": order_nbr}
-                if not row["corridor_id"] and ev["corridor_id"] in CORRIDOR_BY_ID:
-                    updates["corridor_id"] = ev["corridor_id"]
+                cid = routing["corridor_id"] or ev["corridor_id"]
+                cross_dock_or_xfer = (
+                    routing["is_jumpered"]
+                    or routing["is_dock_line_transfer"]
+                    or (cid == "SD12_SEG" and (routing.get("dock_id") or "").startswith("BD"))
+                )
+                if not row["corridor_id"] and not cross_dock_or_xfer and cid in CORRIDOR_BY_ID:
+                    updates["corridor_id"] = cid
                 if fill_milestones and not row["line_cleared_at"]:
                     updates["line_cleared_at"] = ev["event_iso"]
                 cols = ", ".join(f"{k} = ?" for k in updates)
@@ -1819,7 +1931,9 @@ def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
                    ROUND(SUM(volume_bbl), 1) AS total_linefill_bbl,
                    GROUP_CONCAT(line_segment, ' -> ') AS route_chain,
                    GROUP_CONCAT(DISTINCT CASE WHEN container != '' THEN container END) AS containers,
-                   MIN(before_status) || ' -> ' || MAX(after_status) AS status_transition,
+                   COALESCE(MIN(CASE WHEN UPPER(TRIM(line_segment)) != 'NO LINE' THEN before_status END), MIN(before_status))
+                     || ' -> ' ||
+                   COALESCE(MAX(CASE WHEN UPPER(TRIM(line_segment)) != 'NO LINE' THEN after_status END), MAX(after_status)) AS status_transition,
                    MAX(tracked) AS tracked,
                    MAX(movement_id) AS movement_id
                FROM bostco_line_events
@@ -1827,6 +1941,15 @@ def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
                ORDER BY closeout_iso ASC, order_nbr ASC"""
         ).fetchall()
     ]
+
+    seg_rows_by_order: dict[int, tuple[list[str], list[float | None]]] = {}
+    for ev in conn.execute(
+        "SELECT order_nbr, line_segment, volume_bbl FROM bostco_line_events ORDER BY order_nbr, id"
+    ).fetchall():
+        onbr = int(ev["order_nbr"])
+        segs, vols = seg_rows_by_order.setdefault(onbr, ([], []))
+        segs.append(ev["line_segment"] or "")
+        vols.append(float(ev["volume_bbl"]) if ev["volume_bbl"] is not None else None)
 
     prev_dt: datetime | None = None
     max_order_seen = 0
@@ -1842,6 +1965,23 @@ def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
         r["jumped_by_orders"] = (max_order_seen - onbr) if r["out_of_sequence"] else 0
         if onbr > max_order_seen:
             max_order_seen = onbr
+
+        segs, vols = seg_rows_by_order.get(onbr, ([], []))
+        routing = topo.classify_order_routing(segs, vols) if segs else {
+            "corridor_id": r["corridor_id"],
+            "dock_id": None,
+            "has_cg_valve": False,
+            "is_jumpered": False,
+            "is_dock_line_transfer": False,
+            "note": "",
+        }
+        if segs and routing["corridor_id"]:
+            r["corridor_id"] = routing["corridor_id"]
+        r["dock_id"] = routing["dock_id"]
+        r["has_cg_valve"] = routing["has_cg_valve"]
+        r["is_jumpered"] = routing["is_jumpered"]
+        r["is_dock_line_transfer"] = routing["is_dock_line_transfer"]
+        r["routing_note"] = routing["note"]
 
         cor = CORRIDOR_BY_ID.get(r["corridor_id"])
         r["corridor_name"] = cor["short_name"] if cor else r["corridor_id"]

@@ -280,6 +280,7 @@ FIELDS = {
         "bostco_order_nbr": ("int", None, True),
         "vessel_loa_ft": ("float", None, True),
         "vessel_beam_ft": ("float", None, True),
+        "vessel_rate_cap_bph": ("float", None, True),
         "sort_order": ("int", None, False),
     },
     "deal_legs": {
@@ -465,6 +466,7 @@ FIELD_LABELS = {
     "pause_reason": "the pause reason", "backload_first": "the backload flag",
     "multi_grade": "the multi-grade flag", "bostco_order_nbr": "the BOSTCO portal order #",
     "vessel_loa_ft": "the ship's length overall", "vessel_beam_ft": "the ship's beam",
+    "vessel_rate_cap_bph": "the vessel or terminal pumping rate cap",
 }
 
 
@@ -817,6 +819,17 @@ def board():
             for n in coa.split_transport_names(m["transport"])
         ),
     }, key=str.lower)
+    terminal_alerts_count = 0
+    for m in ds.movements.values():
+        if m.get("stage") in ("Gauged", "Actualized"):
+            continue
+        mday = domain.parse_date(m["move_date"])
+        if mday < t - timedelta(days=3):
+            continue
+        bc = getattr(ds, "bostco_checks", {}).get(m["id"], {})
+        terminal_alerts_count += len(bc.get("lockouts", [])) + sum(
+            1 for x in bc.get("tsa", []) if x.get("severity") != "ok"
+        )
     return {
         "today": t.isoformat(),
         "movements": [domain.movement_summary(ds, m, warnings.get(m["id"], [])) for m in ds.movements.values()],
@@ -824,6 +837,7 @@ def board():
         "eod": eod,
         "unassigned_docs": len(ds.unassigned_docs),
         "potential_blends_count": pot_blends_count,
+        "terminal_alerts_count": terminal_alerts_count,
         "counterparties": counterparties,
         "unit_names": unit_names,
         "term_stems": sorted({
@@ -4912,7 +4926,7 @@ def _extract_movement_doc_milestones(conn, movement_id: int, ds) -> dict:
         else:
             ms = intake.extract_milestones(msg, tank_ids)
             for k, v in ms.items():
-                if v is not None and (k not in merged or k in ("completed_at", "line_cleared_at")):
+                if v is not None and (k not in merged or k in ("completed_at", "departed_at", "line_cleared_at")):
                     merged[k] = v
     updates = {
         k: v for k, v in merged.items()
@@ -5260,6 +5274,7 @@ def terminal_overview(month: str | None = None, horizon_days: int = 21, past_day
                 "gates": chk.get("gates") or [],
                 "vessel_loa_ft": m.get("vessel_loa_ft"),
                 "vessel_beam_ft": m.get("vessel_beam_ft"),
+                "vessel_rate_cap_bph": m.get("vessel_rate_cap_bph"),
             })
         if m_day >= t - timedelta(days=3) and m["stage"] not in ("Gauged", "Actualized"):
             for lk in chk.get("lockouts") or []:

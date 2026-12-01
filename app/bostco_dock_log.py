@@ -927,7 +927,12 @@ def ensure_dock_log_table(conn: sqlite3.Connection) -> None:
     ).fetchone()
     if has_movements:
         mv_cols = {r[1] for r in conn.execute("PRAGMA table_info(movements)").fetchall()}
-        for col, kind in (("departed_at", "TEXT"), ("vessel_loa_ft", "REAL"), ("vessel_beam_ft", "REAL")):
+        for col, kind in (
+            ("departed_at", "TEXT"),
+            ("vessel_loa_ft", "REAL"),
+            ("vessel_beam_ft", "REAL"),
+            ("vessel_rate_cap_bph", "REAL"),
+        ):
             if col not in mv_cols:
                 conn.execute(f"ALTER TABLE movements ADD COLUMN {col} {kind}")
 

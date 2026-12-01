@@ -10,7 +10,7 @@ import { initProjection, showProjection, projectionKey } from './projection.js';
 import { initTodo, showTodo } from './todo.js';
 import { initTerms, showTerms, focusTerm } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker } from './coas.js';
-import { initAdjust, applyToAdjust } from './adjust.js';
+import { initAdjust, openAdjustModal } from './adjust.js';
 import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout, exportCharybdisXlsx } from './charybdis.js';
 import {
   initTerminal, showTerminal, openOrRouteTerminal, isTerminalPopout,
@@ -19,7 +19,7 @@ import {
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust', 'charybdis', 'terminal'];
+const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'charybdis', 'terminal'];
 
 function setView(view) {
   state.view = view;
@@ -194,15 +194,15 @@ function onKey(e) {
   if (state.view === 'board' && !onButton && boardKey(e)) { e.preventDefault(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
+  if (e.key === 'c' || e.key === 'C') { e.preventDefault(); openAdjustModal(); return; }
   if (isCharybdisPopout() || isTerminalPopout()) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('todo');
   if (e.key === '4') return setView('terms');
   if (e.key === '5') return setView('coas');
-  if (e.key === '6') return setView('adjust');
-  if (e.key === '7') return setView('charybdis');
-  if (e.key === '8') return setView('terminal');
+  if (e.key === '6') return setView('charybdis');
+  if (e.key === '7') return setView('terminal');
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
     if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
@@ -252,8 +252,7 @@ async function boot() {
   onBus('open-adjust-main', (payload) => {
     if (!popout && payload) {
       window.focus();
-      setView('adjust');
-      applyToAdjust(payload);
+      openAdjustModal(payload);
     }
   });
 
@@ -262,6 +261,7 @@ async function boot() {
     if (b) setView(b.dataset.view);
   });
   document.getElementById('btn-new').onclick = (e) => { e.currentTarget.blur(); newRow(); };
+  document.getElementById('btn-calc').onclick = (e) => { e.currentTarget.blur(); openAdjustModal(); };
   document.getElementById('btn-backup').onclick = backupNow;
   document.getElementById('btn-export').onclick = exportNow;
   document.getElementById('btn-settings').onclick = () => settingsModal().catch((e) => toast(e.message, { kind: 'error' }));
@@ -284,7 +284,7 @@ async function boot() {
   });
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
   document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
-  document.addEventListener('open-adjust', (e) => { setView('adjust'); applyToAdjust(e.detail); });
+  document.addEventListener('open-adjust', (e) => openAdjustModal(e.detail));
   document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });
   document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, setView));
   document.addEventListener('open-terminal', (e) => openOrRouteTerminal(e.detail, setView));
@@ -296,14 +296,14 @@ async function boot() {
   on('board', (b) => {
     const c = document.getElementById('unassigned-count');
     c.textContent = b.unassigned_docs ? String(b.unassigned_docs) : '';
-    const bc = document.getElementById('charybdis-count');
-    if (bc) bc.textContent = b.potential_blends_count ? String(b.potential_blends_count) : '';
     const tc = document.getElementById('terminal-alert-count');
     if (tc) {
-      const alertCnt = (b.movements || []).reduce(
-        (n, m) => n + (m.warnings || []).filter((w) => w.code === 'bostco_lockout' || w.code === 'bostco_tsa').length,
-        0,
-      );
+      const alertCnt = typeof b.terminal_alerts_count === 'number'
+        ? b.terminal_alerts_count
+        : (b.movements || []).reduce(
+            (n, m) => n + (m.warnings || []).filter((w) => w.code === 'bostco_lockout' || w.code === 'bostco_tsa').length,
+            0,
+          );
       tc.textContent = alertCnt ? String(alertCnt) : '';
     }
     refreshBackup();
@@ -319,6 +319,7 @@ async function boot() {
   const deep = location.hash.slice(1);
   if (chyPop) setView('charybdis');
   else if (termPop) setView('terminal');
+  else if (deep === 'adjust') openAdjustModal();
   else if (VIEWS.includes(deep)) setView(deep);
   else if (/^m\d+$/.test(deep)) { const id = Number(deep.slice(1)); showOnBoard(id); openDrawer(id); }
   else if (/^read\d+$/.test(deep)) readDocument(Number(deep.slice(4)));

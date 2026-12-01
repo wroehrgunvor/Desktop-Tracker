@@ -27,16 +27,18 @@ operator can work in it from their own PC.
 The first run of `run_tracker.bat` creates `.venv` and installs the packages. If the project folder moves, run
 `.venv\Scripts\python.exe make_shortcut.py` to remake the shortcuts.
 
-### The six views
+### The seven views (plus Calculator)
 
 | View | Key | What it is for |
 |---|---|---|
 | **Operations Board** | `1` | The schedule: one row per movement, grouped by day, with a column per tank and the closing balance of each day. |
 | **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
-| **To Do** | `3` | Every open action in the order it is needed, a summary of the month's active term contracts, and documents not yet linked to a movement. |
+| **To Do** | `3` | Every open action in the order it is needed, plus documents not yet linked to a movement. |
 | **Term Contracts** | `4` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
 | **COAs** | `5` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
-| **Adjustments** | `6` | A calculator: convert units by API gravity, and work out an API or a viscosity price adjustment. Nothing typed there is saved. |
+| **Charybdis** | `6` | Blending workbench: Refutas/ASTM D7152 viscosity and OMS flash/pour models, 2-component sweeps, LP recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
+| **Terminal** | `7` | BOSTCO physical **Site map** and **Pipe lanes** schematic, berth/line schedule, pre-arrival readiness gates, cross-terminal Delay Ledger, and Kinder Morgan Portal & Dock Log reconciliation (can also pop out to its own window). |
+| **Calculator** *(top bar)* | `C` | Pop-over scratchpad over any view or open movement: convert units by API gravity, density ↔ API, and work out API or viscosity price sliders. Nothing typed there is saved. |
 
 ### Editing the schedule
 
@@ -218,15 +220,24 @@ The **Term Contracts** tab (`4`) manages term purchases and sales by **Counterpa
 
 ### Emails and PDFs
 
-Save the email from Outlook (drag it to the desktop) or take the PDF itself, then drop it on the board or use
+Save the email from Outlook (drag it to the desktop) or take the PDF/CSV itself, then drop it on the board or use
 **Read email / PDF…**. HELM shows what it read and what it would change. Nothing changes until you confirm.
 
 | Document | What it offers |
 |---|---|
 | Deal recap | A pre-filled New Deal movement, or the differences from the one already scheduled |
-| T4 nomination | The T4 #, tank legs and inspector, and the move to Nominated |
-| Inspector update / final report | Moving the movement to the day the transfer finished |
-| Final report PDF (NMK, AmSpec, Camin) | The gauged barrels for each tank as the actuals, and the move to In Progress |
+| T4 nomination (`T4 Nom` & `T4 Major Version Change Nom`) | The T4 #, planned tank legs, inspector, nomination timestamp, and the move to Nominated |
+| Inspector update / final report (NMK, AmSpec, Camin) | Operation dates, sub-day milestones, gauged shore-tank GSV actuals (moving to In Progress), quoted rate caps, and cited shorelines/delays |
+| BOSTCO Line Segment CSV | Idempotent import of Kinder Morgan SCADA line-segment transitions into the **Terminal → Portal & Dock Log** reconciler |
+
+- **Transport4 safeguards** — guards against `Re:` reply-thread emails (so follow-up chatter does not masquerade as a
+  fresh Transport4 notice), extracts third-party tank numbers on cross-customer transfers, and detects vac-truck / PTO
+  nominations (assigning `NO_LINE` so no BOSTCO pipeline is occupied).
+- **Inspector report extraction** — separates vessel release/departure (`departed_at`) from shore line strip / tank
+  closeout (`line_cleared_at`), pulls quoted vessel/shore rate caps (`vessel_rate_cap_bph`), reads named shorelines
+  (flagging BOSTCO 101 discrepancies such as a 12" VGO citation against BOSTCO's 20" VGO line), tags noted delay
+  categories (weather, berth wait, tank-switch/storage stops), and warns on subject-vs-body reporting-month mismatches
+  before anything is applied.
 
 A scanned PDF has no text and cannot be read. Every file is also filed against its movement, so it can be opened from
 the panel later.
@@ -266,9 +277,9 @@ The **COAs** tab (`5`) has two views switched at the top, plus a **Not yet filed
     summary cards; send any row's API/SG/viscosity and parcel volume straight to **Adjustments** (`Adjust →`); or click
     **⬇ Export Quality Sheet (.xlsx)** for an unlocked, chronological analyst workbook ready for charting and pivot tables.
 
-### Adjustments
+### Calculator (`C`)
 
-Three calculators side by side. What is typed stays in the window until HELM is closed; nothing is saved, backed up
+Three calculators side by side in a pop-over modal accessible from any tab or open movement. What is typed stays in memory until HELM is closed; nothing is saved, backed up
 or sent anywhere.
 
 - **Convert by API** — type an API gravity or a specific gravity (either fills the other) and a quantity in mt, bbl
@@ -284,6 +295,53 @@ or sent anywhere.
   60 cSt (below: 0.045 to 45, 0.07 to 30, 0.12 to 20, 0.18 beyond; above: 0.03 to 75, 0.02 to 100, 0.01 beyond).
   Change the base, the bands and the rates to the deal's own; empty a band's "to" box for one flat rate from
   there on. **Reset slider** puts the starting one back.
+
+### Terminal (BOSTCO)
+
+The **Terminal** tab (`8`, or popped out at `?popout=terminal`) models physical execution at BOSTCO alongside a
+cross-terminal **Delay Ledger** and Kinder Morgan **Portal & Dock Log** reconciliation.
+
+#### BOSTCO Flow & Schedule
+
+Two switchable interactive map views share the same day scrubber, **One day** / **14 days** scope, active-flow chips,
+tank-reach explorer, and contextual inspector, paired with berth/line swimlanes:
+
+- **Site map** (`static/js/terminal_site_map.js`) — graphical map mimicking the physical BOSTCO footprint: Houston Ship
+  Channel, Area 1 island, Areas 2–7, all 62 circular tanks with Gunvor's 6 tanks highlighted, Bridges 1–6, Manifolds
+  `M1–M12`, the Rail rack, Ship Docks 1–2, Barge Docks 1–3, and live animated oil flows along the spine.
+- **Pipe lanes** (`static/js/terminal_flow_map.js`) — west-to-east pipe-by-pipe lane schematic showing every line from
+  each tank's manifold out to its dock, transfer tank, or rail rack.
+
+**Physical BOSTCO topology & execution engine** (`app/bostco_topology.py`, `app/bostco.py`):
+
+- **West→east spine** — `M10–M9` (Area 5) → `M8–M6` (Area 4) → `Bridge 6` → `M5–M4` (Area 3) → `Bridges 5–4` → `M3–M1`
+  (Area 1 island) → `Bridges 3/2/1` out to `BD1`, `SD1/2`, and `BD2/3`.
+- **Lines & service segregation** — 16" barge lines (`1A/1B`, `2A/2B`, `3A/3B`, with `1A` and `3A` LSFO-only), 36"
+  ship lines (`36" B → SD1`, `36" A → SD2`), 12" LSFO ship line (`SD12_SEG`), 20" Area 1 VGO/FO ship line (`SD12_20`),
+  16" segmented transfer line (`SPINE_XFER`), and 12" rail lines (`M8–M5` only; cannot reach Area 1), plus `NO_LINE`
+  (in-pair jumpers and vac-truck PTOs), jumpered `BD1A → SD2` ship loads, and internal transfers routed over idle dock
+  lines.
+- **Dock limits** — `SD1` (`870' × 150' × 41'`), `SD2` (`900' × 165' × 41'`), `BD1/2/3` (up to 4 barges each), and
+  `Rail` (24 working spots, Mon–Fri UP spotting).
+- **Operating rules** — deck line-strip durations (3–4 h on ≤20" lines, 4–6 h on 36" lines) feeding a FIFO stripper
+  queue (`A/B ×2` common, `C ×1` LSFO-only), paired-tank cargo and strip/circulation pump sharing, 4 h inbound
+  settling, and size-matched dock-log planning rates with an optional per-movement `vessel_rate_cap_bph`.
+- **Pre-arrival readiness gates** — checks T4/BOSTCO order status, compartment-level ASTM D5705 vapour H₂S, 24 h
+  pre-arrival documentation cutoff, barge fleet order, ship LOA/beam fit (with COFR and low-manifold hose/reducer
+  reminders), receiving-tank headroom, and rail working spots / active-tank checks.
+
+#### Delay Ledger & Portal / Dock Log Reconciliation
+
+- **Delay Ledger** — logs structured operational holds and delays across every HELM location (with TSA Contract
+  24-0019 / Amendment No. 9 guardrails and 1× shell throughput tracking at BOSTCO) and exports an unlocked `.xlsx`
+  delay, milestone, and portal-audit workbook via **Export Delay .xlsx**.
+- **Portal & Dock Log** (`app/bostco_dock_log.py`, `app/bostco.py`) — keeps portal berth position (such as `BARGE DOCK
+  1A`) distinct from the physical pipe line used:
+  - **Historical Dock Scheduler** — paste raw portal table text to store rows idempotently, auto-match to HELM
+    movements, backfill sub-day milestones and inspectors, and feed size-matched observed pumping rates back into
+    planning.
+  - **SCADA Line Segment CSV** — import Kinder Morgan Line Segment CSV exports (`Line Segment`, `ALT Product`,
+    `Order #`, and packed-line status transitions) to reconcile actual pipeline usage against scheduled orders.
 
 ### Settings
 
@@ -364,25 +422,29 @@ The folder is still called `FuelOilOpsTracker`, the program's earlier name, so t
 
 | Table | Holds |
 |---|---|
-| `tanks` | Each tank's grade, gross and net safe fill, minimum circulation, rates |
-| `movements` | One row of the schedule: date, type, location, stage, transport, T4 #, linkage, inspector, laycan, notes |
-| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, the API it was taken at, the three slider boxes, order |
+| `tanks` | Each tank's grade, gross and net safe fill, minimum circulation, critical heel, rates, lease/throughput metadata, and allowed BOSTCO corridors |
+| `movements` | One row of the schedule: date, type, location, stage, transport, T4 #, linkage, inspector, laycan, notes, plus sub-day milestones, BOSTCO corridor, and optional `vessel_rate_cap_bph` |
+| `deal_legs` | Buys, sells and internal legs of a movement: counterparty, trade #, grade, incoterm, quantity, unit, bbl per unit, the API it was taken at, Platts spec override, the three slider boxes, order |
 | `tank_legs` | Barrels into or out of a tank on a movement: planned, BOL, actual |
 | `gauges` | Month-end gauge readings and their gain or loss against book |
 | `documents` | Filed emails and PDFs, their type, and the movement they belong to |
 | `coas` | Specs read from a shore tank certificate, for a tank and sample date |
-| `delivery_units` | Per-delivery vessels and barges (`VESSEL` or `BARGE`): hull name, parcel barrels, sample date, lab, optional COA document link, cargo specs, notes, order |
+| `delivery_units` | Per-delivery vessels, barges, rail, trucks and transfers: unit name, parcel barrels, sample date, lab, optional COA document link, cargo specs, notes, order |
 | `list_entries` | Entries added to the drop-down lists in Settings |
 | `term_contracts` | Term contracts: side, counterparty, grade, incoterm, standard monthly volume, tolerance, start/end months, archived flag, notes |
 | `term_months` | Per-month target volume overrides and notes on a term contract |
 | `todo_done` | Lines of the To Do list ticked off by hand: the movement, the line, who and when |
+| `blends`, `blend_components` | Charybdis saved potential blends, templates, scheduled blends, component recipes, and lab backcasts |
+| `movement_delays` | Structured operational delay and hold records across all locations (category, lost hours, H₂S, TSA clause, cost exposure) |
+| `bostco_dock_logs` | Idempotent Kinder Morgan Historical Dock Scheduler records matched to movements for milestone backfill and observed-rate rollups |
+| `bostco_line_events`, `bostco_import_batches` | Deduplicated Kinder Morgan SCADA Line Segment CSV transitions (`Line Segment`, `ALT Product`, `Order #`) and import batches |
 
 Balances, flags, checklists, reminders and the To Do list are not stored. They are worked out from these tables each time a view
 loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 13). At start, and after a restore, HELM compares the database with
+The database carries a schema number (currently 17). At start, and after a restore, HELM compares the database with
 what the code expects, takes a copy into `PreUpgrade` when rebuilding tables, and applies the missing steps in one
 transaction: all of them or none.
 
@@ -399,14 +461,20 @@ transaction: all of them or none.
 | `app/db.py` | Schema and upgrades |
 | `app/constants.py` | Built-in lists, default conversions, the API conversion formulas, identifier patterns |
 | `app/lists.py` | The lists that can be added to in Settings |
-| `app/mailread.py`, `app/intake.py` | Reading emails and PDFs, and working out what they would change |
-| `app/coa.py` | Reading shore tank, vessel and barge certificates of analysis, metals/API blending, and composite stats |
+| `app/mailread.py`, `app/intake.py` | Reading emails and PDFs (recaps, T4 nominations, inspector updates/final reports), and working out what they would change |
+| `app/coa.py`, `app/platts_specs.py` | Reading shore tank and delivery COAs, metals/API blending, composite stats, and Platts Americas specification checks |
+| `app/blending.py` | Charybdis blending engine: Refutas/ASTM D7152 viscosity, OMS flash/pour models, sensitivity sweeps, and LP optimizer |
+| `app/bostco_topology.py` | Physical BOSTCO layout: west→east spine, manifolds `M1–M12`, bridges, line segments, dock limits, and operating rules |
+| `app/bostco.py` | BOSTCO execution engine: corridor scheduling, stripper queue, readiness gates, SCADA Line Segment CSV reconciler, and delay ledger |
+| `app/bostco_dock_log.py` | Kinder Morgan Historical Dock Scheduler paste parser, movement matcher, milestone sync, and size-matched observed-rate rollups |
 | `app/vault.py` | Filing and relocating documents under the cloud folder |
-| `app/backup.py`, `app/export_xlsx.py` | Backups, restore, the team Excel snapshot, and the unlocked Quality Tracking `.xlsx` export |
+| `app/backup.py`, `app/export_xlsx.py` | Backups, restore, the team Excel snapshot, and unlocked Quality / Blend / Delay `.xlsx` exports |
 | `app/sharing.py` | Sign-in for the second PC, and the feed of recent changes |
 | `app/config.py` | Paths and settings |
 | `static/` | The screens: `index.html`, `css/`, `js/` (one module per view or concern), `img/` (icon) |
-| `static/js/convert.js`, `static/js/adjust.js` | The Adjustments tab: the conversion and adjustment arithmetic, and its screen. Runs in the window only |
+| `static/js/convert.js`, `static/js/adjust.js` | The Calculator modal (`C`): unit conversion and price-slider arithmetic, running client-side over any view |
+| `static/js/charybdis.js` | The Charybdis blending workbench (with `charybdis_visuals.js` and `charybdis_modals.js`) |
+| `static/js/terminal.js`, `static/js/terminal_site_map.js`, `static/js/terminal_flow_map.js` | The Terminal tab: graphical BOSTCO Site map, west-to-east Pipe lanes schematic, berth schedule, Delay Ledger, and Portal & Dock Log views |
 | `tests/` | Unit tests |
 
 ---

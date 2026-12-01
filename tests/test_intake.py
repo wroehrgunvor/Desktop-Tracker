@@ -710,5 +710,67 @@ class PdfFlowTest(IsolatedHome):
             self.assertIn("scan", p["reason"])
 
 
+class BostcoEmailRefinementTest(unittest.TestCase):
+    TANKS = ["100-14", "100-16", "30-1", "30-2", "200-7", "200-3"]
+
+    def test_t4_major_version_change_vac_truck_and_reply_guard(self):
+        t4_vac = mailread.Message(
+            subject="T4 Major Version Change Nom KME-GUN-FUELOIL-112-PTO Ver 2 sent to Centalion (Auto Push)",
+            sender_email="noreply@transport4.com",
+            body="\n".join([
+                "Nomination: KME-GUN-FUELOIL-112-PTO",
+                "Batch Remark",
+                "Maersk transfer via vac truck from 100-24 into 30-1",
+                "Nominated Events",
+                "Source", "5,000", "Barrels", "100-24",
+                "Destination", "5,000", "Barrels", "30-1",
+            ]),
+        )
+        self.assertEqual(intake.detect(t4_vac, self.TANKS), "t4")
+        parsed = intake.parse_t4(t4_vac, self.TANKS)
+        self.assertEqual(parsed.number, "KME-GUN-FUELOIL-112-PTO")
+        self.assertEqual(parsed.version, "2")
+        self.assertTrue(parsed.vac_truck)
+        self.assertEqual(parsed.events[0]["other"], "100-24")
+        self.assertEqual(parsed.legs, {"30-1": 5000.0})
+
+        # Reply thread from BOSTCO staff with no T4 table should not be treated as a brand-new T4 push.
+        staff_reply = mailread.Message(
+            subject="Re: T4 Major Version Change Nom KME-GUN-FUELOIL-114-PTO",
+            sender_email="controller@kindermorgan.com",
+            body="We are investigating the sulfur result on 200-3 and will revert.",
+        )
+        self.assertEqual(intake.detect(staff_reply, self.TANKS), "unknown")
+
+    def test_inspector_separates_vessel_release_from_line_strip_and_flags_ops_context(self):
+        msg = mailread.Message(
+            subject="FINAL REPORT: DAIQUIRI DISCHARGE ORDERS FOR BOSTCO TERMINAL (NOVEMBER 2026)",
+            sender_email="ops@amspecgroup.com",
+            body="\n".join([
+                "SEPTEMBER 2026 REPORT SUMMARY",
+                "Vessel quoted 3,700 bbl/hr max. Shore line: 36B shoreline, 10,616 bbl; table also lists 12-inch VGO, 15,000 bbl.",
+                "Delays: lightning stop 2.5h, awaiting terminal berth 14h, storage space suspension 4h.",
+                "19-Nov-2026 06:00 All fast Ship Dock 1",
+                "19-Nov-2026 08:00 Commenced discharging cargo into tank 200-7",
+                "19-Nov-2026 18:00 Completed discharging cargo into tank 200-7",
+                "19-Nov-2026 20:00 Vessel released / cast off",
+                "20-Nov-2026 14:30 Shore line strip completed",
+            ]),
+        )
+        ms = intake.extract_milestones(msg, self.TANKS)
+        self.assertEqual(ms["commenced_at"], "2026-11-19T08:00")
+        self.assertEqual(ms["completed_at"], "2026-11-19T18:00")
+        self.assertEqual(ms["departed_at"], "2026-11-19T20:00")
+        self.assertEqual(ms["line_cleared_at"], "2026-11-20T14:30")
+
+        ctx = intake._inspector_ops_context(msg)
+        self.assertEqual(ctx["rate_cap"], 3700)
+        self.assertTrue(ctx["line_mismatch"])
+        self.assertIn("weather / lightning stop", ctx["delay_tags"])
+        self.assertIn("berth / terminal wait", ctx["delay_tags"])
+        self.assertIn("tank switch / storage space stop", ctx["delay_tags"])
+        self.assertEqual(ctx["month_mismatch"], ("November", "September"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

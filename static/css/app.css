@@ -525,8 +525,9 @@ tr.weekend td.date-cell { color: #6e7785; }
 .gauge-block { border-bottom: 1px solid var(--line-soft); padding: 7px 10px; }
 .gauge-head { display: flex; align-items: center; gap: 8px; margin-bottom: 3px; }
 
-/* ---------- To Do view: the list on the left; term contracts and unlinked documents on the right ---------- */
+/* ---------- To Do view: open actions on the left; unlinked documents on the right when present ---------- */
 .todo-layout { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 6px; flex: 1; min-height: 0; }
+.todo-layout.single { grid-template-columns: minmax(0, 1fr); }
 .todo-layout > .col { display: flex; flex-direction: column; gap: 6px; min-height: 0; min-width: 0; }
 .todo-layout .panel { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .todo-layout .panel .scroll { overflow: auto; flex: 1; }
@@ -610,6 +611,7 @@ table.grid tbody tr.lifts > td, table.grid tbody tr.lifts:hover > td { backgroun
 .modal-backdrop { position: fixed; inset: 0; background: rgba(15, 25, 40, .42); z-index: 40; display: flex; align-items: flex-start; justify-content: center; padding-top: 8vh; }
 .modal { background: #fff; border-radius: 8px; width: min(660px, 94vw); max-height: 84vh; display: flex; flex-direction: column; box-shadow: 0 18px 50px rgba(0,0,0,.28); }
 .modal.wide { width: min(900px, 96vw); }
+.modal.xwide { width: min(1180px, 96vw); max-height: 88vh; }
 .modal header { padding: 12px 16px; font-weight: 700; font-size: 16px; border-bottom: 1px solid var(--line-soft); display: flex; }
 .modal header .x { margin-left: auto; background: none; border: 0; font-size: 20px; cursor: pointer; line-height: 1; }
 .modal .body { padding: 14px 16px; overflow: auto; }

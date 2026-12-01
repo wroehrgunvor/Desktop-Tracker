@@ -109,11 +109,11 @@ const TANK_BY_ID = Object.fromEntries(SITE_TANKS.map((t) => [t.id, t]));
 
 // Docks along the north water edge of Area 1: BD1 (west, Bridge 3), SD1/SD2 (center, Bridge 2), BD2/BD3 (east, Bridge 1).
 const DOCK_CARDS = [
-  { id: 'BD1', x: 596, y: 38, w: 120, h: 48, lines: ['BD1A', 'BD1B'],         junction: 'B3_J', trestle: [[714, 164], [656, 126], [656, 86]] },
-  { id: 'SD2', x: 744, y: 14, w: 124, h: 44, lines: ['SD2A_MAIN', 'SD12_SEG'], junction: 'B2_J', trestle: [[822, 147], [806, 124], [734, 124], [734, 36], [744, 36]] },
-  { id: 'SD1', x: 744, y: 66, w: 124, h: 44, lines: ['SD1B_MAIN', 'SD12_SEG'], junction: 'B2_J', trestle: [[822, 147], [806, 124], [734, 124], [734, 88], [744, 88]] },
-  { id: 'BD2', x: 898, y: 14, w: 124, h: 44, lines: ['BD2A', 'BD2B'],         junction: 'B1_J', trestle: [[912, 148], [888, 124], [888, 36], [898, 36]] },
-  { id: 'BD3', x: 898, y: 66, w: 124, h: 44, lines: ['BD3A', 'BD3B'],         junction: 'B1_J', trestle: [[912, 148], [888, 124], [888, 88], [898, 88]] },
+  { id: 'BD1', x: 596, y: 38, w: 120, h: 48, lines: ['BD1A', 'BD1B'],                     junction: 'B3_J', trestle: [[714, 164], [656, 126], [656, 86]] },
+  { id: 'SD2', x: 744, y: 14, w: 124, h: 44, lines: ['SD2A_MAIN', 'SD12_SEG', 'SD12_20'], junction: 'B2_J', trestle: [[822, 147], [806, 124], [734, 124], [734, 36], [744, 36]] },
+  { id: 'SD1', x: 744, y: 66, w: 124, h: 44, lines: ['SD1B_MAIN', 'SD12_SEG', 'SD12_20'], junction: 'B2_J', trestle: [[822, 147], [806, 124], [734, 124], [734, 88], [744, 88]] },
+  { id: 'BD2', x: 898, y: 14, w: 124, h: 44, lines: ['BD2A', 'BD2B'],                     junction: 'B1_J', trestle: [[912, 148], [888, 124], [888, 36], [898, 36]] },
+  { id: 'BD3', x: 898, y: 66, w: 124, h: 44, lines: ['BD3A', 'BD3B'],                     junction: 'B1_J', trestle: [[912, 148], [888, 124], [888, 88], [898, 88]] },
 ];
 const DOCK_CARD_BY_ID = Object.fromEntries(DOCK_CARDS.map((d) => [d.id, d]));
 
@@ -267,7 +267,7 @@ function siteFlowPaths(fl, tankManifold, spineOffset) {
   const tanks = discharge ? (inT.length ? inT : known) : (outT.length ? outT : known);
   const dockIds = fl.dockId && DOCK_CARD_BY_ID[fl.dockId]
     ? [fl.dockId]
-    : (cid === 'SD12_SEG' ? ['SD1', 'SD2'] : []);
+    : (cid === 'SD12_SEG' || cid === 'SD12_20' ? ['SD1', 'SD2'] : []);
 
   for (const t of tanks) {
     const stub = tankToSpine(t);
@@ -459,8 +459,9 @@ export function renderSiteMapSvg(s) {
       add(svg('path', { d: pathD(spineSlice('M10', 'M1')), fill: 'none', stroke: COLOR.explore, 'stroke-width': 3.4, 'stroke-dasharray': '6,3' }));
     } else {
       const targetCards = DOCK_CARDS.filter((c) => c.lines.includes(selLane.id));
-      const farJ = targetCards.reduce((best, c) => (SPINE_IDX[c.junction] > SPINE_IDX[best] ? c.junction : best), 'M10');
-      add(svg('path', { d: pathD(spineSlice('M10', farJ)), fill: 'none', stroke: COLOR.explore, 'stroke-width': 3.2, 'stroke-dasharray': '6,3' }));
+      const startNode = selLane.id === 'SD12_20' ? 'M3' : 'M10';
+      const farJ = targetCards.reduce((best, c) => (SPINE_IDX[c.junction] > SPINE_IDX[best] ? c.junction : best), startNode);
+      add(svg('path', { d: pathD(spineSlice(startNode, farJ)), fill: 'none', stroke: COLOR.explore, 'stroke-width': 3.2, 'stroke-dasharray': '6,3' }));
       for (const c of targetCards) add(svg('path', { d: pathD(c.trestle), fill: 'none', stroke: COLOR.explore, 'stroke-width': 3.2, 'stroke-dasharray': '6,3' }));
     }
   }
@@ -673,7 +674,7 @@ export function renderSiteMapSvg(s) {
       }),
       txt(box.x + 8, box.y + 14, meta.name || box.id, { size: 9.6, weight: 700 }),
       txt(box.x + box.w - 7, box.y + 14, sub, { anchor: 'end', size: 7.4, fill: '#5d6673' }),
-      txt(box.x + 8, box.y + 33, line3 || (meta.kind === 'ship' ? 'idle · 36" / 12" LSFO' : 'idle · 2 × 16" lines'), {
+      txt(box.x + 8, box.y + 33, line3 || (meta.kind === 'ship' ? 'idle · 36" / 20" / 12"' : 'idle · 2 × 16" lines'), {
         size: 8.4, weight: line3Weight, fill: line3 ? line3Fill : '#94a0b0',
       }));
     add(clickable(g, () => (first

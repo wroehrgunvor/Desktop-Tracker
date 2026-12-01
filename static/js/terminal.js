@@ -56,7 +56,7 @@ function dockIdFromCode(code) {
 const SWIMLANES = [
   { key: 'SD1',   label: 'Ship Dock 1 · 36" line B',                       match: (ex) => ex.dock_id === 'SD1' },
   { key: 'SD2',   label: 'Ship Dock 2 · 36" line A',                       match: (ex) => ex.dock_id === 'SD2' },
-  { key: 'SD12',  label: 'Ship Dock 1 or 2 · 12" LSFO line',               match: (ex) => ex.corridor_id === 'SD12_SEG' && !ex.dock_id },
+  { key: 'SD12',  label: 'Ship Dock 1 or 2 · 12" LSFO / 20" VGO lines',    match: (ex) => (ex.corridor_id === 'SD12_SEG' || ex.corridor_id === 'SD12_20') && !ex.dock_id },
   { key: 'BD1',   label: 'Barge Dock 1 · lines 1A (LSFO only) and 1B',     match: (ex) => ex.dock_id === 'BD1' },
   { key: 'BD2',   label: 'Barge Dock 2 · lines 2A and 2B',                 match: (ex) => ex.dock_id === 'BD2' },
   { key: 'BD3',   label: 'Barge Dock 3 · lines 3A (LSFO only) and 3B',     match: (ex) => ex.dock_id === 'BD3' },
@@ -173,7 +173,6 @@ function applyFocusPayload(detail) {
     const mv = (state.board?.movements || []).find((m) => m.id === highlightMoveId);
     if (mv) {
       mapDate = mv.move_date;
-      if (mv.location && mv.location !== 'BOSTCO') ganttLoc = '';
     }
   }
   if (detail.corridorId) {
@@ -287,9 +286,6 @@ function renderToolbar() {
   const alerts = data.active_alerts || [];
   const dangerCnt = alerts.filter((a) => a.severity === 'danger').length;
   const da = data.delay_analytics || {};
-  const uncCnt = (da.unclassified_waits || []).length;
-  const tp = data.throughput || {};
-  const topTank = [...(tp.tanks || [])].sort((a, b) => b.utilization_pct - a.utilization_pct)[0];
   const dockCnt = data.dock_logs?.summary?.total_entries || (data.dock_logs?.entries || []).length || 0;
   const portalBadge = dockCnt || (data.portal_orders || []).length;
 
@@ -314,25 +310,6 @@ function renderToolbar() {
       onclick: () => { subTab = 'map'; alertsOpen = !alertsOpen; render(); },
     }, alerts.length ? `⚠ ${alerts.length} schedule alert${alerts.length > 1 ? 's' : ''}` : '✓ Schedule clear'),
 
-    uncCnt ? h('span', {
-      class: 'pill warn tm-stat-pill',
-      title: 'Movements with >=6h berth wait or >=2h mid-op pause without a logged delay cause',
-      onclick: () => { subTab = 'delays'; render(); },
-    }, `${uncCnt} unclassified wait${uncCnt > 1 ? 's' : ''}`) : null,
-
-    da.total_lost_hours > 0 ? h('span', {
-      class: 'pill tm-stat-pill',
-      onclick: () => { subTab = 'delays'; render(); },
-    }, `${fmtNum(da.total_lost_hours, 0)}h delays logged`) : null,
-
-    topTank ? h('span', {
-      class: `pill tm-stat-pill ${(tp.monthly_excess_total_usd || 0) > 0 ? 'danger' : topTank.utilization_pct >= 85 ? 'warn' : ''}`,
-      title: `BOSTCO 1× nominal shell prepaid throughput (${tp.month}) — click for tank breakdown`,
-      onclick: () => { subTab = 'portal'; portalMode = 'scada'; render(); },
-    }, (tp.monthly_excess_total_usd || 0) > 0
-      ? `1× Excess $${fmtNum(tp.monthly_excess_total_usd)}`
-      : `1× Peak: ${topTank.tank_id} ${fmtNum(topTank.utilization_pct, 0)}%`) : null,
-
     h('div', { class: 'spacer' }),
 
     h('button', {
@@ -341,27 +318,10 @@ function renderToolbar() {
       onclick: openDockPasteModal,
     }, 'Paste Dock Log'),
 
-    h('button', {
-      class: 'btn xs',
-      title: 'Scan filed T4 nominations and inspector PDFs to backfill blank arrival/berth/pump timestamps',
-      onclick: async () => {
-        try {
-          const r = await post('/terminal/backfill-milestones', {});
-          toast(r.movements_updated
-            ? `Filled ${r.fields_filled} timestamp(s) across ${r.movements_updated} movement(s)`
-            : 'All filed docs scanned — no blank timestamps found');
-          await refreshBoard();
-          await reloadOverview({ quiet: true });
-        } catch (err) {
-          toast(err.message, { kind: 'error' });
-        }
-      },
-    }, 'Read Doc Times'),
-
     !pop
       ? h('button', {
           class: 'btn xs',
-          title: 'Open Terminal oil-flow schematic & schedule in a second-monitor window synced live with HELM',
+          title: 'Open Terminal site map & schedule in a second-monitor window synced live with HELM',
           onclick: () => window.open('/?popout=terminal', 'helm-terminal-studio', 'width=1560,height=920,resizable=yes,scrollbars=yes'),
         }, 'Pop out ↗')
       : h('span', { class: 'pill ok', title: 'Synced live with main HELM window' }, '● Live Sync'));
@@ -421,13 +381,6 @@ function renderSwimlaneSchedule() {
   const selDayEnd = new Date(`${mapDate}T23:59:59`).getTime();
   const pctAt = (ms) => Math.max(0, Math.min(100, ((ms - winStart) / spanMs) * 100));
 
-  const locSelect = h('select', {}, options([
-    ['BOSTCO', 'BOSTCO Only'],
-    ['', 'All Locations'],
-    ...(state.meta?.locations || []).filter((l) => l !== 'BOSTCO' && l !== 'BOOKOUT').map((l) => [l, l]),
-  ], ganttLoc));
-  locSelect.addEventListener('change', () => { ganttLoc = locSelect.value; render(); });
-
   const horSelect = h('select', {}, options([
     ['7', '+7d'], ['14', '+14d'], ['21', '+21d'], ['30', '+30d'],
   ], String(horizonDays)));
@@ -437,8 +390,7 @@ function renderSwimlaneSchedule() {
   });
 
   const bar = h('div', { class: 'tm-panel-bar' },
-    h('b', { style: { fontSize: '12.5px' } }, 'Dock & line schedule'),
-    locSelect,
+    h('b', { style: { fontSize: '12.5px' } }, 'BOSTCO dock & line schedule'),
     horSelect,
     (selectedCorridor || selectedTankId) ? h('button', {
       class: 'active-chip',
@@ -818,54 +770,44 @@ function renderDelaySubview() {
 
   let formEl = null;
   if (showNewDelayForm) {
-    const moveChoices = [['', 'Standalone / Historical Post-Mortem']];
+    const moveChoices = [['', 'Standalone (no linked movement)']];
     for (const m of [...(state.board?.movements || [])].slice(-60).reverse()) {
       moveChoices.push([String(m.id), `${m.move_code} (${fmtDate(m.move_date)}) · ${m.location} · ${(m.transport || m.description || m.movement_type).slice(0, 34)}`]);
     }
     const fMove = h('select', {}, options(moveChoices, ''));
     const fLoc = h('select', {}, options((state.meta?.locations || ['BOSTCO']).map((l) => [l, l]), 'BOSTCO'));
     const fCat = h('select', {}, options(catMeta, 'terminal_qa'));
-    const fLabel = h('input', { type: 'text', placeholder: 'Vessel / barge / rail label' });
-    const fHrs = h('input', { type: 'text', class: 'num', placeholder: 'hrs', style: { width: '68px' } });
-    const fH2s = h('input', { type: 'text', class: 'num', placeholder: 'H₂S ppm', style: { width: '74px' } });
-    const fCost = h('input', { type: 'text', class: 'num', placeholder: '$ exposure', style: { width: '92px' } });
-    const fClause = h('input', { type: 'text', placeholder: 'TSA / SLA clause (e.g. Sec. 1.3 Prompt Notice)' });
-    const fSummary = h('input', { type: 'text', placeholder: 'Summary of what held the movement up…', style: { flex: '1 1 280px' } });
+    const fHrs = h('input', { type: 'text', class: 'num', placeholder: 'Lost hrs', style: { width: '76px' } });
+    const fCost = h('input', { type: 'text', class: 'num', placeholder: '$ optional', style: { width: '92px' } });
+    const fSummary = h('input', { type: 'text', placeholder: 'What held the movement up?', style: { flex: '1 1 280px' } });
 
-    formEl = h('div', { class: 'panel', style: { padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' } },
-      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' } },
-        fMove, fLoc, fCat, fLabel, fHrs, fH2s, fCost),
-      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' } },
-        fClause, fSummary,
-        h('button', { class: 'btn xs', onclick: () => { showNewDelayForm = false; render(); } }, 'Cancel'),
-        h('button', {
-          class: 'btn xs primary',
-          onclick: async () => {
-            if (!fSummary.value.trim()) { toast('Enter a delay summary', { kind: 'warn' }); return; }
-            const hrs = parseNumber(fHrs.value);
-            const h2s = parseNumber(fH2s.value);
-            const cost = parseNumber(fCost.value);
-            try {
-              await post('/delays', {
-                movement_id: fMove.value ? Number(fMove.value) : null,
-                location: fLoc.value,
-                category: fCat.value,
-                move_label: fLabel.value.trim() || null,
-                lost_hours: Number.isNaN(hrs) ? 0 : (hrs ?? 0),
-                h2s_ppm: Number.isNaN(h2s) ? null : h2s,
-                cost_exposure_usd: Number.isNaN(cost) ? null : cost,
-                tsa_clause: fClause.value.trim() || null,
-                summary: fSummary.value.trim(),
-              });
-              showNewDelayForm = false;
-              await refreshBoard();
-              await reloadOverview({ quiet: true });
-              toast('Delay saved');
-            } catch (err) {
-              toast(err.message, { kind: 'error' });
-            }
-          },
-        }, 'Save Delay')));
+    formEl = h('div', { class: 'panel', style: { padding: '8px 10px', display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center' } },
+      fMove, fLoc, fCat, fHrs, fSummary, fCost,
+      h('button', { class: 'btn xs', onclick: () => { showNewDelayForm = false; render(); } }, 'Cancel'),
+      h('button', {
+        class: 'btn xs primary',
+        onclick: async () => {
+          if (!fSummary.value.trim()) { toast('Enter a delay summary', { kind: 'warn' }); return; }
+          const hrs = parseNumber(fHrs.value);
+          const cost = parseNumber(fCost.value);
+          try {
+            await post('/delays', {
+              movement_id: fMove.value ? Number(fMove.value) : null,
+              location: fLoc.value,
+              category: fCat.value,
+              lost_hours: Number.isNaN(hrs) ? 0 : (hrs ?? 0),
+              cost_exposure_usd: Number.isNaN(cost) ? null : cost,
+              summary: fSummary.value.trim(),
+            });
+            showNewDelayForm = false;
+            await refreshBoard();
+            await reloadOverview({ quiet: true });
+            toast('Delay saved');
+          } catch (err) {
+            toast(err.message, { kind: 'error' });
+          }
+        },
+      }, 'Save Delay'));
   }
 
   return h('div', { class: 'tm-subview' },
@@ -875,20 +817,6 @@ function renderDelaySubview() {
       h('div', { class: 'tm-panel-bar' },
         qInp, locSel, catSel,
         h('div', { class: 'spacer' }),
-        h('button', {
-          class: 'btn xs',
-          title: 'Seed the 11 historical November 2026 BOSTCO delay post-mortems (skips duplicates)',
-          onclick: async () => {
-            try {
-              const r = await post('/bostco/seed-postmortems', {});
-              toast(r.inserted ? `Loaded ${r.inserted} Nov 2026 BOSTCO delay chain(s)` : 'Nov 2026 baseline already loaded');
-              await refreshBoard();
-              await reloadOverview({ quiet: true });
-            } catch (err) {
-              toast(err.message, { kind: 'error' });
-            }
-          },
-        }, 'Load Nov 2026 Baseline (11)'),
         h('button', { class: 'btn xs primary', onclick: () => { showNewDelayForm = !showNewDelayForm; render(); } },
           showNewDelayForm ? 'Close Form' : '+ Log Delay')),
       h('div', { class: 'tm-table-scroll' },
@@ -932,7 +860,7 @@ function renderDelaySubview() {
                       }
                     },
                   }, '✕'))))))
-          : h('div', { class: 'empty' }, 'No delays logged yet — click "Load Nov 2026 Baseline (11)" or "+ Log Delay".'))));
+          : h('div', { class: 'empty' }, 'No delays logged yet — click "+ Log Delay" above or log a delay directly on a movement.'))));
 }
 
 // ================================================================
@@ -1190,13 +1118,9 @@ function renderScadaAndShellElements() {
             : h('span', {}, t.transfer_in_bbl > 0 ? `incl ${fmtNum(t.transfer_in_bbl)} xfer` : `${fmtNum(t.headroom_bbl)} left`)));
     }));
 
-  const idleCnt = orders.filter((o) => o.is_idle_gap).length;
-  const jumpCnt = orders.filter((o) => o.out_of_sequence).length;
   const unlinkedCnt = orders.filter((o) => !o.movement_id).length;
 
   const filteredOrders = orders.filter((o) => {
-    if (portalFilter === 'idle' && !o.is_idle_gap) return false;
-    if (portalFilter === 'jump' && !o.out_of_sequence) return false;
     if (portalFilter === 'unlinked' && o.movement_id) return false;
     return true;
   });
@@ -1215,22 +1139,18 @@ function renderScadaAndShellElements() {
         h('div', { class: 'group seg' },
           [
             ['all', 'All'],
-            ['idle', `>=48h Idle (${idleCnt})`],
-            ['jump', `Queue Jumps (${jumpCnt})`],
             ['unlinked', `Unlinked (${unlinkedCnt})`],
           ].map(([k, lbl]) => h('button', {
             class: `toggle-pill ${portalFilter === k ? 'on' : ''}`,
             style: { padding: '1px 8px', fontSize: '11.5px' },
             onclick: () => { portalFilter = k; render(); },
-          }, lbl))),
-        h('div', { class: 'spacer' }),
-        h('span', { class: 'small muted' }, `Renewal notice: May 3, 2027 (${tp.renewal_120d_days_left}d) · Tank 100-14: 25d MTM`)),
+          }, lbl)))),
       h('div', { class: 'tm-table-scroll' },
         filteredOrders.length
           ? h('table', { class: 'grid' },
               h('thead', {}, h('tr', {},
                 h('th', {}, 'Order #'), h('th', {}, 'Closeout'), h('th', { title: 'Worked out from the SCADA segment names and their line-fill volumes' }, 'Line'),
-                h('th', { class: 'num' }, 'Line BBL'), h('th', {}, 'Queue / Idle Audit'),
+                h('th', { class: 'num' }, 'Line BBL'),
                 h('th', {}, 'Physical Pipe Chain'), h('th', {}, 'HELM Movement'))),
               h('tbody', {}, [...filteredOrders].reverse().map((o) => {
                 const linkSel = h('select', { style: { maxWidth: '210px', fontSize: '11.5px', padding: '2px 5px' } },
@@ -1240,18 +1160,21 @@ function renderScadaAndShellElements() {
                   await refreshBoard();
                   await reloadOverview({ quiet: true });
                 });
+                const routingTag = o.is_jumpered && o.dock_id
+                  ? h('span', { class: 'pill warn', style: { marginLeft: '4px' }, title: o.routing_note || `Jumpered to ${o.dock_id}` }, `→ ${o.dock_id} jump`)
+                  : o.is_dock_line_transfer
+                    ? h('span', { class: 'pill', style: { marginLeft: '4px' }, title: o.routing_note || 'Internal transfer over idle dock line (no Coastguard valve)' }, 'Transfer')
+                    : (o.corridor_id === 'SD12_SEG' && o.dock_id && o.dock_id.startsWith('BD'))
+                      ? h('span', { class: 'pill', style: { marginLeft: '4px' }, title: o.routing_note || `12" stub to ${o.dock_id}` }, `→ ${o.dock_id}`)
+                      : null;
                 return h('tr', {},
                   h('td', { class: 'mono', style: { fontWeight: '700' } }, String(o.order_nbr)),
                   h('td', { class: 'mono small' }, o.closeout_display),
-                  h('td', {}, h('span', { class: 'pill' }, o.corridor_name || o.corridor_id), o.containers ? ` ${o.containers}` : ''),
+                  h('td', {}, h('span', { class: 'pill', title: o.routing_note || '' }, o.corridor_name || o.corridor_id), routingTag, o.containers ? ` ${o.containers}` : ''),
                   h('td', { class: 'num mono' }, fmtNum(o.total_linefill_bbl)),
-                  h('td', {},
-                    o.is_idle_gap ? h('span', { class: 'pill warn' }, `Idle ${fmtNum(o.gap_from_prev_hours, 1)}h`) : null,
-                    o.out_of_sequence ? h('span', { class: 'pill danger' }, `Jumped −${o.jumped_by_orders}`) : null,
-                    !o.is_idle_gap && !o.out_of_sequence ? h('span', { class: 'small muted' }, `+${fmtNum(o.gap_from_prev_hours, 1)}h`) : null),
                   h('td', { class: 'mono small desc', title: o.route_chain }, o.route_chain),
                   h('td', {}, linkSel));
               })))
-          : h('div', { class: 'empty' }, 'Drop Kinder Morgan Line Segment.csv above to audit dock gaps and ORDER_NBR queue sequence.'))),
+          : h('div', { class: 'empty' }, 'Drop Kinder Morgan Line Segment.csv above to link SCADA orders and closeout timestamps to HELM movements.'))),
   ];
 }

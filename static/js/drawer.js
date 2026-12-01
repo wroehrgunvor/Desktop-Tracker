@@ -203,10 +203,10 @@ function render() {
   el.replaceChildren(...[renderHead(), staleBy ? staleNote() : null, h('div', { class: 'drawer-body' },
     renderWarnings(),
     renderFields(),
-    renderDeliveryUnits(),
     renderDeals(),
-    renderPlattsCheck(),
     renderTankLegs(),
+    renderDeliveryUnits(),
+    renderPlattsCheck(),
     renderExecutionAndDelays(),
     renderChecklist(),
     renderDocuments())].filter(Boolean));
@@ -568,24 +568,9 @@ function renderDeliveryUnits() {
           : null)
     : null;
 
-  let emptyEl = null;
-  if (!units.length) {
-    if (isPhysical) {
-      emptyEl = h('div', { class: 'dropzone compact unit-drop-empty', onclick: () => sectionPicker.click() },
-        h('span', {},
-          h('b', {}, 'Drop a COA / COQ file here'),
-          ` to add a ${defaultNoun} COA & read its specs — or use `,
-          h('b', {}, addLabel),
-          ' above to enter specs manually',
-          cands.length ? ` (or seed ${cands.join(' / ')} from Transport)` : '',
-          '.'));
-      wireDrop(emptyEl, (files) => uploadCoaForUnit(m, files, null));
-    } else {
-      emptyEl = h('div', { class: 'muted small' }, 'Add a cargo / parcel unit above if you need to track COA quality on this movement.');
-    }
-  }
-
-  const content = h('div', { class: 'content' }, sectionPicker, units.length ? cards : emptyEl, compBar);
+  const content = units.length
+    ? h('div', { class: 'content' }, sectionPicker, cards, compBar)
+    : sectionPicker;
   if (units.length > 1) {
     wireReorder(content, {
       item: '.unit-card',
@@ -594,8 +579,8 @@ function renderDeliveryUnits() {
     });
   }
 
-  return h('div', { class: 'section' },
-    h('header', {},
+  const sec = h('div', { class: 'section' },
+    h('header', { style: !units.length ? { borderBottom: 'none' } : null },
       `Cargo / Parcel COAs (${units.length})`,
       units.length ? h('span', { class: 'small muted' }, 'vessel · barge · rail · truck · transfer specs') : null,
       h('div', { class: 'right' },
@@ -613,7 +598,7 @@ function renderDeliveryUnits() {
               onclick: () => document.dispatchEvent(new CustomEvent('open-coa-tracker', { detail: { counterparty: primaryCp } })),
             }, `${primaryCp} quality log →`)
           : null,
-        units.length
+        isPhysical
           ? h('button', { class: 'btn xs', title: 'Drop or pick a COA / COQ file to read onto a new cargo / parcel unit', onclick: () => sectionPicker.click() }, 'Read COA file…')
           : null,
         h('button', {
@@ -621,6 +606,10 @@ function renderDeliveryUnits() {
           onclick: () => openEditor(null, { defaultType: defaultCarrier }),
         }, addLabel))),
     content);
+  if (!units.length && isPhysical) {
+    wireDrop(sec, (files) => uploadCoaForUnit(m, files, null));
+  }
+  return sec;
 }
 
 function renderDeals() {
@@ -961,14 +950,6 @@ function renderTankLegs() {
         h('span', { class: 'muted' }, 'uses Actual where entered, otherwise Planned')) : null));
 }
 
-const BOSTCO_CLAUSES = [
-  ['Sch. A-1 §1.1(b) H2S', 'Sch. A-1 §1.1(b) (>10.0 ppm H2S trigger) + Sec. 2.8 Written Policy'],
-  ['Sec. 1.3 Prompt Notice', 'TSA Sec. 1.3 (Prompt Notice of safety / operational delays)'],
-  ['Sec. 4.1 Berth Queue', 'TSA Sec. 4.1 (First-Come-First-Served berth sequencing)'],
-  ['Sch. A-1 Net Ullage', 'TSA Sch. A-1 Working Tank Capacity (IFR / <10 API)'],
-  ['Am. 9 §1.5 Rail >3d', 'Amendment No. 9 §1.5 (3d free UP rail, then $100/car/day)'],
-];
-
 async function runSubMovementAction(promise) {
   saving += 1;
   saveCount += 1;
@@ -1080,13 +1061,20 @@ function renderExecutionAndDelays() {
     }, `${delays.length} delay${delays.length > 1 ? 's' : ''} · ${fmtNum(totLost, 1)}h lost`));
   }
 
-  // Schedule alerts, TSA clauses (including the green <=10 ppm H2S line), then context that is not an alert
+  // Show only schedule-specific alerts & advisories not already displayed at the top of the drawer; skip green "ok" prose.
+  const topWarnDetails = new Set((m.warnings || []).map((w) => w.detail).filter(Boolean));
+  const topWarnTitles = new Set((m.warnings || []).map((w) => w.title).filter(Boolean));
+  const nonOkTsa = tsaItems.filter((ts) => ts.severity !== 'ok');
   const alertRows = [
-    ...lockouts.map((lk) => h('div', { class: `term-drawer-alert ${lk.severity}` },
-      h('b', {}, `${lk.title}: `), lk.detail)),
-    ...tsaItems.map((ts) => h('div', { class: `term-drawer-alert ${ts.severity}` },
-      ts.clause ? h('span', { class: 'term-clause-chip' }, ts.clause) : null,
-      h('b', {}, `${ts.title}: `), ts.detail)),
+    ...lockouts
+      .filter((lk) => !topWarnDetails.has(lk.detail) && !topWarnTitles.has(lk.title))
+      .map((lk) => h('div', { class: `term-drawer-alert ${lk.severity}` },
+        h('b', {}, `${lk.title}: `), lk.detail)),
+    ...nonOkTsa
+      .filter((ts) => !topWarnDetails.has(ts.detail) && !topWarnTitles.has(ts.title))
+      .map((ts) => h('div', { class: `term-drawer-alert ${ts.severity}` },
+        ts.clause ? h('span', { class: 'term-clause-chip' }, ts.clause) : null,
+        h('b', {}, `${ts.title}: `), ts.detail)),
     ...(bc.advisories || []).map((a) => h('div', { class: 'term-drawer-alert note' },
       h('b', {}, `${a.title}: `), a.detail)),
   ];
@@ -1097,7 +1085,7 @@ function renderExecutionAndDelays() {
     h('span', { class: 'muted' }, 'Before arrival:'),
     bc.gates.map((g) => h('span', { class: `tm-gate ${g.status}`, title: g.detail }, `${gateIcon[g.status] || '·'} ${g.label}`))) : null;
 
-  // Predecessor candidates: nearby movements within +/-25 days at same location (or BOSTCO)
+  // Predecessor candidates: nearby movements within +/-28 days at same location
   const mDay = m.move_date;
   const predChoices = [['', 'None (independent)']];
   const nearMoves = [...(state.board?.movements || [])]
@@ -1122,7 +1110,10 @@ function renderExecutionAndDelays() {
 
   const hasAnyTs = Boolean(
     m.nominated_at || m.terminal_cleared_at || m.tendered_at || m.berthed_at
-    || m.commenced_at || m.completed_at || m.line_cleared_at || m.pause_hours
+    || m.commenced_at || m.completed_at || m.departed_at || m.line_cleared_at || m.pause_hours
+  );
+  const hasAnyOverride = Boolean(
+    m.depends_on_id || m.bostco_order_nbr || m.vessel_rate_cap_bph || m.backload_first || m.multi_grade
   );
 
   const dtField = (label, col, tip = '') => {
@@ -1136,47 +1127,76 @@ function renderExecutionAndDelays() {
     return field(label, inp);
   };
 
-  const tsDetails = h('details', { class: 'term-ts-details', open: milestonesOpen || hasAnyTs },
+  const tsSummaryTags = [];
+  if (hasAnyOverride) tsSummaryTags.push('overrides set');
+  if (hasAnyTs) tsSummaryTags.push('timestamps recorded');
+  if (portalEvents.length) tsSummaryTags.push(`Portal #${m.bostco_order_nbr || portalEvents[0].order_nbr || ''} closed`);
+
+  const tsDetails = h('details', { class: 'term-ts-details', open: milestonesOpen },
     h('summary', {},
-      h('span', {}, 'Operational timestamps & mid-op pauses'),
-      h('span', { class: 'small muted' }, hasAnyTs ? 'recorded' : 'click to enter or extract from docs')),
-    h('div', { class: 'form-grid three', style: { marginTop: '8px' } },
-      dtField('Nominated (T4)', 'nominated_at', 'When T4 or terminal nomination was sent'),
-      dtField('Terminal cleared', 'terminal_cleared_at', 'When terminal confirmed or flagged nomination (tracks TSA Sec. 1.3 lag)'),
-      dtField('Arrived / NOR', 'tendered_at', 'Vessel/barge arrival / NOR tendered, or railcars constructively placed'),
-      dtField('Berthed / spotted', 'berthed_at', 'All fast on dock or railcars spotted on unloading rack'),
-      dtField('Commenced pump', 'commenced_at', 'Cargo transfer / pumping started'),
-      dtField('Completed pump', 'completed_at', 'Cargo transfer / pumping finished'),
-      dtField('Line / gauge cleared', 'line_cleared_at', 'Shoreline strip completed & closing shore gauge taken'),
-      field('Mid-op pause (hrs)', numInput('m.pause_hours', m.pause_hours, saveMove('pause_hours'), { dp: 1, placeholder: '0' })),
-      field('Pause reason', textInput('m.pause_reason', m.pause_reason, saveMove('pause_reason'), { placeholder: 'e.g. tank-full stop, line verify' }))));
+      h('span', {}, 'Overrides & operational timestamps'),
+      h('span', { class: 'small muted' }, tsSummaryTags.length ? tsSummaryTags.join(' · ') : 'rate cap, predecessor, timestamps')),
+    h('div', { style: { marginTop: '8px' } },
+      h('div', { class: `form-grid ${isBostco ? 'three' : 'two'}` },
+        field('Predecessor dependency', selectInput('m.depends_on_id', predChoices, m.depends_on_id ? String(m.depends_on_id) : '', (v) => saveMove('depends_on_id')(v ? Number(v) : null))),
+        isBostco ? field('Vessel / shore rate cap (bph)', numInput('m.vessel_rate_cap_bph', m.vessel_rate_cap_bph, saveMove('vessel_rate_cap_bph'), { dp: 0, placeholder: 'optional, e.g. 3700' })) : null,
+        isBostco ? field('BOSTCO Portal Order #', numInput('m.bostco_order_nbr', m.bostco_order_nbr, saveMove('bostco_order_nbr'), { dp: 0, placeholder: 'e.g. 153200' })) : null),
+      isBostco ? h('div', { class: 'term-flags-row' },
+        h('label', { class: 'check-inline', title: 'Barge/vessel must discharge prior cargo first before loading (+18h berth occupancy)' },
+          (() => {
+            const cb = h('input', { type: 'checkbox', checked: !!m.backload_first });
+            cb.addEventListener('change', () => saveMove('backload_first')(cb.checked));
+            return cb;
+          })(),
+          ' Backload pre-discharge (+18h)'),
+        h('label', { class: 'check-inline', title: 'Multi-grade parcel requiring shore-to-ship line-fill & manifold verification stops (+8h)' },
+          (() => {
+            const cb = h('input', { type: 'checkbox', checked: !!m.multi_grade });
+            cb.addEventListener('change', () => saveMove('multi_grade')(cb.checked));
+            return cb;
+          })(),
+          ' Multi-grade stops (+8h)')) : null,
+      h('div', { class: 'form-grid three', style: { marginTop: '8px' } },
+        dtField('Nominated (T4)', 'nominated_at', 'When T4 or terminal nomination was sent'),
+        dtField('Terminal cleared', 'terminal_cleared_at', 'When terminal confirmed nomination'),
+        dtField('Arrived / NOR', 'tendered_at', 'Arrival / NOR tendered, or railcars constructively placed'),
+        dtField('Berthed / spotted', 'berthed_at', 'All fast on dock or railcars spotted'),
+        dtField('Commenced pump', 'commenced_at', 'Cargo transfer / pumping started'),
+        dtField('Completed pump', 'completed_at', 'Cargo transfer / pumping finished'),
+        dtField('Vessel departed', 'departed_at', 'Cast off / departed dock'),
+        dtField('Line / gauge cleared', 'line_cleared_at', 'Shoreline strip completed & closing shore gauge taken'),
+        field('Mid-op pause (hrs)', numInput('m.pause_hours', m.pause_hours, saveMove('pause_hours'), { dp: 1, placeholder: '0' }))),
+      m.pause_hours ? h('div', { class: 'form-grid', style: { marginTop: '6px' } },
+        field('Pause reason', textInput('m.pause_reason', m.pause_reason, saveMove('pause_reason'), { placeholder: 'e.g. tank-full stop, line verify' }), 'span4')) : null));
   tsDetails.addEventListener('toggle', () => { milestonesOpen = tsDetails.open; });
 
-  // Delay quick-add inline form
+  // Streamlined delay quick-add form
   let newDelayEl = null;
   if (delayFormOpen) {
     const dCat = h('select', {}, options(delayCats, 'terminal_qa'));
     const dHrs = h('input', {
       type: 'text', class: 'num',
       value: ex.berth_wait_hours ? String(ex.berth_wait_hours) : (ex.pause_hours ? String(ex.pause_hours) : ''),
-      placeholder: 'e.g. 24',
+      placeholder: 'e.g. 12',
     });
-    const dH2s = h('input', {
-      type: 'text', class: 'num',
-      value: bc.h2s?.h2s_vapor_ppm != null ? String(bc.h2s.h2s_vapor_ppm) : '',
-      placeholder: 'ppm',
+    const dSummary = h('input', {
+      type: 'text',
+      placeholder: 'What held the movement up? (e.g. BD1 queue, post-nomination H2S hold, waiting on tank settle…)',
     });
     const dCost = h('input', {
       type: 'text', class: 'num',
       value: ex.rail_storage_usd > 0 ? String(Math.round(ex.rail_storage_usd)) : '',
       placeholder: 'optional $',
     });
+    const dH2s = h('input', {
+      type: 'text', class: 'num',
+      value: bc.h2s?.h2s_vapor_ppm != null ? String(bc.h2s.h2s_vapor_ppm) : '',
+      placeholder: 'ppm',
+    });
     const dClause = h('input', {
       type: 'text',
-      placeholder: isBostco ? 'e.g. TSA Sec. 1.3 Prompt Notice / Sch. A-1 §1.1(b)' : 'Contract / terminal SLA reference',
+      placeholder: 'Optional contract / TSA reference',
     });
-    const dSummary = h('textarea', { rows: 2, placeholder: 'What caused the hold or delay? (e.g. 5-day post-nomination H2S hold, BD1 queue, waiting on 200-3 out-transfer…)' });
-    const dRule = h('input', { type: 'text', placeholder: 'Optional forward planning takeaway' });
 
     const submitDelay = async () => {
       const summaryText = dSummary.value.trim();
@@ -1192,7 +1212,6 @@ function renderExecutionAndDelays() {
         cost_exposure_usd: Number.isNaN(costVal) ? null : costVal,
         tsa_clause: dClause.value.trim() || null,
         summary: summaryText,
-        planning_rule: dRule.value.trim() || null,
       }));
       if (res) {
         delayFormOpen = false;
@@ -1202,23 +1221,17 @@ function renderExecutionAndDelays() {
     };
 
     newDelayEl = h('div', { class: 'term-delay-form' },
-      h('div', { class: 'form-grid four' },
-        field('Root cause', dCat, 'span2'),
-        field('Lost hours', dHrs),
-        field(isBostco ? 'Vapor H₂S (ppm)' : 'Cost / exposure ($)', isBostco ? dH2s : dCost)),
-      isBostco ? h('div', { class: 'form-grid three', style: { marginTop: '6px' } },
-        field('Applicable TSA clause', dClause, 'span2'),
-        field('Fee credit / exposure ($)', dCost)) : h('div', { class: 'form-grid', style: { marginTop: '6px' } },
-        field('Contract / SLA clause', dClause, 'span4')),
-      isBostco ? h('div', { class: 'term-clause-presets' },
-        BOSTCO_CLAUSES.map(([shortLbl, fullText]) => h('button', {
-          type: 'button',
-          class: 'btn xs',
-          onclick: () => { dClause.value = fullText; },
-        }, `+ ${shortLbl}`))) : null,
+      h('div', { class: 'form-grid three' },
+        field('Cause', dCat, 'span2'),
+        field('Lost hours', dHrs)),
       h('div', { class: 'form-grid', style: { marginTop: '6px' } },
-        field('Delay & sequence summary', dSummary, 'span4'),
-        field('Forward planning rule (optional)', dRule, 'span4')),
+        field('What happened', dSummary, 'span4')),
+      h('details', { style: { marginTop: '6px', fontSize: '12px' } },
+        h('summary', { class: 'muted', style: { cursor: 'pointer' } }, '+ Optional cost / H₂S / contract note'),
+        h('div', { class: 'form-grid three', style: { marginTop: '6px' } },
+          field('Exposure ($)', dCost),
+          field('Vapor H₂S (ppm)', dH2s),
+          field('Contract / TSA ref', dClause))),
       h('div', { class: 'row-actions', style: { display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '8px' } },
         h('button', { class: 'btn xs', onclick: () => { delayFormOpen = false; render(); } }, 'Cancel'),
         h('button', { class: 'btn xs primary', onclick: submitDelay }, 'Save delay')));
@@ -1244,10 +1257,10 @@ function renderExecutionAndDelays() {
     h('div', { class: 'term-delay-summary' }, d.summary),
     d.planning_rule ? h('div', { class: 'small muted' }, `Rule: ${d.planning_rule}`) : null));
 
-  const statusTone = bc.status === 'danger' ? 'danger' : bc.status === 'warning' ? 'warn' : (tsaItems.length ? 'ok' : '');
+  const statusTone = bc.status === 'danger' ? 'danger' : bc.status === 'warning' ? 'warn' : '';
   const statusText = bc.status === 'danger' ? '✗ Blocked as planned'
     : bc.status === 'warning' ? '⚠ Check schedule'
-    : tsaItems.length ? '✓ TSA clear' : null;
+    : null;
 
   const totLost = delays.reduce((s, d) => s + (Number(d.lost_hours) || 0), 0);
   const autoOpen = bc.status === 'danger' || bc.status === 'warning' || delays.length > 0 || delayFormOpen;
@@ -1256,23 +1269,11 @@ function renderExecutionAndDelays() {
   const actionRow = h('div', { class: 'term-exec-toolbar' },
     kpiPills,
     h('div', { class: 'spacer' }),
-    m.documents?.length ? h('button', {
-      class: 'btn xs',
-      title: 'Scan filed T4 nominations and inspector reports on this movement to fill blank timestamps',
-      onclick: async () => {
-        const r = await runSubMovementAction(post(`/movements/${m.id}/extract-milestones`, {}));
-        if (r) {
-          const keys = Object.keys(r.applied || {});
-          toast(keys.length ? `Extracted ${keys.length} timestamp(s): ${keys.join(', ')}` : 'No new blank timestamps found in filed docs',
-            { kind: keys.length ? '' : 'warn' });
-        }
-      },
-    }, 'Read timestamps') : null,
-    h('button', {
+    isBostco ? h('button', {
       class: 'btn xs',
       title: 'Show this movement on the BOSTCO site map and dock schedule (Terminal tab)',
       onclick: () => document.dispatchEvent(new CustomEvent('open-terminal', { detail: { movementId: m.id, location: m.location } })),
-    }, 'On map →'),
+    }, 'On map →') : null,
     h('button', {
       class: `btn xs ${delayFormOpen ? '' : 'primary'}`,
       onclick: () => { delayFormOpen = !delayFormOpen; execOpen = true; render(); },
@@ -1294,32 +1295,14 @@ function renderExecutionAndDelays() {
       actionRow,
       gateRow,
       alertRows.length ? h('div', { class: 'term-alert-list' }, alertRows) : null,
-      h('div', { class: `form-grid ${isBostco ? 'three' : 'two'}` },
-        isBostco ? field('BOSTCO dock and line', selectInput('m.corridor_id', corridorChoices, m.corridor_id || '', (v) => saveMove('corridor_id')(v || null))) : null,
-        field('Predecessor (ullage / berth dependency)', selectInput('m.depends_on_id', predChoices, m.depends_on_id ? String(m.depends_on_id) : '', (v) => saveMove('depends_on_id')(v ? Number(v) : null))),
-        isBostco ? field('BOSTCO Portal Order #', numInput('m.bostco_order_nbr', m.bostco_order_nbr, saveMove('bostco_order_nbr'), { dp: 0, placeholder: 'e.g. 153200' })) : null),
-      isBostco && m.movement_type === 'VESSEL' ? h('div', { class: 'form-grid three', style: { marginTop: '6px' } },
-        field('Ship length overall (ft)', numInput('m.vessel_loa_ft', m.vessel_loa_ft, saveMove('vessel_loa_ft'), { dp: 0, placeholder: 'e.g. 820' })),
-        field('Ship beam (ft)', numInput('m.vessel_beam_ft', m.vessel_beam_ft, saveMove('vessel_beam_ft'), { dp: 0, placeholder: 'e.g. 138' })),
-        h('div', { class: 'small muted', style: { alignSelf: 'end', paddingBottom: '5px' } },
-          'Checked against the dock: Ship Dock 1 870\' × 140\', Ship Dock 2 900\' × 165\', minimum length 460\'.')) : null,
-      isBostco ? h('div', { class: 'term-flags-row' },
-        h('label', { class: 'check-inline', title: 'Barge/vessel must discharge prior cargo first before loading (+18h berth occupancy)' },
-          (() => {
-            const cb = h('input', { type: 'checkbox', checked: !!m.backload_first });
-            cb.addEventListener('change', () => saveMove('backload_first')(cb.checked));
-            return cb;
-          })(),
-          ' Backload pre-discharge (+18h)'),
-        h('label', { class: 'check-inline', title: 'Multi-grade parcel requiring shore-to-ship line-fill & manifold verification stops (+8h)' },
-          (() => {
-            const cb = h('input', { type: 'checkbox', checked: !!m.multi_grade });
-            cb.addEventListener('change', () => saveMove('multi_grade')(cb.checked));
-            return cb;
-          })(),
-          ' Multi-grade verification stops (+8h)'),
-        portalEvents.length ? h('span', { class: 'small muted' },
-          `Portal verified: ${portalEvents.length} segment(s) closed ${(portalEvents[0].event_iso || '').replace('T', ' ')}`) : null) : null,
+      isBostco ? (m.movement_type === 'VESSEL'
+        ? h('div', { class: 'form-grid four', style: { marginBottom: '6px' } },
+            field('BOSTCO dock and line', selectInput('m.corridor_id', corridorChoices, m.corridor_id || '', (v) => saveMove('corridor_id')(v || null)), 'span2'),
+            field('Ship LOA (ft)', numInput('m.vessel_loa_ft', m.vessel_loa_ft, saveMove('vessel_loa_ft'), { dp: 0, placeholder: '≤870 / ≤900' })),
+            field('Ship beam (ft)', numInput('m.vessel_beam_ft', m.vessel_beam_ft, saveMove('vessel_beam_ft'), { dp: 0, placeholder: '≤150 / ≤165' })))
+        : h('div', { class: 'form-grid', style: { marginBottom: '6px' } },
+            field('BOSTCO dock and line', selectInput('m.corridor_id', corridorChoices, m.corridor_id || '', (v) => saveMove('corridor_id')(v || null)), 'span4')))
+        : null,
       tsDetails,
       newDelayEl,
       delayCards.length ? h('div', { class: 'term-delay-list' }, delayCards) : null));

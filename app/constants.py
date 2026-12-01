@@ -103,7 +103,7 @@ TANK_SEED = [
 # One id per pipe-to-a-place at BOSTCO, named as SCADA names the pipe (BD1A = 16" line 1A to Barge Dock 1).
 BOSTCO_CORRIDOR_IDS = (
     "BD1A", "BD1B", "BD2A", "BD2B", "BD3A", "BD3B",
-    "SD1B_MAIN", "SD2A_MAIN", "SD12_SEG",
+    "SD1B_MAIN", "SD2A_MAIN", "SD12_SEG", "SD12_20",
     "SPINE_XFER", "RAIL_RC", "NO_LINE",
 )
 
@@ -171,7 +171,7 @@ TANK_LEASE_SEED = {
         "lease_end": "2027-08-31",
         "notice_days": 120,
         "notice_deadline": "2027-05-03",
-        "allowed_corridors": ["BD1A", "BD1B", "SD12_SEG", "SD1B_MAIN", "SPINE_XFER"],
+        "allowed_corridors": ["BD1A", "BD1B", "SD12_SEG", "SD12_20", "SD1B_MAIN", "SPINE_XFER"],
     },
     "200-7": {
         "nominal_shell_bbl": 200000.0,
@@ -180,7 +180,7 @@ TANK_LEASE_SEED = {
         "lease_end": "Exited",
         "notice_days": 0,
         "notice_deadline": "Exited",
-        "allowed_corridors": ["BD2A", "BD3B", "BD1B", "SD1B_MAIN", "SPINE_XFER"],
+        "allowed_corridors": ["BD2A", "BD3B", "BD1B", "SD12_20", "SD1B_MAIN", "SPINE_XFER"],
     },
 }
 

@@ -17,7 +17,7 @@ let els = null;
 export const ISSUES = [
   { code: 'platts_spec', label: 'Platts spec' },
   { code: 'bostco_tsa', label: 'TSA / H2S' },
-  { code: 'bostco_lockout', label: 'Berth / Line lockout' },
+  { code: 'bostco_lockout', label: 'Terminal blocker' },
   { code: 'tank_limit', label: 'Tank limit' },
   { code: 'unbalanced', label: 'Not balanced' },
   { code: 'unallocated', label: 'No tank assigned' },

@@ -807,10 +807,15 @@ class T4Nom:
     inspector: str | None = None
     inspector_text: str | None = None
     remark: str | None = None
+    vac_truck: bool = False
+    is_reply: bool = False
     events: list = field(default_factory=list)   # {type, bbl, tank (ours or None), other}
     legs: dict = field(default_factory=dict)     # our tank -> signed barrels
     problems: list = field(default_factory=list)
     created_at: datetime | None = None
+
+
+_VAC_TRUCK_RE = re.compile(r"\b(vac(?:uum)?[\s-]*truck|via\s+truck|by\s+truck)\b", re.I)
 
 
 def _t4_number(text: str) -> str | None:
@@ -831,6 +836,11 @@ def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
     t.number = t.number or _t4_number(msg.subject) or _t4_number(text)
     version = re.search(r"(?i)\bVer\.?\s*(\d+(?:\.\d+)?)", msg.subject)
     t.version = version.group(1) if version else None
+    t.is_reply = bool(
+        msg.is_mail
+        and re.match(r"(?i)^\s*re\s*:", msg.subject or "")
+        and not msg.sender_domain.endswith("transport4.com")
+    )
 
     for i, cell in enumerate(cells):
         if cell == "Carrier" and "Shipper" in cells[i + 1:i + 3]:
@@ -867,7 +877,7 @@ def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
         units = block[qty_at + 1] if qty_at + 1 < len(block) else ""
         ours = next((c for c in block[qty_at + 1:] if c in tank_ids), None)
         other = next((c for c in block[qty_at + 1:] if c not in tank_ids
-                      and (re.search(r"(?i)\btank\b", c) and _TANK_LIKE.search(c))), None)
+                      and (_TANK_LIKE.fullmatch(c) or (re.search(r"(?i)\btank\b", c) and _TANK_LIKE.search(c)))), None)
         kind = "Source" if cells[i] in ("Source", "Origin") else "Destination"
         t.events.append({"type": kind, "bbl": qty, "tank": ours, "other": other, "units": units})
         if ours is None:
@@ -878,6 +888,7 @@ def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
         t.legs[ours] = t.legs.get(ours, 0.0) + (-qty if kind == "Source" else qty)
     if t.volume is None and t.events:
         t.volume = max(e["bbl"] for e in t.events)
+    t.vac_truck = bool(_VAC_TRUCK_RE.search(t.remark or "") or _VAC_TRUCK_RE.search(text[:6000]))
     created_match = re.search(
         r"(?i)Report\s+Created\s+On:\s*(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?",
         text,
@@ -958,8 +969,15 @@ def _t4_changes(ds, m: dict, t: T4Nom, p: Proposal) -> None:
     if t.inspector and m.get("inspector") != t.inspector:
         p.changes.append(Change("t4.inspector", "Inspector", m.get("inspector") or "blank", t.inspector,
                                 checked=not m.get("inspector"), ops=[("movement", {"inspector": t.inspector})]))
+    if t.vac_truck and m.get("corridor_id") != "NO_LINE":
+        p.changes.append(Change("t4.vac_truck", "BOSTCO line", m.get("corridor_id") or "auto", "No pipe (vac truck)",
+                                checked=True, ops=[("movement", {"corridor_id": "NO_LINE"})]))
     if m["stage"] in ("Booked", "Planned"):
         p.changes.append(Change("t4.stage", "Stage", m["stage"], "Nominated", ops=[("movement", {"stage": "Nominated"})]))
+    if t.is_reply:
+        for ch in p.changes:
+            ch.checked = False
+        p.notes.insert(0, "This is a reply on a T4 thread (not a direct Transport4 push) — confirm it carries the latest version before applying.")
     if not p.changes:
         p.notes.append(f"{m['move_code']} already matches this nomination — nothing to change.")
 
@@ -976,6 +994,8 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
     p.fact("Inspector", f"{t.inspector_text} → {t.inspector}" if t.inspector and t.inspector_text != t.inspector
            else t.inspector_text)
     p.fact("Batch remark", t.remark)
+    if t.vac_truck:
+        p.fact("Transfer method", "Vac truck (no BOSTCO pipeline occupied)")
     if t.created_at:
         p.milestones["nominated_at"] = t.created_at.strftime("%Y-%m-%dT%H:%M")
         p.fact("Nominated at", _stamp(t.created_at))
@@ -1111,9 +1131,15 @@ _ARRIVAL_RE = re.compile(
 _BERTH_RE = re.compile(
     r"\b(ALL\s+FAST|BERTH\w*|DOCK\w*|MOOR\w*|FIRST\s+LINE|SPOTTED\s+(AT|ON))\b"
 )
+_DEPART_RE = re.compile(
+    r"\b(CAST\s+OFF|UNBERTH\w*|UNDOCK\w*|SAILED|(?:VESSEL|BARGE|SHIP)\s+RELEASED|HOSE\w*\s+DISCONNECT\w*)\b"
+)
 _LINE_CLEAR_RE = re.compile(
-    r"(GAUG\w*\s+CLOS\w*|CLOS\w*\s+SHORE\s+TANK|LINE\s+(STRIP\w*|CLEAR\w*|BLOW\w*)\s+(COMPLET\w*|FINISH\w*)"
-    r"|FINAL\s+INSPECTION\s+COMPLET\w*|COMPLETED\s+FINAL\s+INSPECTION|\bRELEASED\b|CAST\s+OFF|UNBERTH\w*)"
+    r"(LINE\s+(?:STRIP\w*|CLEAR\w*|BLOW\w*)\s+(?:COMPLET\w*|FINISH\w*)"
+    r"|(?:COMPLET\w*|FINISH\w*)\s+(?:SHORE\s+)?LINE\s+(?:STRIP\w*|CLEAR\w*|BLOW\w*)"
+    r"|STRIP\w*\s+(?:COMPLET\w*|FINISH\w*)"
+    r"|GAUG\w*\s+CLOS\w*|CLOS\w*\s+SHORE\s+TANK"
+    r"|FINAL\s+INSPECTION\s+COMPLET\w*|COMPLETED\s+FINAL\s+INSPECTION)"
 )
 _PAUSE_START_RE = re.compile(
     r"\b(SUSPEND\w*|STOPP?\w*\s+(CARGO|LOAD\w*|DISCHARG\w*|TRANSFER|PUMP\w*|FOR)|SHUT\s*DOWN)\b"
@@ -1122,7 +1148,11 @@ _PAUSE_RESUME_RE = re.compile(r"\b(RESUM\w*|RE-?START\w*|CONTINU\w*)\b")
 
 
 def extract_milestones(msg: Message, tank_ids=()) -> dict:
-    """Extract sub-day operational milestones and mid-operation pause hours from inspector time logs."""
+    """Extract sub-day operational milestones and mid-operation pause hours from inspector time logs.
+
+    Keeps vessel departure (``departed_at``) separate from shore line strip / tank closeout
+    (``line_cleared_at``), because vessels are often released before BOSTCO strips the shore line.
+    """
     span = operation_span(msg, tank_ids)
     entries = [
         (datetime.combine(day, at), text)
@@ -1133,6 +1163,7 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
 
     tendered: datetime | None = None
     berthed: datetime | None = None
+    departed: datetime | None = None
     line_cleared: datetime | None = None
     pause_total_h = 0.0
     pause_reasons: list[str] = []
@@ -1146,6 +1177,10 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
         if _BERTH_RE.search(upper) and "UNBERTH" not in upper and "UNDOCK" not in upper:
             if berthed is None or when < berthed:
                 berthed = when
+        if _DEPART_RE.search(upper):
+            if span.end is None or when >= span.end:
+                if departed is None or when > departed:
+                    departed = when
         if _LINE_CLEAR_RE.search(upper):
             if span.end is None or when >= span.end:
                 if line_cleared is None or when > line_cleared:
@@ -1179,6 +1214,8 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
         out["commenced_at"] = span.start.strftime("%Y-%m-%dT%H:%M")
     if span.end:
         out["completed_at"] = span.end.strftime("%Y-%m-%dT%H:%M")
+    if departed:
+        out["departed_at"] = departed.strftime("%Y-%m-%dT%H:%M")
     if line_cleared:
         out["line_cleared_at"] = line_cleared.strftime("%Y-%m-%dT%H:%M")
     if pause_total_h >= 0.1:
@@ -1317,10 +1354,70 @@ def _volume_changes(ds, m: dict, volumes: dict, final: bool, p: Proposal) -> Non
         p.changes.append(Change("report.stage", "Stage", m["stage"], "Gauged", ops=[("movement", {"stage": "Gauged"})]))
 
 
+_MONTH_FULL_RE = re.compile(
+    r"\b(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\b", re.I
+)
+_RATE_CAP_RE = re.compile(
+    r"(?:(?:max(?:imum)?\s+(?:pumping\s+|loading\s+|discharge\s+)?rate|rate\s+cap|capped\s+(?:receipt|loading|discharge|pumping)?\s*at)"
+    r"[^\d\n]{0,18}(\d{1,2},?\d{3})\s*(?:bbls?/hr|bph)"
+    r"|(\d{1,2},?\d{3})\s*(?:bbls?/hr|bph)\s*max(?:imum)?)",
+    re.I,
+)
+_SHORELINE_RE = re.compile(
+    r"\b((?:36|20|16|12)[\s\"'-]*(?:inch|in)?[\s-]*(?:[AB]\b\s*)?(?:shore\s*line|F\.?O\.?\s*line|fuel\s*oil\s*line|VGO(?:\s*line)?|LSFO(?:\s*line)?)"
+    r"|36[AB]\s+shore\s*line)\b(?:[^\d\n]{0,24}(\d{1,2},?\d{3})\s*bbls?)?",
+    re.I,
+)
+
+
+def _inspector_ops_context(msg: Message) -> dict:
+    """Extract rate caps, named shore lines, delay categories and month-mismatch warnings from inspector emails."""
+    combined = (msg.body or "") + "\n" + (msg.attachment_text() or "")
+    out: dict = {"rate_cap": None, "shorelines": [], "line_mismatch": False, "delay_tags": [], "month_mismatch": None}
+
+    cap_m = _RATE_CAP_RE.search(combined)
+    if cap_m:
+        val = _num(cap_m.group(1) or cap_m.group(2))
+        if val and 500 <= val <= 25000:
+            out["rate_cap"] = round(val)
+
+    seen_lines: set[str] = set()
+    for m in _SHORELINE_RE.finditer(combined):
+        lbl = re.sub(r"\s+", " ", m.group(1)).strip()
+        fill = m.group(2)
+        key = lbl.upper()
+        if key not in seen_lines:
+            seen_lines.add(key)
+            out["shorelines"].append(f"{lbl} ({fill} bbl)" if fill else lbl)
+        if re.search(r"(?i)12[\s\"'-]*(?:inch|in)?\s*VGO", lbl):
+            out["line_mismatch"] = True
+
+    upper = combined.upper()
+    if re.search(r"\b(LIGHTNING|WEATHER|STORM|HIGH\s+WIND)\b", upper):
+        out["delay_tags"].append("weather / lightning stop")
+    if re.search(r"\b(AWAITING\s+(?:TERMINAL|BERTH)|BERTH\s+(?:CONGESTION|UNAVAILABLE|WAIT))\b", upper):
+        out["delay_tags"].append("berth / terminal wait")
+    if re.search(r"\b(TANK\s+SWITCH|NEXT\s+TANK\s+UNAVAILABLE|STORAGE\s+SPACE|TANK\s+FULL|TOPPED\s+OFF)\b", upper):
+        out["delay_tags"].append("tank switch / storage space stop")
+
+    # Guard against subject-vs-body reporting month mismatch (e.g. "NOVEMBER 2026 MONTH END INVENTORY" with "SEPTEMBER" in body)
+    subj_months = {MONTHS[m.group(1)[:3].upper()]: m.group(1).title() for m in _MONTH_FULL_RE.finditer(msg.subject or "")}
+    body_head = re.split(r"(?m)^\s*From:", msg.body or "", maxsplit=1)[0][:1500]
+    body_months = {MONTHS[m.group(1)[:3].upper()]: m.group(1).title() for m in _MONTH_FULL_RE.finditer(body_head)}
+    if len(subj_months) == 1 and len(body_months) == 1:
+        sm, sm_name = next(iter(subj_months.items()))
+        bm, bm_name = next(iter(body_months.items()))
+        gap = min((sm - bm) % 12, (bm - sm) % 12)
+        if gap >= 2:
+            out["month_mismatch"] = (sm_name, bm_name)
+    return out
+
+
 def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
     tank_ids = [t["id"] for t in ds.tanks]
     span = operation_span(msg, tank_ids)
     milestones = extract_milestones(msg, tank_ids)
+    ops_ctx = _inspector_ops_context(msg)
     # The report itself: the PDF attached to the inspector's email, or the PDF dropped on its own.
     report = msg.attachment_text() if msg.is_mail else msg.body
     volumes = tank_volumes(report, tank_ids)
@@ -1339,6 +1436,21 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         p.fact("Completed", f"{_stamp(span.end)} — {span.end_text[:60]}")
     else:
         p.notes.append(f"No completion time was found in this {_noun(msg)}, so the movement date is left alone.")
+    if milestones.get("departed_at"):
+        p.fact("Vessel released / departed", milestones["departed_at"].replace("T", " "))
+    if milestones.get("line_cleared_at"):
+        p.fact("Line stripped / shore closed", milestones["line_cleared_at"].replace("T", " "))
+    if ops_ctx["shorelines"]:
+        p.fact("Shore line cited", ", ".join(ops_ctx["shorelines"][:3]))
+    if ops_ctx["rate_cap"]:
+        p.fact("Quoted rate cap", f"{ops_ctx['rate_cap']:,.0f} bbl/hr")
+    if ops_ctx["delay_tags"]:
+        p.fact("Delays noted", ", ".join(ops_ctx["delay_tags"]))
+    if ops_ctx["line_mismatch"]:
+        p.notes.append("Report cites a 12-inch VGO line (BOSTCO 101 lists VGO as 20-inch) — reconcile with BOSTCO before changing the line.")
+    if ops_ctx["month_mismatch"]:
+        sm_name, bm_name = ops_ctx["month_mismatch"]
+        p.notes.append(f"Reporting-period check: subject says {sm_name} while the body header says {bm_name} — verify the period before applying.")
     for tank, bbl in volumes.items():
         p.fact(f"Tank {tank}", f"{fmt_bbl(bbl, True)} — {'received' if bbl > 0 else 'delivered'}, shore tank GSV")
     if final and not volumes and (report or "").strip():
@@ -1430,6 +1542,11 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         if company and not m.get("inspector"):
             p.changes.append(Change("report.inspector", "Inspector", "blank", company[0],
                                     ops=[("movement", {"inspector": company[0]})]))
+        if ops_ctx["rate_cap"] and not m.get("vessel_rate_cap_bph"):
+            p.changes.append(Change(
+                "report.rate_cap", "Vessel / shore rate cap", "blank", f"{ops_ctx['rate_cap']:,.0f} bbl/hr",
+                checked=False, ops=[("movement", {"vessel_rate_cap_bph": float(ops_ctx["rate_cap"])})],
+            ))
     if p.mode == "existing" and span.end:
         m = ds.movements[p.movement_id]
         day, done = domain.parse_date(m["move_date"]), span.end.date()
@@ -1461,7 +1578,7 @@ _RECAP_SUBJECT = re.compile(r"\b(SELLER|BUYER)\s+CONFIRM|\bBC\s*REF\b|\bDEAL\s+R
 _RECAP_SOFT_SUBJECT = re.compile(r"\b(buys?|sells?|bought|sold)\b|\brecap\b|\bconfirm(ation)?\b", re.I)
 _FINAL_SUBJECT = re.compile(r"FINAL[\s_*-]*(INSPECTION[\s_-]*)?REP(O?R)?T", re.I)
 _UPDATE_SUBJECT = re.compile(r"\bUPDATE\b|\bPRELIM|\bUNCONFIRMED\b", re.I)
-_T4_SUBJECT = re.compile(r"\bT4\s+Nom", re.I)
+_T4_SUBJECT = re.compile(r"\bT4\s+(?:Major\s+Version\s+Change\s+)?Nom\b", re.I)
 
 
 def _recap_label_count(text: str) -> int:
@@ -1477,8 +1594,13 @@ def detect(msg: Message, tank_ids=(), inspectors=()) -> str:
         return "inspector"
     from_inspector = inspector_company(msg.sender_domain, inspectors) is not None
     update = bool(_UPDATE_SUBJECT.search(subject))
-    t4_like = bool(_T4_SUBJECT.search(subject) or msg.sender_domain.endswith("transport4.com")
-                   or (re.search(r"(?i)Nomination:\s*KM", msg.body) and "Nominated Events" in msg.body))
+    has_t4_table = bool(re.search(r"(?i)Nomination:\s*KM", msg.body) and "Nominated Events" in msg.body)
+    is_reply_non_t4 = bool(re.match(r"(?i)^\s*re\s*:", subject) and not msg.sender_domain.endswith("transport4.com"))
+    t4_like = bool(
+        msg.sender_domain.endswith("transport4.com")
+        or has_t4_table
+        or (_T4_SUBJECT.search(subject) and not is_reply_non_t4)
+    )
     if from_inspector and (update or not t4_like):
         return "inspector"
     if (update or from_inspector) and operation_span(msg, tank_ids).end:

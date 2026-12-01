@@ -1,13 +1,12 @@
-// The Adjustments tab: unit conversion by API gravity, and the API and viscosity price adjustments.
-// A calculator: what is typed stays in this window until HELM is closed. Nothing is saved or sent to HELM.
+// Calculator modal: unit conversion by API gravity, density ↔ API, and API / viscosity price adjustments.
+// Stateful in memory until HELM is closed; opens over any view or movement without losing your place.
 import { h, setChildren, parseNumber, options } from './util.js';
+import { openModal } from './modals.js';
 import {
   API_MIN, API_MAX, sgFromApi, apiFromSg, dens15FromSg, densAtTempFromSg, sgFromDensAtTemp, vcfFromSg,
   cToF, fToC, lbPerGal, bblPerMt, convertQty, apiAdjustment,
   startingSlider, sliderProblem, viscAdjustment,
 } from './convert.js';
-
-const root = () => document.getElementById('view-adjust');
 
 const nf = (max, min = max) => new Intl.NumberFormat('en-US', { minimumFractionDigits: min, maximumFractionDigits: max });
 const f1 = nf(1);
@@ -466,21 +465,57 @@ function viscPanel() {
       out));
 }
 
-// ---------------------------------------------------------------- the tab
+// ---------------------------------------------------------------- modal container & state
 
 let refreshFns = [];
 let bannerEl = null;
+let calcDom = null;
+let closeCalcModal = null;
+
+function ensureCalcDom() {
+  if (calcDom) return calcDom;
+  refreshFns = [];
+  bannerEl = h('div', { class: 'adj-banner hidden' });
+  const cPanel = converterPanel();
+  const dPanel = densityApiPanel();
+  const aPanel = apiPanel();
+  const vPanel = viscPanel();
+  calcDom = h('div', {},
+    bannerEl,
+    h('div', { class: 'adj-layout' }, h('div', { class: 'adj-col' }, cPanel, dPanel), aPanel, vPanel),
+    h('div', { class: 'adj-foot small muted', style: { marginTop: '8px' } },
+      'Scratchpad calculator: values stay here while HELM is open and are not saved to the database. Tick ',
+      h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'),
+      ' on a deal leg to flag a contract price adjustment.'));
+  return calcDom;
+}
 
 function setBoxValue(name, val) {
-  const el = root()?.querySelector(`[data-adj="${name}"]`);
+  const el = ensureCalcDom().querySelector(`[data-adj="${name}"]`);
   if (el) {
     el.value = val;
     el.classList.remove('bad');
   }
 }
 
+export function openAdjustModal(detail = null) {
+  const dom = ensureCalcDom();
+  if (!closeCalcModal) {
+    closeCalcModal = openModal({
+      title: 'Calculator — Unit Conversions & Price Sliders',
+      xwide: true,
+      body: dom,
+      onClose: () => { closeCalcModal = null; },
+    });
+  }
+  if (detail && typeof detail === 'object' && Object.keys(detail).length) {
+    applyToAdjust(detail);
+  }
+}
+
 /** Pre-populate the converter, API adjustment and viscosity adjustment calculators from a cargo COA / deal leg. */
 export function applyToAdjust(detail = {}) {
+  ensureCalcDom();
   const { api, sg, visc: viscVal, qtyBbl, qty, unit, label } = detail || {};
   const hasApi = typeof api === 'number' && Number.isFinite(api);
   const hasSg = typeof sg === 'number' && Number.isFinite(sg) && sg > 0;
@@ -565,15 +600,5 @@ export function applyToAdjust(detail = {}) {
 }
 
 export function initAdjust() {
-  refreshFns = [];
-  bannerEl = h('div', { class: 'adj-banner hidden' });
-  const cPanel = converterPanel();
-  const dPanel = densityApiPanel();
-  const aPanel = apiPanel();
-  const vPanel = viscPanel();
-  root().append(
-    bannerEl,
-    h('div', { class: 'adj-layout' }, h('div', { class: 'adj-col' }, cPanel, dPanel), aPanel, vPanel),
-    h('div', { class: 'adj-foot small muted' }, 'A calculator: nothing typed here is saved, backed up or shared. To mark a deal as having a slider, tick ',
-      h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on its deal leg.'));
+  ensureCalcDom();
 }
