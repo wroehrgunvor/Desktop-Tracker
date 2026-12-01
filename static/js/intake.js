@@ -72,6 +72,7 @@ function reviewDialog(docId, first) {
   return new Promise((resolve) => {
     let p = first;
     let ticked = new Set();
+    let applyMilestones = true;
     let newFields = {};
     let docType = null;
     let busy = false;
@@ -107,7 +108,7 @@ function reviewDialog(docId, first) {
     const apply = async () => {
       if (busy) return;
       const mode = p.target.mode;
-      const payload = { kind: p.kind, doc_type: docType, changes: [...ticked] };
+      const payload = { kind: p.kind, doc_type: docType, changes: [...ticked], apply_milestones: applyMilestones };
       if (mode === 'new') {
         if (!newFields.movement_type) { toast('Choose the movement type (vessel, barge, rail…)', { kind: 'warn' }); return; }
         if (!newFields.move_date) { toast('Set the movement date', { kind: 'warn' }); return; }
@@ -187,6 +188,19 @@ function reviewDialog(docId, first) {
             h('span', { class: 'now' }, said(c.to)));
         })) : null;
 
+      const msEntries = Object.entries(p.milestones || {});
+      const milestoneBox = msEntries.length ? h('div', { class: 'intake-changes' },
+        h('div', { class: 'intake-h' }, 'Operational timestamps (fills blank fields on movement)'),
+        h('label', { class: 'intake-change' },
+          (() => {
+            const box = h('input', { type: 'checkbox', checked: applyMilestones });
+            box.addEventListener('change', () => { applyMilestones = box.checked; renderActions(); });
+            return box;
+          })(),
+          h('span', { class: 'lbl' }, 'Save extracted timestamps'),
+          h('span', { class: 'now' }, msEntries.map(([k, v]) => `${k.replace(/_at$/, '').replace('_', ' ')}: ${String(v).replace('T', ' ')}`).join(' · '))))
+        : null;
+
       const notes = p.notes.map((n) => h('div', { class: 'note' }, n));
       const actions = h('div', { class: 'intake-actions' });
 
@@ -207,19 +221,21 @@ function reviewDialog(docId, first) {
               h('div', { class: 'f' }, h('label', {}, 'Read as'), kindSel),
               h('div', { class: 'f' }, h('label', {}, 'File as'), typeSel)),
             target)),
-        newForm, changes, notes, actions);
+        newForm, changes, milestoneBox, notes, actions);
 
       function renderActions() {
         const n = p.changes.filter((c) => !c.fixed && ticked.has(c.id)).length;
+        const msCount = applyMilestones && msEntries.length ? 1 : 0;
         let label;
         let disabled = busy;
         if (mode === 'new') label = 'Create movement';
         else if (mode === 'existing') {
           const typeChanges = docType !== p.document.doc_type;
           label = n ? `Apply ${n} change${n > 1 ? 's' : ''} to ${p.target.move_code}`
+            : msCount ? `File & save timestamps on ${p.target.move_code}`
             : !filedHere ? `File on ${p.target.move_code}${p.changes.length ? ' without changes' : ''}`
             : typeChanges ? 'Save document type' : 'Nothing to change';
-          if (!n && filedHere && !typeChanges) disabled = true;
+          if (!n && !msCount && filedHere && !typeChanges) disabled = true;
         } else { label = 'Pick a movement first'; disabled = true; }
         actions.replaceChildren(
           h('button', { class: 'btn', onclick: close }, mode === 'choose' && p.document.movement_id == null ? 'Leave in Unassigned' : 'Cancel'),

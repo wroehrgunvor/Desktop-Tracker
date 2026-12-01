@@ -1051,3 +1051,265 @@ def build_charybdis_blend_workbook(
     return buf.getvalue()
 
 
+def build_delay_workbook_bytes(conn, today: date | None = None, month: str | None = None) -> bytes:
+    """Unlocked commercial delay & berth-sequence evidence workbook (.xlsx) across HELM terminals & BOSTCO."""
+    from . import bostco, bostco_dock_log
+
+    today = today or config.today_local()
+    ds = domain.load(conn)
+    warnings, proj = domain.analyze(ds, today, config.load_settings())
+    ledger = bostco.delay_ledger_and_analytics(conn, ds, today=today)
+    orders = bostco.portal_orders_rollup(conn, ds)
+    dock_rollup = bostco_dock_log.dock_logs_rollup(conn)
+    thermometer = bostco.congestion_thermometer(orders)
+    throughput = bostco.prepaid_throughput_summary(ds, month or today.isoformat()[:7], today=today)
+
+    wb = Workbook()
+    wb.remove(wb.active)
+
+    # Sheet 1: Delay & TSA Evidence Ledger (All Terminals)
+    ws_d = _sheet(
+        wb,
+        "Delay Ledger",
+        [
+            "Location", "Move Code", "Move Date", "Movement / Conveyance", "Counterparty",
+            "Tanks", "Dock / Line", "Category", "Lost Hours", "Lost Days",
+            "Vapor H2S (ppm)", "Portal Order #", "Applicable TSA / Contract Clause",
+            "Fee Credit / Exposure ($)", "Delay Root Cause & Sequence Summary", "Forward Planning Rule",
+        ],
+        [12, 13, 12, 30, 18, 16, 14, 24, 11, 10, 13, 15, 30, 16, 52, 42],
+    )
+    for r in ledger["delays"]:
+        ws_d.append([
+            r.get("location"),
+            r.get("move_code") or "—",
+            r.get("move_date") or r.get("date_window") or "",
+            r.get("move_label"),
+            r.get("counterparty") or "",
+            r.get("tanks_text") or "",
+            r.get("corridor_name") or r.get("corridor_id") or "",
+            r.get("category_label"),
+            r.get("lost_hours"),
+            round(float(r.get("lost_hours") or 0.0) / 24.0, 2),
+            r.get("h2s_ppm"),
+            r.get("bostco_order_text") or "",
+            r.get("tsa_clause") or "",
+            r.get("cost_exposure_usd"),
+            r.get("summary") or "",
+            r.get("planning_rule") or "",
+        ])
+        rr = ws_d.max_row
+        ws_d.cell(rr, 9).number_format = "0.0"
+        ws_d.cell(rr, 10).number_format = "0.00"
+        ws_d.cell(rr, 14).number_format = "$#,##0.00"
+        if (r.get("lost_hours") or 0) >= 72:
+            ws_d.cell(rr, 9).fill = DANGER_FILL
+        elif (r.get("lost_hours") or 0) >= 24:
+            ws_d.cell(rr, 9).fill = WARN_FILL
+        for col_i in (4, 13, 15, 16):
+            ws_d.cell(rr, col_i).alignment = Alignment(vertical="top", wrap_text=True)
+    if ws_d.max_row >= 2:
+        ws_d.auto_filter.ref = f"A1:P{ws_d.max_row}"
+
+    # Sheet 2: Operational Milestones & Turnaround
+    ws_m = _sheet(
+        wb,
+        "Movement Milestones",
+        [
+            "Move Code", "Date", "Stage", "Location", "Type", "Transport / Description",
+            "Tanks", "Dock / Line", "Nominated At", "Terminal Cleared", "Notice Lag (h)",
+            "Tendered / NOR", "Berthed", "Berth Wait (h)", "Commenced", "Completed",
+            "Pause (h)", "Active Pump (h)", "Rate (bbl/h)", "Line Cleared", "Strip (h)",
+            "Logged Delays (h)", "Portal Order #",
+        ],
+        [13, 11, 11, 12, 11, 30, 15, 14, 17, 17, 12, 17, 17, 12, 17, 17, 10, 12, 11, 17, 10, 13, 13],
+    )
+    for m in sorted(ds.movements.values(), key=lambda x: (x["move_date"], x["sort_order"]), reverse=True):
+        chk = ds.bostco_checks.get(m["id"]) or {}
+        ex = chk.get("execution") or bostco.movement_execution(ds, m, today=today)
+        has_ts = any(m.get(k) for k in ("nominated_at", "tendered_at", "berthed_at", "commenced_at", "completed_at", "line_cleared_at"))
+        if not has_ts and ex.get("logged_delay_hours", 0) <= 0 and m.get("location") != "BOSTCO":
+            continue
+        tanks_s = ", ".join(dict.fromkeys(l["tank_id"] for l in ds.legs.get(m["id"], [])))
+        ws_m.append([
+            m["move_code"],
+            domain.parse_date(m["move_date"]),
+            STAGE_LABELS.get(m["stage"], m["stage"]),
+            m["location"],
+            m["movement_type"],
+            m.get("transport") or m.get("description") or "",
+            tanks_s,
+            ex.get("corridor_name") or "",
+            (m.get("nominated_at") or "").replace("T", " "),
+            (m.get("terminal_cleared_at") or "").replace("T", " "),
+            ex.get("notice_lag_hours"),
+            (m.get("tendered_at") or "").replace("T", " "),
+            (m.get("berthed_at") or "").replace("T", " "),
+            ex.get("berth_wait_hours"),
+            (m.get("commenced_at") or "").replace("T", " "),
+            (m.get("completed_at") or "").replace("T", " "),
+            ex.get("pause_hours"),
+            ex.get("active_pump_hours"),
+            ex.get("achieved_rate_bbl_hr"),
+            (m.get("line_cleared_at") or "").replace("T", " "),
+            ex.get("strip_hours") if ex.get("strip_is_actual") else None,
+            ex.get("logged_delay_hours") or None,
+            m.get("bostco_order_nbr"),
+        ])
+        rr = ws_m.max_row
+        ws_m.cell(rr, 2).number_format = "dd-mmm-yy"
+        if (ex.get("berth_wait_hours") or 0) >= 24:
+            ws_m.cell(rr, 14).fill = WARN_FILL
+
+    # Sheet 3: BOSTCO Portal Line Segment Audit
+    ws_p = _sheet(
+        wb,
+        "BOSTCO Portal Audit",
+        [
+            "Order #", "Order Seq", "Closeout Timestamp", "Line", "Segments",
+            "Static Linefill (BBL)", "Status Transition", "Container",
+            "Idle Gap vs Prior (h)", ">=48h Idle Gap?", "Out of Sequence?",
+            "Jumped By (Orders)", "Linked HELM Move", "Piping Route Chain",
+        ],
+        [11, 13, 18, 15, 10, 16, 16, 12, 16, 13, 14, 14, 24, 58],
+    )
+    for o in orders:
+        ws_p.append([
+            o["order_nbr"],
+            o["order_full"],
+            (o["closeout_iso"] or "").replace("T", " "),
+            o["corridor_name"],
+            o["segment_count"],
+            o["total_linefill_bbl"],
+            o["status_transition"],
+            o["containers"] or "",
+            o["gap_from_prev_hours"],
+            "YES" if o["is_idle_gap"] else "",
+            "OUT-OF-SEQ" if o["out_of_sequence"] else "",
+            o["jumped_by_orders"] or None,
+            o["move_label"] or "",
+            o["route_chain"] or "",
+        ])
+        rr = ws_p.max_row
+        if o["is_idle_gap"]:
+            ws_p.cell(rr, 9).fill = WARN_FILL
+            ws_p.cell(rr, 10).fill = WARN_FILL
+        if o["out_of_sequence"]:
+            ws_p.cell(rr, 11).fill = DANGER_FILL
+
+    # Sheet 4: BOSTCO Historical Dock Scheduler Log & Achieved Rates
+    ws_dl = _sheet(
+        wb,
+        "BOSTCO Dock Log",
+        [
+            "Dock & Berth (portal heading)", "Dock Code", "Likely Line", "Type", "Vessel / Barge", "Direction",
+            "Shore Tanks", "Multi-Grade?", "Parcel BBL", "Tender #", "Ready / NOR",
+            "Call Dock", "Docked At", "Berth Wait (h)", "Hose On", "Start Pump",
+            "Pre-Pump Hold (h)", "Finish Pump", "Active Pump (h)", "Achieved Rate (bbl/h)",
+            "Hose Off / Departed", "Dock Occupancy (h)", "Inspector", "Linked HELM Move",
+        ],
+        [16, 13, 12, 9, 24, 11, 16, 12, 13, 10, 17, 17, 17, 13, 17, 17, 15, 17, 14, 18, 17, 16, 13, 28],
+    )
+    cor_names = {c["id"]: c["short_name"] for c in bostco.CORRIDOR_CATALOG}
+    for dl in dock_rollup.get("entries") or []:
+        ws_dl.append([
+            dl.get("section_dock") or "",
+            dl.get("dock_code") or "",
+            cor_names.get(dl.get("corridor_id"), dl.get("corridor_id") or ""),
+            dl.get("movement_type") or "",
+            dl.get("vessel_name") or "",
+            dl.get("direction") or "",
+            ", ".join(dl.get("tank_ids") or []) or dl.get("tanks_raw") or "",
+            "Yes" if dl.get("multi_grade") else "",
+            dl.get("bbls"),
+            dl.get("tender_nbr") or "",
+            (dl.get("ready_at") or dl.get("nor_at") or "").replace("T", " "),
+            (dl.get("call_dock_at") or "").replace("T", " "),
+            (dl.get("docked_at") or "").replace("T", " "),
+            dl.get("berth_wait_hrs"),
+            (dl.get("hose_on_at") or "").replace("T", " "),
+            (dl.get("start_at") or "").replace("T", " "),
+            dl.get("pre_pump_hrs"),
+            (dl.get("finish_at") or "").replace("T", " ") if not dl.get("finish_missing") else "— (Hose Off)",
+            dl.get("active_pump_hrs"),
+            dl.get("achieved_rate_bbl_hr"),
+            (dl.get("hose_off_at") or "").replace("T", " "),
+            dl.get("dock_occupancy_hrs"),
+            dl.get("inspector") or dl.get("inspector_raw") or "",
+            dl.get("move_label") or dl.get("move_code") or "",
+        ])
+        rr = ws_dl.max_row
+        ws_dl.cell(rr, 9).number_format = "#,##0"
+        for col_h in (14, 17, 19, 22):
+            ws_dl.cell(rr, col_h).number_format = "0.00"
+        ws_dl.cell(rr, 20).number_format = "#,##0.0"
+        if (dl.get("berth_wait_hrs") or 0) >= 24:
+            ws_dl.cell(rr, 14).fill = WARN_FILL
+        if (dl.get("pre_pump_hrs") or 0) >= 12:
+            ws_dl.cell(rr, 17).fill = WARN_FILL
+    if ws_dl.max_row >= 2:
+        ws_dl.auto_filter.ref = f"A1:X{ws_dl.max_row}"
+
+    # Sheet 5: BOSTCO Prepaid 1x Shell Throughput & Lease Terms
+    ws_tp = _sheet(
+        wb,
+        f"BOSTCO Throughput ({throughput['month']})",
+        [
+            "Tank", "Grade", "Active Lease?", "Nominal Shell (BBL)", "Net Working Fill (BBL)",
+            "Inbound Receipts (BBL)", "Inbound Transfers (BBL)", "Total Inbound (BBL)",
+            "1x Turn Utilization %", "Remaining Free Headroom (BBL)", "Excess Throughput (BBL)",
+            "Excess Fee @ $0.24/bbl", "Monthly Base MWC ($)", "Lease End", "Renewal Notice Deadline",
+        ],
+        [10, 9, 12, 16, 17, 17, 17, 16, 16, 18, 17, 18, 18, 16, 22],
+    )
+    for t in throughput["tanks"]:
+        ws_tp.append([
+            t["tank_id"],
+            t["grade"],
+            "Yes" if t["is_active_lease"] else "Exited",
+            t["nominal_shell_bbl"],
+            t["net_safe_fill"],
+            t["receipt_bbl"],
+            t["transfer_in_bbl"],
+            t["total_inbound_bbl"],
+            t["utilization_pct"] / 100.0,
+            t["headroom_bbl"],
+            t["excess_bbl"],
+            t["excess_fee_usd"],
+            t["mwc_usd"],
+            t["lease_end"],
+            t["notice_deadline"],
+        ])
+        rr = ws_tp.max_row
+        for ci in (4, 5, 6, 7, 8, 10, 11):
+            ws_tp.cell(rr, ci).number_format = "#,##0"
+        ws_tp.cell(rr, 9).number_format = "0.0%"
+        ws_tp.cell(rr, 12).number_format = "$#,##0.00"
+        ws_tp.cell(rr, 13).number_format = "$#,##0.00"
+        if t["excess_bbl"] > 0:
+            ws_tp.cell(rr, 11).fill = DANGER_FILL
+            ws_tp.cell(rr, 12).fill = DANGER_FILL
+        elif t["utilization_pct"] >= 85.0:
+            ws_tp.cell(rr, 9).fill = WARN_FILL
+
+    # Sheet 5: BOSTCO Background Congestion Velocity
+    if thermometer.get("windows"):
+        ws_v = _sheet(
+            wb,
+            "BOSTCO Order Velocity",
+            ["Window Start", "Window End", "Span (Days)", "BOSTCO Total Order Delta", "BOSTCO Orders / Day", "Gunvor Orders", "Gunvor Share %", "Congestion Regime"],
+            [14, 14, 12, 20, 18, 14, 14, 16],
+        )
+        for w in thermometer["windows"]:
+            ws_v.append([
+                w["start"], w["end"], w["days"], w["order_delta"], w["orders_per_day"],
+                w["gunvor_orders"], w["gunvor_share_pct"] / 100.0, w["regime"].upper(),
+            ])
+            ws_v.cell(ws_v.max_row, 7).number_format = "0.0%"
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+

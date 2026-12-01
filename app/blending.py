@@ -144,6 +144,29 @@ EXTRA_PROFILES: dict[str, dict] = {
             {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg", "max": 60.0, "guard_max": 52.0, "short": "Al+Si"},
         ],
     },
+    "PMI_Q4_TERM": {
+        "code": "PMI_Q4_TERM",
+        "name": "PMI Gulf/East Coast Term FO",
+        "short_name": "PMI Term FO",
+        "symbols": "PMI 32-OCT-26",
+        "basis": "PMI Q4 Gulf/EC Term · 10–13 °API · 10–800 cSt · ≤4.5% S · Al+Si ≤60 · V ≤350",
+        "forbid_hand_blend": False,
+        "require_tsp": False,
+        "check_ulo": False,
+        "typicals": {"api": {"min": 11.5}, "visc50": {"max": 300.0}, "sulfur": {"max": 4.0}},
+        "rules": [
+            {"key": "sulfur", "label": "Sulfur", "unit": "wt%", "max": 4.50, "guard_max": 4.30, "short": "S"},
+            {"key": "api", "label": "API gravity", "unit": "°API", "min": 10.0, "max": 13.0,
+             "guard_min": 10.3, "guard_max": 12.7, "slider": "api_slider", "short": "API"},
+            {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt", "min": 10.0, "max": 800.0,
+             "guard_min": 15.0, "guard_max": 760.0, "slider": "visc_slider", "short": "Visc"},
+            {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.8,
+             "slider": "flash_slider", "short": "Flash"},
+            {"key": "water", "label": "Water", "unit": "vol%", "max": 0.50, "guard_max": 0.40, "short": "Water"},
+            {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg", "max": 60.0, "guard_max": 52.0, "short": "Al+Si"},
+            {"key": "vanadium", "label": "Vanadium", "unit": "mg/kg", "max": 350.0, "guard_max": 315.0, "short": "V"},
+        ],
+    },
     "CUSTOM": {
         "code": "CUSTOM",
         "name": "Custom Contract Target Specs",
@@ -158,6 +181,60 @@ EXTRA_PROFILES: dict[str, dict] = {
 }
 
 BLEND_PROFILES: dict[str, dict] = {**PLATTS_PROFILES, **EXTRA_PROFILES}
+
+COUNTERPARTY_OVERLAYS: list[dict] = [
+    {
+        "code": "SUNOCO_API_CAP",
+        "label": "Sunoco RMG 380 (API ≤ 13°)",
+        "counterparty": "Sunoco",
+        "deal_ref": "191126CESU1",
+        "limits_patch": {"api": {"max": 13.0}},
+        "econ_sliders": {"api_basis": 12.0},
+        "note": "Adds 13.0° API max cap to RMG 380 HSFO. 12.0° API is a pricing basis, not a quality floor.",
+    },
+    {
+        "code": "MAERSK_RMK500_SLIDER",
+        "label": "Maersk RMK 500 (10.5° API Basis)",
+        "counterparty": "Maersk",
+        "deal_ref": "301126CEMA1",
+        "base_preset": "RMK_500",
+        "econ_sliders": {"api_basis": 10.5},
+        "note": "ISO 8217:2010 RMK 500 (500 cSt, 8.5° API / 1010 kg/m³). 10.5° API fixed slider is a pricing basis, not a hard floor.",
+    },
+    {
+        "code": "VALERO_PAJARITOS_ULO",
+        "label": "Valero Pajaritos ULO",
+        "counterparty": "Valero",
+        "deal_ref": "BGC 2511088 / 2511092",
+        "limits_patch": {
+            "phosphorus": {"max": 5.0},
+            "zinc": {"max": 2.0},
+            "calcium": {"max": 20.0},
+            "organic_chlorides": {"max": 5.0},
+        },
+        "forbid_h2s_scavenger": True,
+        "note": "P ≤ 5, Zn ≤ 2, Ca ≤ 20 (D5708A); Org Cl ≤ 5 (D7536); no lubes, chemicals or H₂S scavenger (confirm units on original).",
+    },
+    {
+        "code": "P66_PAJARITOS",
+        "label": "P66 Pajaritos (125°F / No Scav)",
+        "counterparty": "Phillips 66",
+        "deal_ref": "ZS261033100893",
+        "forbid_h2s_scavenger": True,
+        "delivery_temp_f": 125.0,
+        "soft_specs": ["flash"],
+        "econ_sliders": {"flash_basis_f": 140.0},
+        "note": "Untreated for H₂S; max cargo delivery temp 125°F; flash < 140°F carries a price discount (not a hard min).",
+    },
+    {
+        "code": "MONJASA_HFO6_30",
+        "label": "Monjasa HFO #6 (3.0% S)",
+        "counterparty": "Monjasa",
+        "deal_ref": "ZS260932785228",
+        "limits_patch": {"sulfur": {"max": 3.00}},
+        "note": "Tightens sulfur cap to 3.0% S per attached HFO #6 table (confirm vs 3.5% headline before reuse).",
+    },
+]
 
 def _profile_envelope(p: dict) -> dict:
     """Numeric limit envelope for plotting spec windows & bullet gauges in HELM and Charybdis."""
@@ -255,6 +332,11 @@ CUSTOM_RULE_CATALOG = {
     "vanadium": {"label": "Vanadium", "unit": "mg/kg", "short": "V"},
     "sodium": {"label": "Sodium", "unit": "mg/kg", "short": "Na"},
     "nickel": {"label": "Nickel", "unit": "mg/kg", "short": "Ni"},
+    "calcium": {"label": "Calcium", "unit": "mg/kg", "short": "Ca"},
+    "zinc": {"label": "Zinc", "unit": "mg/kg", "short": "Zn"},
+    "phosphorus": {"label": "Phosphorus", "unit": "mg/kg", "short": "P"},
+    "organic_chlorides": {"label": "Organic Chlorides (D7536)", "unit": "mg/kg", "short": "Org Cl"},
+    "chlorides": {"label": "Total Chlorides", "unit": "mg/kg", "short": "Cl"},
     "asphaltenes": {"label": "Asphaltenes", "unit": "wt%", "short": "Asph"},
     "h2s": {"label": "H2S", "unit": "mg/kg", "short": "H2S"},
     "tan": {"label": "Acid number", "unit": "mg KOH/g", "short": "TAN"},
@@ -585,6 +667,7 @@ MASS_SPEC_DEFS = (
     ("phosphorus", "Phosphorus", "mg/kg", 1),
     ("potassium", "Potassium", "mg/kg", 1),
     ("copper", "Copper", "mg/kg", 1),
+    ("organic_chlorides", "Organic Chlorides", "mg/kg", 1),
     ("chlorides", "Chlorides", "mg/kg", 1),
     ("nitrogen", "Nitrogen", "mg/kg", 1),
     ("h2s", "H2S", "mg/kg", 2),
@@ -758,6 +841,52 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
     }
 
 
+def _clean_econ_sliders(raw: Any) -> dict:
+    """Normalize optional commercial pricing sliders (API $/bbl per °API, Flash discount below °F)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in ("api_basis", "api_slider_per_deg", "flash_basis_f", "flash_discount_per_f"):
+        v = raw.get(k)
+        if v not in (None, ""):
+            try:
+                f = float(v)
+                if math.isfinite(f):
+                    out[k] = f
+            except (TypeError, ValueError):
+                pass
+    mode = str(raw.get("api_slider_mode") or "two_sided").strip().lower()
+    if mode in ("two_sided", "penalty_only"):
+        out["api_slider_mode"] = mode
+    return out
+
+
+def _infer_feedstock_family(comp: dict, props: dict, censored_mode: str) -> str:
+    """Infer commercial feedstock family (ATB, LSSR, SLURRY, PITCH, CUTTER, HSFO, LSFO) from tag/label/specs."""
+    explicit = str(comp.get("feedstock_family") or "").strip().upper()
+    if explicit:
+        return explicit
+    txt = f"{comp.get('label') or ''} {comp.get('grade') or ''}".upper()
+    if "SLURRY" in txt or "CSO" in txt or "DECANT" in txt:
+        return "SLURRY"
+    if "PITCH" in txt or "VTB" in txt or "VACUUM TOWER" in txt:
+        return "PITCH"
+    if "ATB" in txt or "ATMOSPHERIC" in txt:
+        return "ATB"
+    if "LSSR" in txt or "STRAIGHT RUN" in txt:
+        return "LSSR"
+    if any(tok in txt for tok in ("CUTTER", "LCO", "MGO", "ULSD", "DIESEL", "VGO")):
+        return "CUTTER"
+    if props["api"] <= 5.0:
+        return "SLURRY"
+    if props["api"] >= 22.0 or (props["visc50"] is not None and props["visc50"] < 30.0):
+        return "CUTTER"
+    sv = _reading_num(props["norm"], "sulfur", censored_mode)
+    if sv is not None:
+        return "HSFO" if sv > 0.55 else "LSFO"
+    return "HSFO" if "HSFO" in txt else ("LSFO" if "LSFO" in txt or "VLSFO" in txt else "OTHER")
+
+
 def predict_blend(
     components: list[dict],
     *,
@@ -769,10 +898,14 @@ def predict_blend(
     sell_price_per_bbl: float | None = None,
     receiving_tank: dict | None = None,
     sliders: dict | None = None,
+    forbid_h2s_scavenger: bool = False,
+    delivery_temp_f: float | None = None,
+    econ_sliders: dict | None = None,
 ) -> dict:
     """Compute complete physical, quality, compatibility, Platts scorecard, and economic results for a blend."""
     cfg = clean_model_config(model_config)
     profile = build_effective_profile(spec_profile, custom_limits)
+    e_sliders = _clean_econ_sliders(econ_sliders)
 
     enriched = []
     for idx, comp in enumerate(components or []):
@@ -782,6 +915,9 @@ def predict_blend(
         api_clamped = max(API_MIN, min(API_MAX, float(props["api"])))
         mt = vol / bbl_per_mt(api_clamped) if vol > 0 else 0.0
         cost_rate = float(comp["cost_per_bbl"]) if comp.get("cost_per_bbl") not in (None, "") else None
+        lbl_str = comp.get("label") or f"Stream {idx + 1}"
+        scav_flag = bool(comp.get("h2s_scavenger_treated")) or ("SCAVENGER" in lbl_str.upper())
+        family = _infer_feedstock_family(comp, props, cfg["censored_mode"])
         enriched.append({
             "index": idx,
             "id": comp.get("id"),
@@ -789,13 +925,15 @@ def predict_blend(
             "tank_id": comp.get("tank_id"),
             "delivery_unit_id": comp.get("delivery_unit_id"),
             "coa_id": comp.get("coa_id"),
-            "label": comp.get("label") or f"Stream {idx + 1}",
+            "label": lbl_str,
             "volume_bbl": round(vol, 2),
             "input_qty": comp.get("input_qty") if comp.get("input_qty") is not None else round(vol, 2),
             "input_unit": (comp.get("input_unit") or "BBL").upper(),
             "min_bbl": float(comp["min_bbl"]) if comp.get("min_bbl") not in (None, "") else None,
             "max_bbl": float(comp["max_bbl"]) if comp.get("max_bbl") not in (None, "") else None,
             "is_fixed": bool(comp.get("is_fixed")),
+            "h2s_scavenger_treated": scav_flag,
+            "feedstock_family": family,
             "cost_per_bbl": cost_rate,
             "cost_total": round(vol * cost_rate, 2) if cost_rate is not None else None,
             "mass_mt": round(mt, 2),
@@ -942,7 +1080,7 @@ def predict_blend(
     zero_trace_keys = {
         "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-        "chlorides", "h2s",
+        "organic_chlorides", "chlorides", "h2s",
     }
     headline_vals: dict[str, float | None] = {
         "api": b_api,
@@ -1045,17 +1183,34 @@ def predict_blend(
         headline_vals["alsi"] = mb["alsi_effective"]
 
     # 8. Operational & Compatibility Checks
-    # 8a. Asphaltene flocculation / TSP stability check
+    # 8a. Asphaltene flocculation / TSP stability check (high-API cutter + heavy cracked resid OR ATB/LSSR + Slurry/Pitch)
     paraffinic_vol = sum(
         c["volume_bbl"]
         for c in active
-        if (c["_props"]["aniline_f"] is not None and c["_props"]["aniline_f"] >= 175.0) or c["api"] >= 24.0
+        if (c["_props"]["aniline_f"] is not None and c["_props"]["aniline_f"] >= 175.0)
+        or c["api"] >= 24.0
+        or c["feedstock_family"] in ("ATB", "LSSR")
     )
     cracked_asph = [
         c for c in active
-        if (_reading_num(c["_props"]["norm"], "asphaltenes", cfg["censored_mode"]) or 0.0) >= 5.0 or c["api"] <= 8.5
+        if (_reading_num(c["_props"]["norm"], "asphaltenes", cfg["censored_mode"]) or 0.0) >= 5.0
+        or c["api"] <= 8.5
+        or c["feedstock_family"] in ("SLURRY", "PITCH")
     ]
-    if paraffinic_vol / total_vol >= 0.15 and cracked_asph:
+    paraffinic_named = [c for c in active if c["feedstock_family"] in ("ATB", "LSSR")]
+    cracked_named = [c for c in active if c["feedstock_family"] in ("SLURRY", "PITCH")]
+    if paraffinic_named and cracked_named:
+        alerts.append({
+            "severity": "warning",
+            "code": "feedstock_compatibility",
+            "short": "ATB/LSSR + Slurry/Pitch risk",
+            "text": (
+                f"Feedstock compatibility caution: mixing paraffinic resid ({', '.join(c['label'] for c in paraffinic_named)}) "
+                f"with cracked aromatic heavy ({', '.join(c['label'] for c in cracked_named)}) carries high non-linear TSP / "
+                "asphaltene precipitation risk — run a lab ASTM D4740 Spot Test or hot-filtration TSP before in-tank blending."
+            ),
+        })
+    elif paraffinic_vol / total_vol >= 0.15 and cracked_asph:
         p_pct = round(100.0 * paraffinic_vol / total_vol, 1)
         alerts.append({
             "severity": "warning",
@@ -1064,6 +1219,86 @@ def predict_blend(
             "text": (f"Compatibility caution: {p_pct:g}% high-API / paraffinic stock mixed with heavy cracked resid "
                      f"({', '.join(c['label'] for c in cracked_asph)}) risks asphaltene flocculation and >0.10 wt% TSP sediment dropout."),
         })
+
+    # 8a2. Wide API spread / viscosity ratio physics hints (especially Pitch/Slurry + Cutterstock)
+    if len(active) >= 2:
+        apis_act = [c["api"] for c in active]
+        api_span = max(apis_act) - min(apis_act)
+        viscs_act = [c["visc50"] for c in active if c["visc50"] is not None and c["visc50"] > 0]
+        visc_ratio = (max(viscs_act) / min(viscs_act)) if len(viscs_act) >= 2 else 1.0
+        if api_span >= 12.0 or visc_ratio >= 25.0:
+            hints: list[str] = []
+            if cfg["visc_basis"] != "mass":
+                hints.append("switch Viscosity to ASTM D7152 (mass)")
+            if not cfg["auto_shrinkage"] and abs(float(cfg["shrinkage_pct"] or 0.0)) < 1e-6:
+                hints.append("enable Auto Shrinkage (API MPMS 12.3)")
+            if hints:
+                alerts.append({
+                    "severity": "info",
+                    "code": "wide_spread_physics",
+                    "short": f"Wide ΔAPI ({api_span:.1f}°)",
+                    "text": (
+                        f"Wide component spread (ΔAPI {api_span:.1f}°"
+                        f"{f', {visc_ratio:.0f}× viscosity ratio' if visc_ratio >= 25.0 else ''}): "
+                        f"consider {', and '.join(hints)} in Blend Assumptions for tighter density/viscosity accuracy."
+                    ),
+                })
+
+    # 8a3. Operational Guard: No H2S Scavenger / Untreated for H2S (Valero & P66 Pajaritos)
+    if forbid_h2s_scavenger:
+        scav_streams = [c for c in active if c.get("h2s_scavenger_treated")]
+        if scav_streams:
+            alerts.append({
+                "severity": "danger",
+                "code": "h2s_scavenger_forbidden",
+                "short": "H₂S scavenger forbidden",
+                "text": (
+                    f"Contract requires untreated / no H₂S scavenger, but active stream(s) are flagged scavenger-treated: "
+                    f"{', '.join(c['label'] for c in scav_streams)}."
+                ),
+            })
+
+    # 8a4. Operational Guard: Max Delivery Temp pumpability & pour margin check (e.g. P66 125°F cap)
+    delivery_temp_check = None
+    if delivery_temp_f not in (None, "") and float(delivery_temp_f) > 0:
+        dt_f = float(delivery_temp_f)
+        dt_c = _f_to_c(dt_f)
+        visc_at_dt = (
+            round(walther_visc_at_temp(b_visc50, 50.0, dt_c, default_slope=cfg["walther_slope"]), 1)
+            if b_visc50 is not None
+            else None
+        )
+        p_f_blend = headline_vals.get("pour_f")
+        pour_margin_f = round(dt_f - p_f_blend, 1) if p_f_blend is not None else None
+        dt_status = "ok"
+        dt_notes: list[str] = []
+        if pour_margin_f is not None:
+            if pour_margin_f < 5.0:
+                dt_status = "fail"
+                dt_notes.append(f"Pour point ({p_f_blend:g}°F) is only {pour_margin_f:g}°F below {dt_f:g}°F delivery temp — high waxing/gelling risk")
+            elif pour_margin_f < 18.0:
+                dt_status = "warn"
+                dt_notes.append(f"Tight pour margin ({pour_margin_f:g}°F above {p_f_blend:g}°F pour; target ≥18°F)")
+        if visc_at_dt is not None and visc_at_dt > 600.0:
+            if dt_status == "ok":
+                dt_status = "warn"
+            dt_notes.append(f"High pumping viscosity at {dt_f:g}°F ({visc_at_dt:g} cSt > 600 cSt)")
+        delivery_temp_check = {
+            "temp_f": round(dt_f, 1),
+            "temp_c": round(dt_c, 1),
+            "visc_at_temp_cst": visc_at_dt,
+            "pour_f": p_f_blend,
+            "pour_margin_f": pour_margin_f,
+            "status": dt_status,
+            "note": "; ".join(dt_notes) if dt_notes else f"Pumpable at {dt_f:g}°F ({f'{visc_at_dt:g} cSt' if visc_at_dt is not None else 'visc N/A'}{f', +{pour_margin_f:g}°F above pour' if pour_margin_f is not None else ''})",
+        }
+        if dt_status in ("warn", "fail"):
+            alerts.append({
+                "severity": "danger" if dt_status == "fail" else "warning",
+                "code": "delivery_temp_pumpability",
+                "short": f"{dt_f:g}°F delivery risk",
+                "text": f"Max delivery temp {dt_f:g}°F check: {delivery_temp_check['note']}.",
+            })
 
     # 8b. Platts USGC 0.5%S Marine Fuel MOC hand-blend prohibition on inline multi-source loads
     if blend_mode in ("inline_out", "floating") and len(active) >= 2 and profile.get("forbid_hand_blend"):
@@ -1158,10 +1393,32 @@ def predict_blend(
     eval_res["fail_count"] = sum(1 for a in eval_res["alerts"] if a["severity"] == "danger")
     eval_res["warn_count"] = sum(1 for a in eval_res["alerts"] if a["severity"] == "warning")
 
-    # 9. Economics (optional stream $/bbl costs + target sell price; net-shrunk barrel accounting)
+    # 9. Economics (optional stream $/bbl costs + target sell price + economic sliders; net-shrunk barrel accounting)
     costed_vols = [(c["volume_bbl"], c["cost_per_bbl"]) for c in active if c["cost_per_bbl"] is not None]
+    slider_adj_bbl = 0.0
+    slider_breakdown: list[str] = []
+    if e_sliders:
+        api_basis = e_sliders.get("api_basis")
+        api_rate = e_sliders.get("api_slider_per_deg")
+        if api_basis is not None and api_rate is not None and abs(api_rate) > 1e-9:
+            diff_api = b_api - api_basis
+            if e_sliders.get("api_slider_mode") == "penalty_only":
+                adj_a = -abs(api_rate) * max(0.0, api_basis - b_api)
+            else:
+                adj_a = api_rate * diff_api
+            if abs(adj_a) > 1e-6:
+                slider_adj_bbl += adj_a
+                slider_breakdown.append(f"API vs {api_basis:g}°: {adj_a:+.2f}/bbl")
+        fl_basis = e_sliders.get("flash_basis_f")
+        fl_disc = e_sliders.get("flash_discount_per_f")
+        b_fl_f = headline_vals.get("flash_f")
+        if fl_basis is not None and fl_disc is not None and fl_disc > 1e-9 and b_fl_f is not None and b_fl_f < fl_basis:
+            adj_f = -abs(fl_disc) * (fl_basis - b_fl_f)
+            slider_adj_bbl += adj_f
+            slider_breakdown.append(f"Flash <{fl_basis:g}°F: {adj_f:+.2f}/bbl")
+
     economics = None
-    if costed_vols or (sell_price_per_bbl is not None and sell_price_per_bbl != ""):
+    if costed_vols or (sell_price_per_bbl is not None and sell_price_per_bbl != "") or abs(slider_adj_bbl) > 1e-6:
         c_vol_sum = sum(v for v, _ in costed_vols)
         all_costed = gross_vol > 0 and abs(c_vol_sum - gross_vol) < 1.0
         costed_pct = round(100.0 * c_vol_sum / gross_vol, 1) if gross_vol > 0 else 0.0
@@ -1171,7 +1428,8 @@ def predict_blend(
         avg_cost_bbl = (total_cost / denom_bbl) if (total_cost is not None and denom_bbl > 0) else None
         avg_cost_mt = (total_cost / total_mt) if (total_cost is not None and total_mt > 0 and all_costed) else None
         sell_p = float(sell_price_per_bbl) if sell_price_per_bbl not in (None, "") else None
-        margin_bbl = (sell_p - avg_cost_bbl) if (sell_p is not None and avg_cost_bbl is not None) else None
+        net_sell_p = (sell_p + slider_adj_bbl) if sell_p is not None else None
+        margin_bbl = (net_sell_p - avg_cost_bbl) if (net_sell_p is not None and avg_cost_bbl is not None) else None
         margin_total = (margin_bbl * total_vol) if (margin_bbl is not None and all_costed) else None
         economics = {
             "costed_bbl": round(c_vol_sum, 1),
@@ -1181,6 +1439,9 @@ def predict_blend(
             "avg_cost_per_mt": round(avg_cost_mt, 2) if avg_cost_mt is not None else None,
             "total_cost_usd": round(total_cost, 2) if total_cost is not None else None,
             "sell_price_per_bbl": round(sell_p, 4) if sell_p is not None else None,
+            "slider_adj_per_bbl": round(slider_adj_bbl, 4) if abs(slider_adj_bbl) > 1e-6 else 0.0,
+            "slider_breakdown": slider_breakdown,
+            "net_sell_per_bbl": round(net_sell_p, 4) if net_sell_p is not None else None,
             "margin_per_bbl": round(margin_bbl, 4) if margin_bbl is not None else None,
             "margin_total_usd": round(margin_total, 2) if margin_total is not None else None,
         }
@@ -1198,8 +1459,10 @@ def predict_blend(
         "evaluation": eval_res,
         "economics": economics,
         "hydraulics": hydraulics,
+        "delivery_temp_check": delivery_temp_check,
         "profile": {
             **{k: profile[k] for k in ("code", "name", "short_name", "symbols", "basis")},
+            "typicals": profile.get("typicals"),
             "envelope": _profile_envelope(profile),
         },
         "model_config": cfg,
@@ -1241,7 +1504,7 @@ def solve_two_component_target(
     zero_trace_keys = {
         "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-        "chlorides", "h2s",
+        "organic_chlorides", "chlorides", "h2s",
     }
 
     # Build linear equation in v_a (where v_b = var_pool_vol - v_a):
@@ -1635,7 +1898,7 @@ def solve_linear_program(
 _ZERO_TRACE_SPEC_KEYS = {
     "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
     "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-    "chlorides", "h2s",
+    "organic_chlorides", "chlorides", "h2s",
 }
 
 _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
@@ -1652,6 +1915,11 @@ _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
     "vanadium": (5.0, 5.0, "5 mg/kg"),
     "sodium": (2.0, 2.0, "2 mg/kg"),
     "nickel": (2.0, 2.0, "2 mg/kg"),
+    "calcium": (2.0, 2.0, "2 mg/kg"),
+    "zinc": (0.5, 0.5, "0.5 mg/kg"),
+    "phosphorus": (0.5, 0.5, "0.5 mg/kg"),
+    "organic_chlorides": (0.5, 0.5, "0.5 mg/kg"),
+    "chlorides": (1.0, 1.0, "1 mg/kg"),
     "water": (0.05, 0.05, "0.05 vol%"),
     "bsw": (0.05, 0.05, "0.05 vol%"),
     "sediment": (0.01, 0.01, "0.01 wt%"),
@@ -2281,6 +2549,9 @@ def optimize_blend(
     custom_limits: dict | None = None,
     receiving_tank: dict | None = None,
     blend_mode: str = "in_tank",
+    forbid_h2s_scavenger: bool = False,
+    delivery_temp_f: float | None = None,
+    econ_sliders: dict | None = None,
 ) -> dict:
     """First-principles fuel oil blend optimizer with exact physics parity, zero arbitrary defaults,
     cardinality & semi-continuous transfer floors, discrete railcar B&B, shadow prices, and normalized slack recovery.
@@ -2371,6 +2642,12 @@ def optimize_blend(
             base_bounds.append((max(0.0, lo_v), hi_v))
 
     soft_set = set(soft_specs or ())
+    e_sliders = _clean_econ_sliders(econ_sliders)
+    if forbid_h2s_scavenger:
+        for i, c in enumerate(components):
+            scav = bool(c.get("h2s_scavenger_treated")) or ("SCAVENGER" in str(c.get("label") or "").upper())
+            if scav and not c.get("is_fixed") and base_bounds[i][0] <= 0.0 and str(c.get("source_kind") or "").upper() != "HEEL":
+                base_bounds[i] = (0.0, 0.0)
     p_headroom = _clean_float(headroom_pct, 4.0, 0.0, 25.0)
     explicit_aims = _clean_spec_aims(spec_aims)
     eff_aims = compute_headroom_aims(profile, headroom_pct=p_headroom, spec_aims=explicit_aims)
@@ -2601,6 +2878,38 @@ def optimize_blend(
                 else:
                     c_vec[i] -= 0.20 * base_obj_mag
 
+    # 3c. Commercial Pricing Sliders (API $/bbl per °API & Flash discount below °F) for min_cost / max_margin
+    econ_pen_rows: list[tuple[list[float], float]] = []
+    flash_slider_priced = False
+    if e_sliders and obj in ("min_cost", "max_margin"):
+        api_basis = e_sliders.get("api_basis")
+        api_rate = e_sliders.get("api_slider_per_deg")
+        if api_basis is not None and api_rate is not None and abs(api_rate) > 1e-9:
+            sg_b = sg_from_api(api_basis)
+            d_sg = max(1e-6, abs(sg_from_api(api_basis - 0.5) - sg_from_api(api_basis + 0.5)))
+            if e_sliders.get("api_slider_mode") == "penalty_only":
+                # One-sided penalty below api_basis: u_api >= sum((sg_i - sg_b) * V_i)
+                econ_pen_rows.append(([p["sg"] - sg_b for p in props], abs(api_rate) / d_sg))
+            else:
+                # Two-sided linear API slider directly into objective vector
+                for i in range(n):
+                    delta_rev = api_rate * (sg_b - props[i]["sg"]) / d_sg
+                    c_vec[i] -= delta_rev
+        fl_basis = e_sliders.get("flash_basis_f")
+        fl_disc = e_sliders.get("flash_discount_per_f")
+        if fl_basis is not None and fl_disc is not None and fl_disc > 1e-9:
+            eff_fl = fl_basis - float(cfg.get("flash_bias_f") or 0.0)
+            m_fl = "ethyl" if cfg["flash_method"] == "min" else cfg["flash_method"]
+            idx_lim = flash_index(eff_fl, m_fl, cfg["flash_exponent"])
+            d_idx = max(1e-9, abs(flash_index(eff_fl - 1.0, m_fl, cfg["flash_exponent"]) - flash_index(eff_fl + 1.0, m_fl, cfg["flash_exponent"])) / 2.0)
+            fl_coeffs = [
+                (flash_index(p["flash_f"], m_fl, cfg["flash_exponent"]) - idx_lim) if p["flash_f"] is not None else 0.0
+                for p in props
+            ]
+            if any(abs(x) > 1e-12 for x in fl_coeffs):
+                econ_pen_rows.append((fl_coeffs, abs(fl_disc) / d_idx))
+                flash_slider_priced = True
+
     obj_mag = max(1.0, max((abs(v) for v in c_vec), default=1.0))
 
     # 4. Core Continuous Subproblem Solver (with L1 tie-breaker + Tiered Soft Aims/Slacks)
@@ -2621,14 +2930,19 @@ def optimize_blend(
             missing_policy=missing_spec_policy,
         )
         hard_cons = [sc for sc in cons if not sc["is_soft"]]
-        soft_cons = [sc for sc in cons if sc["is_soft"]]
+        soft_cons = [
+            sc for sc in cons
+            if sc["is_soft"] and not (flash_slider_priced and sc["prop_key"] == "flash" and "flash" in soft_set)
+        ]
 
         # Variables:
         #   0 .. n-1                  : V_i (stream volumes)
         #   n .. 3n-1                 : d_i^+, d_i^- >= 0 with V_i - d_i^+ + d_i^- = cur_vols[i]
         #   3n .. 3n+m_soft-1         : slacks for soft specs & aims
+        #   3n+m_soft .. +m_econ-1    : one-sided economic slider shortfall variables (API / Flash discounts)
         #   (if allow_hard_relax)     : + m_hard slacks for hard specs
         m_soft = len(soft_cons)
+        m_econ = len(econ_pen_rows)
         m_hard = len(hard_cons) if allow_hard_relax else 0
         tie_w = 1.0 if obj == "min_change" else (1e-5 * obj_mag)
         d_weights: list[float] = []
@@ -2647,10 +2961,11 @@ def optimize_blend(
             slack_penalty(sc, 50.0 if sc["is_aim"] else 1e4)
             for sc in soft_cons
         ]
+        econ_penalties = [pen for _, pen in econ_pen_rows]
         hard_penalties = [slack_penalty(sc, 1e7) for sc in hard_cons] if allow_hard_relax else []
 
-        c_ext = [*c_vec, *d_weights, *soft_penalties, *hard_penalties]
-        n_aux = 2 * n + m_soft + m_hard
+        c_ext = [*c_vec, *d_weights, *soft_penalties, *econ_penalties, *hard_penalties]
+        n_aux = 2 * n + m_soft + m_econ + m_hard
 
         a_ub_lp: list[list[float]] = []
         b_ub_lp: list[float] = []
@@ -2659,7 +2974,7 @@ def optimize_blend(
         for h_idx, sc in enumerate(hard_cons):
             aux = [0.0] * n_aux
             if allow_hard_relax:
-                aux[2 * n + m_soft + h_idx] = -1.0
+                aux[2 * n + m_soft + m_econ + h_idx] = -1.0
             a_ub_lp.append([*sc["coeffs"], *aux])
             b_ub_lp.append(0.0)
 
@@ -2668,6 +2983,13 @@ def optimize_blend(
             aux = [0.0] * n_aux
             aux[2 * n + s_idx] = -1.0
             a_ub_lp.append([*sc["coeffs"], *aux])
+            b_ub_lp.append(0.0)
+
+        # One-sided economic slider shortfall constraints: coeffs^T V - u_e <= 0
+        for e_idx, (e_coeffs, _) in enumerate(econ_pen_rows):
+            aux = [0.0] * n_aux
+            aux[2 * n + m_soft + e_idx] = -1.0
+            a_ub_lp.append([*e_coeffs, *aux])
             b_ub_lp.append(0.0)
 
         # Volume inequality constraints (if range / free)
@@ -2702,11 +3024,13 @@ def optimize_blend(
         x_all = res["x"]
         vols = [max(0.0, float(v)) for v in x_all[:n]]
         soft_slacks = x_all[3 * n : 3 * n + m_soft]
-        hard_slacks = x_all[3 * n + m_soft :] if allow_hard_relax else []
+        econ_slacks = x_all[3 * n + m_soft : 3 * n + m_soft + m_econ]
+        hard_slacks = x_all[3 * n + m_soft + m_econ :] if allow_hard_relax else []
+        econ_pen_total = sum(p * s for p, s in zip(econ_penalties, econ_slacks))
         primary_fun = (
             sum(abs(vols[i] - cur_vols[i]) + c_vec[i] * vols[i] for i in range(n))
             if obj == "min_change"
-            else sum(c_vec[i] * vols[i] for i in range(n))
+            else sum(c_vec[i] * vols[i] for i in range(n)) + econ_pen_total
         )
         return {
             "status": "relaxed" if (allow_hard_relax and any(hs > 1e-5 for hs in hard_slacks)) else "optimal",
@@ -3125,6 +3449,9 @@ def optimize_blend(
         target_total_bbl=t_exact,
         sell_price_per_bbl=sell_price_per_bbl,
         receiving_tank=receiving_tank,
+        forbid_h2s_scavenger=forbid_h2s_scavenger,
+        delivery_temp_f=delivery_temp_f,
+        econ_sliders=e_sliders,
     )
 
     # 8. Extract Binding Constraints, Bottleneck Caps & Dual Shadow Values

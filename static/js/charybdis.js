@@ -76,6 +76,10 @@ const optUi = {
   minActiveBbl: 0,
   preferFewerStreams: true, // Prefer fewer tanks & avoid <3% operational slivers when feasible
   gradeEconomics: true,     // Pricing-aware: prefer HSFO -> LSFO upgrade, avoid LSFO -> HSFO downgrade
+  forbidH2sScavenger: false,// Exclude H2S scavenger-treated streams (Valero / P66 Pajaritos)
+  deliveryTempF: null,      // Optional max delivery temp check in °F (e.g. 125°F for P66)
+  econSliders: { api_basis: null, api_slider_per_deg: null, api_slider_mode: 'two_sided', flash_basis_f: null, flash_discount_per_f: null },
+  activeTypicals: null,     // Optional preset typicals (e.g. PMI 11.5° API / 300 cSt / 4.0% S) loadable as soft aims
   wholeRailcars: true,
   missingSpecPolicy: 'inherit', // 'inherit' | 'normalize' | 'zero_trace' | 'assume_limit'
   specAims: {},
@@ -88,7 +92,7 @@ const optUi = {
 const ZERO_TRACE_KEYS = new Set([
   'sediment', 'ash', 'alsi', 'aluminium', 'silicon', 'vanadium', 'nickel',
   'sodium', 'iron', 'calcium', 'zinc', 'phosphorus', 'potassium', 'copper',
-  'chlorides', 'h2s', 'water', 'bsw',
+  'organic_chlorides', 'chlorides', 'h2s', 'water', 'bsw',
 ]);
 
 function jsBblPerMt(api = 15) {
@@ -376,6 +380,37 @@ const TARGET_SPEC_PRESETS = {
       sediment: { max: 0.10 },
     },
   },
+  RMK_500: {
+    label: 'HSFO RMK 500 (Maersk)',
+    grade: 'HSFO',
+    limits: {
+      sulfur: { max: 3.50 },
+      visc50: { max: 500 },
+      api: { min: 8.5 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 86, scale: 'F' },
+      alsi: { max: 60 },
+      water: { max: 0.50 },
+      carbon: { max: 20.0 },
+      ash: { max: 0.15 },
+      vanadium: { max: 450 },
+      sediment: { max: 0.10 },
+    },
+  },
+  PMI_TERM: {
+    label: 'PMI Gulf/EC Term',
+    grade: 'HSFO',
+    typicals: { api: { min: 11.5 }, visc50: { max: 300 }, sulfur: { max: 4.0 } },
+    limits: {
+      sulfur: { max: 4.50 },
+      api: { min: 10.0, max: 13.0 },
+      visc50: { min: 10, max: 800 },
+      flash: { min: 140, scale: 'F' },
+      alsi: { max: 60 },
+      vanadium: { max: 350 },
+      water: { max: 0.50 },
+    },
+  },
   NO6_10: {
     label: 'No. 6 1.0%S Utility',
     grade: 'LSFO',
@@ -426,6 +461,50 @@ const TARGET_SPEC_PRESETS = {
     },
   },
 };
+
+const COUNTERPARTY_OVERLAYS_FALLBACK = [
+  {
+    code: 'SUNOCO_API_CAP',
+    label: 'Sunoco API ≤ 13°',
+    deal_ref: '191126CESU1',
+    limits_patch: { api: { max: 13.0 } },
+    econ_sliders: { api_basis: 12.0 },
+    note: 'Sunoco RMG 380 overlay: adds 13.0° API max cap (12.0° API is pricing basis, not a quality floor).',
+  },
+  {
+    code: 'MAERSK_RMK500_SLIDER',
+    label: 'Maersk RMK 500 (10.5°)',
+    deal_ref: '301126CEMA1',
+    base_preset: 'RMK_500',
+    econ_sliders: { api_basis: 10.5 },
+    note: 'Maersk RMK 500 (500 cSt, 8.5° API / 1010 kg/m³) with 10.5° API fixed pricing basis (not a hard floor).',
+  },
+  {
+    code: 'VALERO_PAJARITOS_ULO',
+    label: 'Valero Pajaritos ULO',
+    deal_ref: 'BGC 2511088 / 2511092',
+    limits_patch: { phosphorus: { max: 5 }, zinc: { max: 2 }, calcium: { max: 20 }, organic_chlorides: { max: 5 } },
+    forbid_h2s_scavenger: true,
+    note: 'Valero Pajaritos ULO overlay: P ≤ 5, Zn ≤ 2, Ca ≤ 20 (D5708A), Org Cl ≤ 5 (D7536), no H₂S scavenger (confirm units on original).',
+  },
+  {
+    code: 'P66_PAJARITOS',
+    label: 'P66 Pajaritos (125°F / No Scav)',
+    deal_ref: 'ZS261033100893',
+    forbid_h2s_scavenger: true,
+    delivery_temp_f: 125,
+    soft_specs: ['flash'],
+    econ_sliders: { flash_basis_f: 140 },
+    note: 'P66 Pajaritos overlay: untreated for H₂S, max delivery temp 125°F, flash < 140°F priced as discount (not hard min).',
+  },
+  {
+    code: 'MONJASA_HFO6_30',
+    label: 'Monjasa HFO #6 (3.0%S)',
+    deal_ref: 'ZS260932785228',
+    limits_patch: { sulfur: { max: 3.00 } },
+    note: 'Monjasa HFO #6 table: 3.0% S max (confirm vs 3.5% headline before reuse).',
+  },
+];
 
 function cloneObj(o) {
   return JSON.parse(JSON.stringify(o || {}));
@@ -1913,6 +1992,11 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
     flash: [2, 2, '2 °F'],
     pour: [2, 2, '2 °F'],
     alsi: [2, 2, '2 mg/kg'],
+    calcium: [2, 2, '2 mg/kg'],
+    zinc: [0.5, 0.5, '0.5 mg/kg'],
+    phosphorus: [0.5, 0.5, '0.5 mg/kg'],
+    organic_chlorides: [0.5, 0.5, '0.5 mg/kg'],
+    chlorides: [1, 1, '1 mg/kg'],
     ccai: [3, 5, '5 CCAI'],
   };
   const propNames = {
@@ -1930,6 +2014,11 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
     ash: 'Ash',
     vanadium: 'Vanadium',
     sodium: 'Sodium',
+    calcium: 'Calcium',
+    zinc: 'Zinc',
+    phosphorus: 'Phosphorus',
+    organic_chlorides: 'Organic Chlorides',
+    chlorides: 'Chlorides',
     ccai: 'CCAI',
   };
   const fmtBound = (k, bdir, val, scScale) => {
@@ -2118,6 +2207,10 @@ function solveClientOptimize(payload) {
       const loV = c.min_bbl != null && c.min_bbl !== '' ? Math.max(0, Number(c.min_bbl)) : 0;
       let hiV = c.max_bbl != null && c.max_bbl !== '' ? Number(c.max_bbl) : tankCap;
       if (hiV != null && tankCap != null) hiV = Math.min(hiV, tankCap);
+      const isScav = Boolean(c.h2s_scavenger_treated) || /SCAVENGER/i.test(String(c.label || ''));
+      if (p.forbid_h2s_scavenger && isScav && loV <= 0 && String(c.source_kind || '').toUpperCase() !== 'HEEL') {
+        return [0, 0];
+      }
       return [loV, hiV];
     });
     const pHeadroom = clampHeadroomPct(p.headroom_pct);
@@ -2570,11 +2663,25 @@ function solveClientOptimize(payload) {
   return { ...main, alternatives };
 }
 
+function cleanEconSlidersJs(raw = optUi.econSliders) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const k of ['api_basis', 'api_slider_per_deg', 'flash_basis_f', 'flash_discount_per_f']) {
+    if (raw[k] != null && raw[k] !== '' && Number.isFinite(Number(raw[k]))) out[k] = Number(raw[k]);
+  }
+  if (raw.api_slider_mode === 'penalty_only' || raw.api_slider_mode === 'two_sided') out.api_slider_mode = raw.api_slider_mode;
+  return out;
+}
+
 function countActiveOptRules() {
   let n = 0;
   if (optUi.allowCandidateTanks) n++;
   if (optUi.maxActiveStreams > 0) n++;
   if (Number(optUi.minActiveBbl || 0) > 0) n++;
+  if (optUi.forbidH2sScavenger) n++;
+  if (optUi.deliveryTempF != null && Number(optUi.deliveryTempF) > 0) n++;
+  const es = cleanEconSlidersJs();
+  if ((es.api_basis != null && es.api_slider_per_deg) || (es.flash_basis_f != null && es.flash_discount_per_f)) n++;
   if (optUi.missingSpecPolicy !== 'inherit') n++;
   if ((optUi.softSpecs || []).length > 0) n++;
   const aimsN = Object.values(optUi.specAims || {}).filter((b) => b && (b.min != null || b.max != null)).length;
@@ -2693,6 +2800,9 @@ async function runOptimize() {
     min_active_bbl: optUi.minActiveBbl,
     prefer_fewer_streams: optUi.preferFewerStreams,
     grade_economics: optUi.gradeEconomics,
+    forbid_h2s_scavenger: optUi.forbidH2sScavenger,
+    delivery_temp_f: optUi.deliveryTempF,
+    econ_sliders: cleanEconSlidersJs(optUi.econSliders),
     whole_railcars: optUi.wholeRailcars,
     missing_spec_policy: optUi.missingSpecPolicy,
     spec_aims: optUi.specAims,
@@ -3041,11 +3151,112 @@ function renderOptimizerBlock() {
               checked: !!optUi.wholeRailcars,
               onchange: (e) => { optUi.wholeRailcars = e.target.checked; },
             }),
-            'Discrete whole railcars (re-solves continuous tanks around integer cars)')),
+            'Discrete whole railcars (re-solves continuous tanks around integer cars)'),
+          h('div', { class: 'chy-opt-rules-hdr', style: { marginTop: '8px' } }, 'Operational Guards & Economic Sliders'),
+          h('label', { class: 'chy-opt-chk' },
+            h('input', {
+              type: 'checkbox',
+              checked: !!optUi.forbidH2sScavenger,
+              onchange: (e) => { optUi.forbidH2sScavenger = e.target.checked; renderStudioStreams(); runEvaluate(); },
+            }),
+            'Forbid H₂S scavenger-treated streams (Valero / P66 Pajaritos)'),
+          h('div', { class: 'chy-opt-kv-row' },
+            h('span', { class: 'small', title: 'Check ASTM D341 viscosity & pour-point margin at maximum cargo delivery temperature' }, 'Max delivery temp (°F):'),
+            h('input', {
+              type: 'text',
+              class: 'num chy-cost-inp',
+              value: optUi.deliveryTempF ?? '',
+              placeholder: 'e.g. 125',
+              oninput: (e) => {
+                const n = parseNumber(e.target.value);
+                optUi.deliveryTempF = Number.isFinite(n) && n > 0 ? n : null;
+                scheduleEvaluate();
+              },
+            }),
+            h('button', {
+              type: 'button',
+              class: `chy-preset-btn ${optUi.deliveryTempF === 125 ? 'active' : ''}`,
+              title: 'Phillips 66 Pajaritos 125°F max delivery temperature check',
+              onclick: () => { optUi.deliveryTempF = optUi.deliveryTempF === 125 ? null : 125; renderStudioStreams(); runEvaluate(); },
+            }, '125°F (P66)')),
+          h('div', { class: 'chy-opt-kv-row', style: { flexWrap: 'wrap', gap: '4px' } },
+            h('span', { class: 'small', title: 'Linear API pricing slider (e.g. Maersk 10.5° or Sunoco 12.0° basis) priced directly in Max Margin / Min Cost' }, 'API slider:'),
+            h('input', {
+              type: 'text',
+              class: 'num chy-cost-inp',
+              style: { width: '52px' },
+              value: optUi.econSliders?.api_basis ?? '',
+              placeholder: 'basis°',
+              title: 'API pricing basis (e.g. 10.5 or 12.0)',
+              oninput: (e) => {
+                const n = parseNumber(e.target.value);
+                optUi.econSliders.api_basis = Number.isFinite(n) ? n : null;
+                scheduleEvaluate();
+              },
+            }),
+            h('input', {
+              type: 'text',
+              class: 'num chy-cost-inp',
+              style: { width: '58px' },
+              value: optUi.econSliders?.api_slider_per_deg ?? '',
+              placeholder: '$/bbl/°',
+              title: '$/bbl adjustment per °API away from basis (positive = higher API earns more)',
+              oninput: (e) => {
+                const n = parseNumber(e.target.value);
+                optUi.econSliders.api_slider_per_deg = Number.isFinite(n) ? n : null;
+                scheduleEvaluate();
+              },
+            }),
+            h('select', {
+              class: 'chy-opt-sel-sm',
+              onchange: (e) => { optUi.econSliders.api_slider_mode = e.target.value; scheduleEvaluate(); },
+            }, options([['two_sided', '2-sided'], ['penalty_only', 'Penalty < basis']], optUi.econSliders?.api_slider_mode || 'two_sided'))),
+          h('div', { class: 'chy-opt-kv-row', style: { flexWrap: 'wrap', gap: '4px' } },
+            h('span', { class: 'small', title: 'One-sided price discount below flash threshold (e.g. P66 <140°F flash discount instead of hard reject)' }, 'Flash disc:'),
+            h('input', {
+              type: 'text',
+              class: 'num chy-cost-inp',
+              style: { width: '56px' },
+              value: optUi.econSliders?.flash_basis_f ?? '',
+              placeholder: '140°F',
+              title: 'Flash discount threshold (°F)',
+              oninput: (e) => {
+                const n = parseNumber(e.target.value);
+                optUi.econSliders.flash_basis_f = Number.isFinite(n) ? n : null;
+                scheduleEvaluate();
+              },
+            }),
+            h('input', {
+              type: 'text',
+              class: 'num chy-cost-inp',
+              style: { width: '64px' },
+              value: optUi.econSliders?.flash_discount_per_f ?? '',
+              placeholder: '$/bbl/°F',
+              title: 'Discount ($/bbl per °F below flash threshold, e.g. 0.05 = $0.50/bbl per 10°F)',
+              oninput: (e) => {
+                const n = parseNumber(e.target.value);
+                optUi.econSliders.flash_discount_per_f = Number.isFinite(n) && n >= 0 ? n : null;
+                scheduleEvaluate();
+              },
+            }))),
 
         h('div', { class: 'chy-opt-rules-col' },
-          h('div', { class: 'chy-opt-rules-hdr' },
-            `Hard vs. Soft Specs & Safety Cushions (${clampHeadroomPct(optUi.headroomPct) > 0 ? `${clampHeadroomPct(optUi.headroomPct)}% Buffer Active` : '0% Buffer'})`),
+          h('div', { class: 'chy-opt-rules-hdr', style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+            h('span', {}, `Hard vs. Soft Specs & Safety Cushions (${clampHeadroomPct(optUi.headroomPct) > 0 ? `${clampHeadroomPct(optUi.headroomPct)}% Buffer Active` : '0% Buffer'})`),
+            optUi.activeTypicals
+              ? h('button', {
+                  type: 'button',
+                  class: 'chy-preset-btn',
+                  style: { marginLeft: 'auto' },
+                  title: 'Load contract typicals (e.g. PMI 11.5° API / 300 cSt / 4.0% S) as soft aim targets while keeping hard contract limits intact',
+                  onclick: () => {
+                    optUi.specAims = { ...optUi.specAims, ...cloneObj(optUi.activeTypicals) };
+                    renderStudioStreams();
+                    renderStudioRight();
+                    toast('Loaded contract typicals as soft aims');
+                  },
+                }, 'Load Typicals as Aims')
+              : null),
           targetedKeys.length
             ? h('div', { class: 'chy-opt-aims-list' },
                 targetedKeys.map(([k, lim]) => {
@@ -3127,11 +3338,15 @@ function renderOptimizerBlock() {
                     optUi.minActiveBbl = 0;
                     optUi.preferFewerStreams = true;
                     optUi.gradeEconomics = true;
+                    optUi.forbidH2sScavenger = false;
+                    optUi.deliveryTempF = null;
+                    optUi.econSliders = { api_basis: null, api_slider_per_deg: null, api_slider_mode: 'two_sided', flash_basis_f: null, flash_discount_per_f: null };
                     optUi.missingSpecPolicy = 'inherit';
                     optUi.specAims = {};
                     optUi.softSpecs = [];
                     renderStudioStreams();
                     renderStudioRight();
+                    runEvaluate();
                   },
                 }, 'Reset Rules')
               : null)))
@@ -3550,6 +3765,9 @@ async function runEvaluate() {
   try {
     const res = await post('/charybdis/calc/evaluate', {
       ...draft,
+      forbid_h2s_scavenger: optUi.forbidH2sScavenger,
+      delivery_temp_f: optUi.deliveryTempF,
+      econ_sliders: cleanEconSlidersJs(optUi.econSliders),
       sweep: draft.components.length >= 2
         ? { comp_a_idx: chartState.compA, comp_b_idx: chartState.compB }
         : null,
@@ -4126,6 +4344,35 @@ function renderStudioSetup() {
           : null));
   });
 
+  const overlaysList = ctx?.counterparty_overlays?.length ? ctx.counterparty_overlays : COUNTERPARTY_OVERLAYS_FALLBACK;
+  const applyOverlay = (ov) => {
+    draft.spec_profile = 'CUSTOM';
+    if (ov.base_preset && TARGET_SPEC_PRESETS[ov.base_preset]) {
+      const bp = TARGET_SPEC_PRESETS[ov.base_preset];
+      draft.custom_limits = cloneObj(bp.limits);
+      if (bp.grade) draft.target_grade = bp.grade;
+      optUi.activeTypicals = bp.typicals ? cloneObj(bp.typicals) : null;
+    }
+    if (ov.limits_patch) {
+      draft.custom_limits = draft.custom_limits || {};
+      for (const [k, patch] of Object.entries(ov.limits_patch)) {
+        draft.custom_limits[k] = { ...(draft.custom_limits[k] || {}), ...cloneObj(patch) };
+      }
+    }
+    if (ov.forbid_h2s_scavenger) optUi.forbidH2sScavenger = true;
+    if (ov.delivery_temp_f != null) optUi.deliveryTempF = Number(ov.delivery_temp_f);
+    if (ov.soft_specs?.length) {
+      optUi.softSpecs = Array.from(new Set([...(optUi.softSpecs || []), ...ov.soft_specs]));
+    }
+    if (ov.econ_sliders) {
+      optUi.econSliders = { ...(optUi.econSliders || {}), ...ov.econ_sliders };
+    }
+    renderStudioSetup();
+    renderStudioStreams();
+    runEvaluate();
+    toast(ov.note || `Applied ${ov.label} overlay`, { kind: 'info' });
+  };
+
   const targetSpecsBar = h('div', { class: 'chy-tspec-bar', style: { marginTop: '0' } },
     h('div', { class: 'chy-tspec-head' },
       h('span', { class: 'chy-tspec-title' }, 'Target Blend Specs'),
@@ -4139,6 +4386,7 @@ function renderStudioSetup() {
               draft.spec_profile = 'CUSTOM';
               draft.custom_limits = cloneObj(pr.limits);
               if (pr.grade) draft.target_grade = pr.grade;
+              optUi.activeTypicals = pr.typicals ? cloneObj(pr.typicals) : null;
               renderStudioSetup();
               if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
               runEvaluate();
@@ -4166,12 +4414,23 @@ function renderStudioSetup() {
             onclick: () => {
               draft.spec_profile = 'CUSTOM';
               draft.custom_limits = {};
+              optUi.activeTypicals = null;
               renderStudioSetup();
               if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
               runEvaluate();
             },
           }, 'Clear targets')
         : null),
+    h('div', { class: 'chy-tspec-head', style: { marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed var(--line-soft)' } },
+      h('span', { class: 'small muted', style: { fontWeight: '600' } }, 'Counterparty overlays:'),
+      h('div', { class: 'chy-prop-pills' },
+        overlaysList.map((ov) =>
+          h('button', {
+            type: 'button',
+            class: 'chy-prop-pill',
+            title: `${ov.deal_ref ? `[${ov.deal_ref}] ` : ''}${ov.note || ''}`,
+            onclick: () => applyOverlay(ov),
+          }, `+ ${ov.label}`)))),
     h('div', { class: 'chy-tspec-grid' }, specCells));
 
   setChildren(els.configPanel, targetHeroRow, metaRow, targetSpecsBar);
@@ -4471,6 +4730,21 @@ function renderStudioStreams() {
               scheduleEvaluate();
             },
           })),
+        !isHeel
+          ? h('button', {
+              type: 'button',
+              class: `chy-prio-chip ${c.h2s_scavenger_treated ? 'conserve' : ''}`,
+              style: c.h2s_scavenger_treated ? { borderColor: '#d97706', background: '#fef3c7', color: '#92400e', fontWeight: '700' } : { opacity: '0.68' },
+              title: c.h2s_scavenger_treated
+                ? 'Flagged H₂S scavenger-treated (excluded when "Forbid H₂S scavenger" guard is enabled — click to clear)'
+                : 'Mark stream as H₂S scavenger-treated (for Valero / P66 Pajaritos untreated-H₂S guard)',
+              onclick: () => {
+                c.h2s_scavenger_treated = !c.h2s_scavenger_treated;
+                renderStudioStreams();
+                runEvaluate();
+              },
+            }, c.h2s_scavenger_treated ? '⚠ Scav' : 'Scav')
+          : null,
         h('button', {
           type: 'button',
           class: `chy-lock-btn ${locked ? 'locked' : ''}`,
@@ -5220,19 +5494,33 @@ function renderStudioRight() {
       'Blended Quality vs. Target',
       h('span', { class: 'small muted', style: { marginLeft: 'auto' } },
         `${tgtBbl != null ? `${fmtNum(evalRes.total_bbl)} / ${fmtNum(tgtBbl)} bbl` : `${fmtNum(evalRes.total_bbl)} bbl`} · ${fmtNum(evalRes.total_mt, 1)} mt${blendBblPerMt ? ` (${blendBblPerMt.toFixed(3)} bbl/mt)` : ''}`)),
-    econ?.avg_cost_per_bbl != null || hl.shrinkage_pct
+    econ?.avg_cost_per_bbl != null || hl.shrinkage_pct || evalRes.delivery_temp_check || (econ?.slider_adj_per_bbl && Math.abs(econ.slider_adj_per_bbl) > 1e-4)
       ? h('div', { class: 'chy-qsummary-strip' },
           econ?.avg_cost_per_bbl != null
             ? h('span', {},
                 econ.all_costed ? 'Net Blend Cost: ' : `Partial Cost (${econ.costed_pct ?? Math.round((100 * (econ.costed_bbl || 0)) / Math.max(1, evalRes.total_bbl))}% vol priced): `,
                 h('b', {}, `$${econ.avg_cost_per_bbl.toFixed(2)}/bbl`),
                 econ.avg_cost_per_mt != null ? ` ($${fmtNum(econ.avg_cost_per_mt, 2)}/mt)` : '',
+                econ.slider_adj_per_bbl && Math.abs(econ.slider_adj_per_bbl) > 1e-4
+                  ? h('span', {
+                      class: econ.slider_adj_per_bbl >= 0 ? 'pos' : 'neg',
+                      style: { marginLeft: '6px', fontWeight: '600' },
+                      title: (econ.slider_breakdown || []).join(' · '),
+                    }, `Slider ${econ.slider_adj_per_bbl >= 0 ? '+' : '−'}$${Math.abs(econ.slider_adj_per_bbl).toFixed(2)}/bbl`)
+                  : null,
                 econ.all_costed && econ.margin_per_bbl != null
                   ? h('span', { class: econ.margin_per_bbl >= 0 ? 'pos' : 'neg', style: { marginLeft: '8px', fontWeight: '700' } },
                       `Margin ${econ.margin_per_bbl >= 0 ? '+' : '−'}$${Math.abs(econ.margin_per_bbl).toFixed(2)}/bbl ($${fmtNum(econ.margin_total_usd)})`)
                   : (!econ.all_costed && econ.sell_price_per_bbl != null
                       ? h('span', { class: 'small muted', style: { marginLeft: '6px' } }, '(price all streams for parcel $ margin)')
                       : null))
+            : null,
+          evalRes.delivery_temp_check
+            ? h('span', {
+                class: evalRes.delivery_temp_check.status === 'fail' ? 'neg' : (evalRes.delivery_temp_check.status === 'warn' ? 'warn' : 'small muted'),
+                style: { fontWeight: evalRes.delivery_temp_check.status === 'ok' ? '500' : '700' },
+                title: evalRes.delivery_temp_check.note,
+              }, `Delivery @ ${evalRes.delivery_temp_check.temp_f}°F: ${evalRes.delivery_temp_check.visc_at_temp_cst != null ? `${evalRes.delivery_temp_check.visc_at_temp_cst} cSt` : '—'}${evalRes.delivery_temp_check.pour_margin_f != null ? ` (${evalRes.delivery_temp_check.pour_margin_f >= 0 ? '+' : ''}${evalRes.delivery_temp_check.pour_margin_f}°F vs pour)` : ''}`)
             : null,
           hl.shrinkage_pct
             ? h('span', { class: 'small muted' },

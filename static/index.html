@@ -21,11 +21,13 @@
   <link rel="stylesheet" href="/static/css/terms.css">
   <link rel="stylesheet" href="/static/css/theme.css">
   <link rel="stylesheet" href="/static/css/charybdis.css">
+  <link rel="stylesheet" href="/static/css/terminal.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand" title="Hub for Logistics, Execution, and Movements"><span class="brand-dot"></span>HELM</div>
     <div class="charybdis-pop-brand" title="Charybdis — HELM Blending Workbench"><span class="charybdis-whirl">◎</span>CHARYBDIS <span class="small muted" style="font-weight:500">· HELM Blending</span></div>
+    <div class="terminal-pop-brand" title="BOSTCO Terminal — Physical Site Map, Berth Schedule & Delay Ledger"><span class="terminal-whirl">⛓</span>BOSTCO TERMINAL <span class="small muted" style="font-weight:500">· HELM Execution</span></div>
     <nav class="tabs" id="tabs">
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
@@ -34,12 +36,13 @@
       <button data-view="coas" title="Shore tank certificates & Cargo & Parcel Quality tracker (vessel, barge, rail, truck & transfer COAs) + Excel export (press 5)">COAs</button>
       <button data-view="adjust" title="Convert between barrels and metric tons by API gravity, and work out an API or viscosity price adjustment (press 6)">Adjustments</button>
       <button data-view="charybdis" title="Charybdis blending workbench, Refutas/OMS recipe optimizer, and Potential Blends library (press 7)">Charybdis <span class="count" id="charybdis-count" title="Saved potential blends & templates"></span></button>
+      <button data-view="terminal" title="BOSTCO physical terminal map, berth/line schedule, Portal CSV reconciler & delay ledger (press 8)">Terminal <span class="count" id="terminal-alert-count" title="Active berth/line lockouts or TSA alerts"></span></button>
     </nav>
     <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
     <button id="btn-backup" class="sync-btn" title="Back up to OneDrive now (Ctrl+S)"><span id="backup-pill">Backup…</span></button>
-    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination or inspector report into the schedule — a saved email (.msg) or the PDF itself. You can also drop the file anywhere on the board.">Read email / PDF…</button>
-    <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt">
+    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination, inspector report, or BOSTCO Line Segment CSV — drop files anywhere on HELM.">Read email / PDF…</button>
+    <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt,.tsv,.csv">
     <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
     <button id="btn-new" class="btn primary" title="Add a row to the schedule (N)">+ New Movement</button>
     <button id="btn-settings" class="btn ghost icon" title="Settings, tanks and restore">⚙</button>
@@ -54,6 +57,7 @@
     <section id="view-coas" class="view"></section>
     <section id="view-adjust" class="view"></section>
     <section id="view-charybdis" class="view"></section>
+    <section id="view-terminal" class="view"></section>
   </main>
 
   <aside id="drawer" class="drawer" aria-hidden="true"></aside>

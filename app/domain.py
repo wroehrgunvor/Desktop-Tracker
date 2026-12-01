@@ -12,7 +12,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
-from . import lists, platts_specs
+from . import bostco, bostco_dock_log, lists, platts_specs
 from .constants import (
     FINAL_REPORT, INCOTERM_INFO, PRE_GAUGE_STAGES, SEA_INCOTERMS, SEA_TO_ANY_INCOTERM, STAGES, contract_bbl,
     default_bbl_per_unit, default_critical_heel, grade_family,
@@ -61,7 +61,12 @@ class Dataset:
     units: dict[int, list[dict]] = field(default_factory=dict)  # per-delivery vessels & barges, by movement_id
     tank_coas: dict[str, dict] = field(default_factory=dict)  # latest COA per shore tank_id (with parsed specs_list)
     tank_coas_by_tank: dict[str, list[dict]] = field(default_factory=dict)  # all COAs per tank_id (sample_date DESC, id DESC)
+    coas: list[dict] = field(default_factory=list)  # all filed COA rows
+    delays_by_move: dict[int, list[dict]] = field(default_factory=dict)  # movement_delays grouped by movement_id
+    dock_logs_by_move: dict[int, dict] = field(default_factory=dict)  # latest BOSTCO Dock Scheduler row per linked movement
+    dock_rate_obs: list[dict] = field(default_factory=list)  # finished dock-log visits (dock, kind, direction, bbls, hours)
     platts_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for Platts SELL moves
+    bostco_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for terminal/TSA execution checks
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -130,13 +135,25 @@ def load(conn) -> Dataset:
         done = {(r["movement_id"], r["line"]): r for r in rows("SELECT * FROM todo_done")}
     except sqlite3.OperationalError:  # a database from before To Do lines could be ticked off
         done = {}
+    delays_by_move: dict[int, list[dict]] = defaultdict(list)
+    try:
+        for dr in rows("SELECT * FROM movement_delays ORDER BY id"):
+            if dr.get("movement_id") is not None:
+                delays_by_move[dr["movement_id"]].append(dr)
+    except sqlite3.OperationalError:
+        pass
+    dock_logs_by_move, dock_rate_obs = bostco_dock_log.load_for_dataset(conn)
     return Dataset(
+        dock_logs_by_move=dock_logs_by_move,
+        dock_rate_obs=dock_rate_obs,
         terms=terms,
         term_months=term_months,
         done=done,
         units=units,
         tank_coas=tank_coas,
         tank_coas_by_tank=dict(tank_coas_by_tank),
+        coas=coa_rows,
+        delays_by_move=dict(delays_by_move),
         tanks=[{**r, "critical_heel": tank_critical_heel(r)} for r in rows("SELECT * FROM tanks ORDER BY sort_order")],
         movements=movements,
         deals=deals,
@@ -382,6 +399,8 @@ def _fmt(v: float) -> str:
 
 def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[dict]], Projection]:
     proj = project(ds, horizon(ds, today), include_potential=True)
+    bostco_warns, bostco_checks = bostco.evaluate_schedule(ds, proj, today)
+    ds.bostco_checks = bostco_checks
     paperwork_since = parse_date(settings.get("paperwork_since")) or date.min
     out: dict[int, list[dict]] = {}
     for m in ds.movements.values():
@@ -454,6 +473,10 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
             bw = pcheck.get("board_warning")
             if bw:
                 warns.append(bw)
+
+        # BOSTCO / Terminal lockout, working-ullage & TSA guardrails
+        for bw in bostco_warns.get(mid, ()):
+            warns.append(bw)
 
         # Open paperwork
         if paperwork_since <= day < today:
@@ -755,8 +778,9 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
         warns = warnings.get(mid, [])
         lines: list[tuple] = []  # key, text, whose job, needed by, severity, detail, line
         flags = [(w["code"], w["title"], "us", day, w["severity"], w["detail"],
-                  f"tank_limit:{w['tank_id']}:{w['severity']}" if w["code"] == "tank_limit" else w["code"])
-                 for w in warns if w["code"] in ("tank_limit", "unbalanced", "platts_spec")]
+                  f"tank_limit:{w['tank_id']}:{w['severity']}" if w["code"] == "tank_limit"
+                  else (f"{w['code']}:{w['title'][:36]}" if w["code"] in ("bostco_lockout", "bostco_tsa") else w["code"]))
+                 for w in warns if w["code"] in ("tank_limit", "unbalanced", "platts_spec", "bostco_lockout", "bostco_tsa")]
         if day < today:
             lines += flags  # only not-balanced: a tank limit is flagged from today on
             for w in warns:
@@ -858,6 +882,16 @@ def movement_summary(ds: Dataset, m: dict, warnings: list[dict]) -> dict:
         }
         if pcheck else None
     )
+    bcheck = ds.bostco_checks.get(m["id"])
+    if bcheck:
+        ex = bcheck["execution"]
+        s["corridor_name"] = ex.get("corridor_name")
+        s["corridor_inferred"] = ex.get("corridor_inferred")
+        s["berth_wait_hours"] = ex.get("berth_wait_hours")
+        s["notice_lag_hours"] = ex.get("notice_lag_hours")
+        s["logged_delay_hours"] = ex.get("logged_delay_hours")
+        s["logged_delay_count"] = ex.get("logged_delay_count")
+        s["bostco_status"] = bcheck["status"]
     s["warnings"] = warnings
     return s
 

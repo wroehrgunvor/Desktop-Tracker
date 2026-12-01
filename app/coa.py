@@ -65,6 +65,7 @@ SPECS = {
     "ccai": ("CCAI", "", (700, 1000)),
     "potassium": ("Potassium", "mg/kg", (0, 3000)),
     "copper": ("Copper", "mg/kg", (0, 3000)),
+    "organic_chlorides": ("Organic Chlorides", "mg/kg", (0, 5000)),
     "chlorides": ("Chlorides", "mg/kg", (0, 5000)),
     "nitrogen": ("Nitrogen", "mg/kg", (0, 50000)),
 }
@@ -132,7 +133,10 @@ _ALIASES = {
     "k": "potassium",
     "cu": "copper",
     "cl": "chlorides",
-    "organic chlorides": "chlorides",
+    "organic chlorides": "organic_chlorides",
+    "organic chloride": "organic_chlorides",
+    "org cl": "organic_chlorides",
+    "org chlorides": "organic_chlorides",
     "total chlorides": "chlorides",
     "h2s vapor": "h2s_vapor",
     "h2s (vapor)": "h2s_vapor",
@@ -170,7 +174,8 @@ _NAMES = [
     ("iron", r"\biron\b"),
     ("potassium", r"\bpotassium\b"),
     ("copper", r"\bcopper\b"),
-    ("chlorides", r"\b(?:organic|total)\s+(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
+    ("organic_chlorides", r"\borganic\s+(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
+    ("chlorides", r"\b(?:total\s+)?(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
     ("nitrogen", r"\bnitrogen\b"),
     ("tan", r"\bacid\s*(?:number\b|no\.?\b|#)|\bTAN\b"),
     ("ccai", r"\bCCAI\b|calculated\s+carbon\s+aromaticity\s+index"),
@@ -234,7 +239,7 @@ _NUMBER = re.compile(r"(?<![\w.])([<>≤≥]?\s*-?\d[\d,]*\.?\d*)(?![\d/]|\.\d)"
 _TEMP_VALUE_SPECS = {"flash", "pour", "cloud", "aniline"}
 _MGKG_SPECS = {
     "vanadium", "sodium", "alsi", "aluminium", "silicon", "calcium",
-    "zinc", "phosphorus", "nickel", "iron", "potassium", "copper", "chlorides", "nitrogen",
+    "zinc", "phosphorus", "nickel", "iron", "potassium", "copper", "organic_chlorides", "chlorides", "nitrogen",
 }
 
 

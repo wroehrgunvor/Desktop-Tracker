@@ -149,7 +149,7 @@ export function helpModal() {
         key('/', 'Search'),
         key('T', 'Jump to today'),
         key('A', 'Show only movements that need action'),
-        key('1 2 3 4 5 6 7', 'Switch between the seven views (7 = Charybdis)'),
+        key('1 2 3 4 5 6 7 8', 'Switch between the eight views (7 = Charybdis, 8 = Terminal & Delays)'),
         key('?', 'This help'),
         key('Ctrl S', 'Back up to OneDrive now (always)'),
         h('h4', {}, 'Backups'),
@@ -320,7 +320,8 @@ function serverAccessSection(s) {
 
 const TANK_FIELDS = [
   ['gross_safe_fill', 'Gross safe fill', 'The limit HELM warns against (red when a balance goes over it)'],
-  ['net_safe_fill', 'Net safe fill', 'Kept for reference; shown when you hover over a tank card'],
+  ['net_safe_fill', 'Net safe fill', 'Working fill ceiling (IFR / <10 API); BOSTCO guardrails warn above this'],
+  ['nominal_shell_bbl', 'Shell (1× turn)', 'Nominal contract shell capacity (bbl) for BOSTCO 1× monthly prepaid throughput before $0.24/bbl excess'],
   ['min_circ', 'Min circulation', 'Amber when a balance drops below it'],
   ['critical_heel', 'Critical heel', 'Unpumpable critical-zone floor (1–3 kb); Charybdis drains down to this level'],
   ['rate_in', 'Rate in /hr', ''],

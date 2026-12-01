@@ -136,6 +136,7 @@ class Proposal:
     new_movement: dict | None = None
     changes: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    milestones: dict = field(default_factory=dict)
 
     def fact(self, label, value) -> None:
         if value not in (None, ""):
@@ -809,6 +810,7 @@ class T4Nom:
     events: list = field(default_factory=list)   # {type, bbl, tank (ours or None), other}
     legs: dict = field(default_factory=dict)     # our tank -> signed barrels
     problems: list = field(default_factory=list)
+    created_at: datetime | None = None
 
 
 def _t4_number(text: str) -> str | None:
@@ -876,6 +878,24 @@ def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
         t.legs[ours] = t.legs.get(ours, 0.0) + (-qty if kind == "Source" else qty)
     if t.volume is None and t.events:
         t.volume = max(e["bbl"] for e in t.events)
+    created_match = re.search(
+        r"(?i)Report\s+Created\s+On:\s*(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?",
+        text,
+    )
+    if created_match:
+        mo, dy, yr, hh, mm, _ss, ampm = created_match.groups()
+        hour = int(hh)
+        if ampm:
+            ampm_u = ampm.upper()
+            if ampm_u == "PM" and hour < 12:
+                hour += 12
+            elif ampm_u == "AM" and hour == 12:
+                hour = 0
+        day_obj = _mk(yr, mo, dy)
+        if day_obj and 0 <= hour <= 23 and 0 <= int(mm) <= 59:
+            t.created_at = datetime.combine(day_obj, time(hour, int(mm)))
+    elif msg.sent and t.number:
+        t.created_at = msg.sent.replace(tzinfo=None) if msg.sent.tzinfo else msg.sent
     return t
 
 
@@ -956,6 +976,9 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
     p.fact("Inspector", f"{t.inspector_text} → {t.inspector}" if t.inspector and t.inspector_text != t.inspector
            else t.inspector_text)
     p.fact("Batch remark", t.remark)
+    if t.created_at:
+        p.milestones["nominated_at"] = t.created_at.strftime("%Y-%m-%dT%H:%M")
+        p.fact("Nominated at", _stamp(t.created_at))
     p.notes.extend(t.problems)
     if not t.number:
         p.notes.append(f"No T4 nomination number was found in this {_noun(msg)}.")
@@ -1080,6 +1103,89 @@ def operation_span(msg: Message, tank_ids) -> Span:
     if span.end and span.start and span.start > span.end:
         span.start, span.start_text = None, ""
     return span
+
+
+_ARRIVAL_RE = re.compile(
+    r"\b(ARRIV\w*|NOR\s+TENDER\w*|\bNOR\b|END\s+OF\s+SEA\s+PASSAGE|\bEOSP\b|ANCHOR\w*|CONSTRUCTIV\w*\s+PLAC\w*)\b"
+)
+_BERTH_RE = re.compile(
+    r"\b(ALL\s+FAST|BERTH\w*|DOCK\w*|MOOR\w*|FIRST\s+LINE|SPOTTED\s+(AT|ON))\b"
+)
+_LINE_CLEAR_RE = re.compile(
+    r"(GAUG\w*\s+CLOS\w*|CLOS\w*\s+SHORE\s+TANK|LINE\s+(STRIP\w*|CLEAR\w*|BLOW\w*)\s+(COMPLET\w*|FINISH\w*)"
+    r"|FINAL\s+INSPECTION\s+COMPLET\w*|COMPLETED\s+FINAL\s+INSPECTION|\bRELEASED\b|CAST\s+OFF|UNBERTH\w*)"
+)
+_PAUSE_START_RE = re.compile(
+    r"\b(SUSPEND\w*|STOPP?\w*\s+(CARGO|LOAD\w*|DISCHARG\w*|TRANSFER|PUMP\w*|FOR)|SHUT\s*DOWN)\b"
+)
+_PAUSE_RESUME_RE = re.compile(r"\b(RESUM\w*|RE-?START\w*|CONTINU\w*)\b")
+
+
+def extract_milestones(msg: Message, tank_ids=()) -> dict:
+    """Extract sub-day operational milestones and mid-operation pause hours from inspector time logs."""
+    span = operation_span(msg, tank_ids)
+    entries = [
+        (datetime.combine(day, at), text)
+        for day, at, text in (time_log(msg.body) + time_log(msg.attachment_text()))
+        if at is not None
+    ]
+    entries.sort(key=lambda item: item[0])
+
+    tendered: datetime | None = None
+    berthed: datetime | None = None
+    line_cleared: datetime | None = None
+    pause_total_h = 0.0
+    pause_reasons: list[str] = []
+    open_pause: tuple[datetime, str] | None = None
+
+    for when, text in entries:
+        upper = text.upper()
+        if _ARRIVAL_RE.search(upper) and "DEPART" not in upper:
+            if tendered is None or when < tendered:
+                tendered = when
+        if _BERTH_RE.search(upper) and "UNBERTH" not in upper and "UNDOCK" not in upper:
+            if berthed is None or when < berthed:
+                berthed = when
+        if _LINE_CLEAR_RE.search(upper):
+            if span.end is None or when >= span.end:
+                if line_cleared is None or when > line_cleared:
+                    line_cleared = when
+
+        if open_pause is None and _PAUSE_START_RE.search(upper):
+            if (span.start is None or when >= span.start) and (span.end is None or when <= span.end):
+                open_pause = (when, text.strip())
+        elif open_pause is not None and (_PAUSE_RESUME_RE.search(upper) or (span.end and when == span.end)):
+            dur_h = (when - open_pause[0]).total_seconds() / 3600.0
+            if 0.05 <= dur_h <= 120.0:
+                pause_total_h += dur_h
+                pause_reasons.append(open_pause[1][:80])
+            open_pause = None
+
+    if berthed and span.start and berthed > span.start:
+        berthed = None
+    if tendered and berthed and tendered > berthed:
+        tendered = berthed
+    elif tendered and span.start and tendered > span.start:
+        tendered = None
+
+    out: dict = {}
+    if tendered:
+        out["tendered_at"] = tendered.strftime("%Y-%m-%dT%H:%M")
+    if berthed:
+        out["berthed_at"] = berthed.strftime("%Y-%m-%dT%H:%M")
+    if span.start and span.start.time() != time(0, 0):
+        out["commenced_at"] = span.start.strftime("%Y-%m-%dT%H:%M")
+    elif span.start:
+        out["commenced_at"] = span.start.strftime("%Y-%m-%dT%H:%M")
+    if span.end:
+        out["completed_at"] = span.end.strftime("%Y-%m-%dT%H:%M")
+    if line_cleared:
+        out["line_cleared_at"] = line_cleared.strftime("%Y-%m-%dT%H:%M")
+    if pause_total_h >= 0.1:
+        out["pause_hours"] = round(pause_total_h, 2)
+        if pause_reasons:
+            out["pause_reason"] = "; ".join(dict.fromkeys(pause_reasons))[:140]
+    return out
 
 
 def _stamp(when: datetime) -> str:
@@ -1214,13 +1320,14 @@ def _volume_changes(ds, m: dict, volumes: dict, final: bool, p: Proposal) -> Non
 def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
     tank_ids = [t["id"] for t in ds.tanks]
     span = operation_span(msg, tank_ids)
+    milestones = extract_milestones(msg, tank_ids)
     # The report itself: the PDF attached to the inspector's email, or the PDF dropped on its own.
     report = msg.attachment_text() if msg.is_mail else msg.body
     volumes = tank_volumes(report, tank_ids)
     guess = vault.guess_doc_type(msg.subject)
     if guess not in (FINAL_REPORT, INSPECTOR_UPDATE):  # a report with gauged tank volumes is the final one
         guess = FINAL_REPORT if volumes else INSPECTOR_UPDATE
-    p = Proposal(kind="inspector", doc_type=guess)
+    p = Proposal(kind="inspector", doc_type=guess, milestones=milestones)
     final = p.doc_type == FINAL_REPORT
     added = ds.added.get("inspectors", ())
     company = inspector_company(msg.sender_domain, added) or inspector_in_text(report, added)

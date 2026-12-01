@@ -1,6 +1,7 @@
 """SQLite connection handling and schema."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -11,8 +12,8 @@ from pathlib import Path
 
 from . import config
 from .constants import (
-    BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, SIDES, STAGES, TANK_SEED, UNIT_TYPES, UNITS,
-    default_critical_heel,
+    BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, DELAY_CATEGORIES, SIDES, STAGES,
+    TANK_LEASE_SEED, TANK_SEED, UNIT_TYPES, UNITS, default_critical_heel, default_nominal_shell,
 )
 
 log = logging.getLogger("tracker.db")
@@ -39,7 +40,9 @@ log = logging.getLogger("tracker.db")
 #     (blends + blend_components) added for potential blends, reusable recipes, scheduled blends, and lab backcasts.
 # 16: tanks.critical_heel (unpumpable critical-zone floor, seeded to 1,000 / 2,000 / 3,000 bbl by tank size so Charybdis
 #     models full stripping below min_circ down to the true critical heel).
-SCHEMA_VERSION = 16
+# 17: BOSTCO piping corridors, sub-day operational milestones, structured movement_delays across all locations,
+#     Prepaid 1x Shell Throughput / lease metadata on tanks, and idempotent Kinder Morgan Line Segment CSV events.
+SCHEMA_VERSION = 17
 _active_path: Path | None = None
 
 
@@ -76,7 +79,14 @@ CREATE TABLE IF NOT EXISTS tanks (
     rate_in REAL,
     rate_out REAL,
     rate_strip REAL,
-    sort_order INTEGER NOT NULL DEFAULT 0
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    nominal_shell_bbl REAL,
+    is_active_lease INTEGER NOT NULL DEFAULT 1,
+    mwc_usd REAL,
+    lease_end TEXT,
+    notice_days INTEGER,
+    notice_deadline TEXT,
+    allowed_corridors TEXT
 );
 
 CREATE TABLE IF NOT EXISTS gauges (
@@ -107,7 +117,21 @@ CREATE TABLE IF NOT EXISTS movements (
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
-    updated_by TEXT
+    updated_by TEXT,
+    corridor_id TEXT,
+    depends_on_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    nominated_at TEXT,
+    terminal_cleared_at TEXT,
+    tendered_at TEXT,
+    berthed_at TEXT,
+    commenced_at TEXT,
+    completed_at TEXT,
+    line_cleared_at TEXT,
+    pause_hours REAL,
+    pause_reason TEXT,
+    backload_first INTEGER NOT NULL DEFAULT 0,
+    multi_grade INTEGER NOT NULL DEFAULT 0,
+    bostco_order_nbr INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_movements_date ON movements (move_date);
 
@@ -281,6 +305,72 @@ CREATE TABLE IF NOT EXISTS blend_components (
     sort_order INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_blend_components_blend ON blend_components (blend_id, sort_order, id);
+
+-- Structured operational delay & hold records (linked to a movement, or standalone historical/post-mortem records).
+CREATE TABLE IF NOT EXISTS movement_delays (
+    id INTEGER PRIMARY KEY,
+    movement_id INTEGER REFERENCES movements(id) ON DELETE CASCADE,
+    location TEXT,
+    move_label TEXT,
+    date_window TEXT,
+    category TEXT NOT NULL DEFAULT 'terminal_qa' CHECK (category IN {_in(DELAY_CATEGORIES)}),
+    lost_hours REAL NOT NULL DEFAULT 0,
+    started_at TEXT,
+    ended_at TEXT,
+    h2s_ppm REAL,
+    bostco_order_text TEXT,
+    tanks_text TEXT,
+    corridor_id TEXT,
+    tsa_clause TEXT,
+    cost_exposure_usd REAL,
+    summary TEXT NOT NULL DEFAULT '',
+    planning_rule TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_movement_delays_move ON movement_delays (movement_id, id);
+
+-- Deduplicated Kinder Morgan BOSTCO Terminal 024 Portal Line Segment events.
+CREATE TABLE IF NOT EXISTS bostco_line_events (
+    id INTEGER PRIMARY KEY,
+    movement_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
+    event_ts TEXT NOT NULL,
+    event_iso TEXT NOT NULL,
+    line_segment TEXT NOT NULL,
+    volume_bbl REAL NOT NULL DEFAULT 0,
+    uom TEXT NOT NULL DEFAULT 'BBL',
+    container TEXT NOT NULL DEFAULT '',
+    product TEXT NOT NULL DEFAULT 'FUEL OIL',
+    alt_product TEXT NOT NULL DEFAULT '',
+    before_status TEXT NOT NULL DEFAULT '',
+    after_status TEXT NOT NULL DEFAULT '',
+    term_nbr TEXT NOT NULL DEFAULT '024',
+    order_nbr INTEGER NOT NULL,
+    order_dtl_nbr INTEGER NOT NULL DEFAULT 1,
+    order_sequence_nbr INTEGER NOT NULL DEFAULT 10,
+    order_full TEXT NOT NULL,
+    tracked TEXT NOT NULL DEFAULT 'Y',
+    gauge_link TEXT NOT NULL DEFAULT '',
+    corridor_id TEXT NOT NULL,
+    source_file TEXT NOT NULL DEFAULT '',
+    imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    UNIQUE(term_nbr, order_nbr, order_dtl_nbr, order_sequence_nbr, line_segment)
+);
+CREATE INDEX IF NOT EXISTS ix_bostco_line_order ON bostco_line_events (order_nbr, order_sequence_nbr);
+CREATE INDEX IF NOT EXISTS ix_bostco_line_move ON bostco_line_events (movement_id);
+
+CREATE TABLE IF NOT EXISTS bostco_import_batches (
+    id INTEGER PRIMARY KEY,
+    filename TEXT NOT NULL,
+    rows_processed INTEGER NOT NULL DEFAULT 0,
+    rows_inserted INTEGER NOT NULL DEFAULT 0,
+    rows_skipped INTEGER NOT NULL DEFAULT 0,
+    date_min TEXT NOT NULL DEFAULT '',
+    date_max TEXT NOT NULL DEFAULT '',
+    imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    imported_by TEXT
+);
 """
 
 
@@ -330,6 +420,32 @@ OPEN_LIST_COLUMNS = {
 ADJUSTMENT_COLUMNS = {"api_gravity": "REAL", "api_slider": "INTEGER NOT NULL DEFAULT 0",
                       "visc_slider": "INTEGER NOT NULL DEFAULT 0", "flash_slider": "INTEGER NOT NULL DEFAULT 0",
                       "platts_spec": "TEXT"}
+# Columns tanks and movements gained in schema 17 for BOSTCO piping corridors, throughput & delay milestones.
+TANK_V17_COLUMNS = {
+    "nominal_shell_bbl": "REAL",
+    "is_active_lease": "INTEGER NOT NULL DEFAULT 1",
+    "mwc_usd": "REAL",
+    "lease_end": "TEXT",
+    "notice_days": "INTEGER",
+    "notice_deadline": "TEXT",
+    "allowed_corridors": "TEXT",
+}
+MOVEMENT_V17_COLUMNS = {
+    "corridor_id": "TEXT",
+    "depends_on_id": "INTEGER",
+    "nominated_at": "TEXT",
+    "terminal_cleared_at": "TEXT",
+    "tendered_at": "TEXT",
+    "berthed_at": "TEXT",
+    "commenced_at": "TEXT",
+    "completed_at": "TEXT",
+    "line_cleared_at": "TEXT",
+    "pause_hours": "REAL",
+    "pause_reason": "TEXT",
+    "backload_first": "INTEGER NOT NULL DEFAULT 0",
+    "multi_grade": "INTEGER NOT NULL DEFAULT 0",
+    "bostco_order_nbr": "INTEGER",
+}
 
 
 def _closed_lists(conn) -> list[str]:
@@ -366,6 +482,8 @@ def pending_upgrades(conn) -> list[str]:
     tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
     if tank_cols and "critical_heel" not in tank_cols:
         steps.append("tank_critical_heel")
+    if (tank_cols and not set(TANK_V17_COLUMNS) <= tank_cols) or not set(MOVEMENT_V17_COLUMNS) <= columns:
+        steps.append("bostco_delays_v17")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -446,7 +564,7 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
         return []
     deal_cols = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
     additive_only = (
-        set(steps) <= {"adjustments", "tank_critical_heel"}
+        set(steps) <= {"adjustments", "tank_critical_heel", "bostco_delays_v17"}
         and ("adjustments" not in steps or {"api_gravity", "api_slider", "visc_slider"} <= deal_cols)
     )
     copy = _safety_copy(conn) if (safety_copy and not additive_only) else None
@@ -507,6 +625,40 @@ def _run_upgrade(conn, steps: list[str]) -> None:
                     "UPDATE tanks SET critical_heel = ? WHERE id = ? AND critical_heel IS NULL",
                     (default_critical_heel(gross, min_circ), tid),
                 )
+        if "bostco_delays_v17" in steps:
+            tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
+            added_active_lease = "is_active_lease" not in tank_cols
+            for col, kind in TANK_V17_COLUMNS.items():
+                if col not in tank_cols:
+                    conn.execute(f"ALTER TABLE tanks ADD COLUMN {col} {kind}")
+            move_cols = {r[1] for r in conn.execute("PRAGMA table_info(movements)")}
+            for col, kind in MOVEMENT_V17_COLUMNS.items():
+                if col not in move_cols:
+                    conn.execute(f"ALTER TABLE movements ADD COLUMN {col} {kind}")
+            for tid, gross, cur_active in conn.execute("SELECT id, gross_safe_fill, is_active_lease FROM tanks").fetchall():
+                lease = TANK_LEASE_SEED.get(tid) or {}
+                active_val = lease.get("is_active_lease", 1) if added_active_lease else (1 if cur_active is None else cur_active)
+                conn.execute(
+                    """UPDATE tanks SET
+                        nominal_shell_bbl = COALESCE(nominal_shell_bbl, ?),
+                        is_active_lease = ?,
+                        mwc_usd = COALESCE(mwc_usd, ?),
+                        lease_end = COALESCE(lease_end, ?),
+                        notice_days = COALESCE(notice_days, ?),
+                        notice_deadline = COALESCE(notice_deadline, ?),
+                        allowed_corridors = COALESCE(allowed_corridors, ?)
+                       WHERE id = ?""",
+                    (
+                        lease.get("nominal_shell_bbl", default_nominal_shell(gross)),
+                        active_val,
+                        lease.get("mwc_usd"),
+                        lease.get("lease_end"),
+                        lease.get("notice_days"),
+                        lease.get("notice_deadline"),
+                        json.dumps(lease["allowed_corridors"]) if lease.get("allowed_corridors") else None,
+                        tid,
+                    ),
+                )
         if "mt_single_tons" in steps:
             # 7 MT (thousand metric tons in schema 5) goes back to 7,000 MT; bbl per metric ton stays as it is.
             # 100 or more was typed in single tons while schema 5 was in use, so it is already right.
@@ -530,12 +682,25 @@ def init_db(conn: sqlite3.Connection, safety_copy: bool = True) -> None:
     with conn:
         for order, (tid, grade, gross, net, circ, r_in, r_out, r_strip) in enumerate(TANK_SEED):
             crit = default_critical_heel(gross, circ)
+            lease = TANK_LEASE_SEED.get(tid) or {}
             conn.execute(
                 """INSERT INTO tanks (id, grade, gross_safe_fill, net_safe_fill, min_circ,
-                                      critical_heel, rate_in, rate_out, rate_strip, sort_order)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      critical_heel, rate_in, rate_out, rate_strip,
+                                      nominal_shell_bbl, is_active_lease, mwc_usd, lease_end,
+                                      notice_days, notice_deadline, allowed_corridors, sort_order)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO NOTHING""",
-                (tid, grade, gross, net, circ, crit, r_in, r_out, r_strip, order),
+                (
+                    tid, grade, gross, net, circ, crit, r_in, r_out, r_strip,
+                    lease.get("nominal_shell_bbl", default_nominal_shell(gross)),
+                    lease.get("is_active_lease", 1),
+                    lease.get("mwc_usd"),
+                    lease.get("lease_end"),
+                    lease.get("notice_days"),
+                    lease.get("notice_deadline"),
+                    json.dumps(lease["allowed_corridors"]) if lease.get("allowed_corridors") else None,
+                    order,
+                ),
             )
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "

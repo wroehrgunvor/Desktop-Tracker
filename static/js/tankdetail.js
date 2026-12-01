@@ -167,6 +167,34 @@ function volumeCard(t) {
       fact('Net safe fill', fmtNum(t.net_safe_fill)),
       fact('Min circulation', fmtNum(t.min_circ)),
       fact('In / out / strip per hr', `${fmtNum(t.rate_in) || '—'} / ${fmtNum(t.rate_out) || '—'} / ${fmtNum(t.rate_strip) || '—'}`),
+      ...(t.nominal_shell_bbl ? (() => {
+        const curMonth = today.slice(0, 7);
+        let monthIn = 0;
+        let xferIn = 0;
+        for (const m of state.board.movements || []) {
+          if (m.location !== 'BOSTCO' || (m.move_date || '').slice(0, 7) !== curMonth) continue;
+          const isXfer = m.movement_type === 'TANK TRANSFER'
+            || (m.tank_legs.some((l) => l.effective_bbl > 0) && m.tank_legs.some((l) => l.effective_bbl < 0));
+          for (const l of m.tank_legs) {
+            if (l.tank_id === t.id && l.effective_bbl > 0) {
+              monthIn += l.effective_bbl;
+              if (isXfer) xferIn += l.effective_bbl;
+            }
+          }
+        }
+        const pctTurn = (monthIn / t.nominal_shell_bbl) * 100;
+        const excess = Math.max(0, monthIn - t.nominal_shell_bbl);
+        return [
+          fact(`1× Shell turn (${curMonth})`,
+            excess > 0
+              ? `${fmtNum(monthIn)} / ${fmtNum(t.nominal_shell_bbl)} (${pctTurn.toFixed(0)}% · +$${fmtNum(excess * 0.24)} excess)`
+              : `${fmtNum(monthIn)} / ${fmtNum(t.nominal_shell_bbl)} (${pctTurn.toFixed(0)}%${xferIn > 0 ? `, incl. ${fmtNum(xferIn)} xfer` : ''})`,
+            excess > 0 ? 'neg' : ''),
+          ...(t.lease_end && t.lease_end !== 'Exited'
+            ? fact('TSA lease / notice', `${t.lease_end}${t.notice_deadline ? ` (${t.notice_deadline})` : ''}`)
+            : []),
+        ];
+      })() : []),
       fact(lastGauge ? `Gauged ${fmtDate(lastGauge.date)}` : 'Last gauge', lastGauge
         ? `${fmtNum(lastGauge.g.gauged_bbl)}${lastGauge.g.variance_bbl != null ? ` (${fmtSigned(lastGauge.g.variance_bbl)} vs book)` : ''}`
         : 'none')));

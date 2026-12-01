@@ -1,0 +1,843 @@
+/* ================================================================
+   HELM Terminal Module (Tab 8 + ?popout=terminal)
+   Zero-clutter, full-viewport P&ID oil-flow schematic, berth schedule,
+   delay ledger, Kinder Morgan Dock Scheduler log & SCADA CSV audit.
+   ================================================================ */
+
+/* Pop-out window chrome */
+body.terminal-popout .topbar .tabs,
+body.terminal-popout #btn-new,
+body.terminal-popout #btn-settings {
+  display: none !important;
+}
+
+.terminal-pop-brand {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 14.5px;
+  letter-spacing: 0.2px;
+}
+body.terminal-popout .brand { display: none; }
+body.terminal-popout .terminal-pop-brand { display: inline-flex; }
+
+.terminal-whirl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+/* Full-viewport container: no outer page scroll in map mode */
+#view-terminal.active {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* ================================================================
+   MOVEMENT DRAWER: Compact Collapsible <details> Section
+   ================================================================ */
+.term-exec-sec > summary {
+  user-select: none;
+}
+.term-exec-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 7px;
+}
+.term-alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.term-drawer-alert {
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  background: #f8f9fb;
+}
+.term-drawer-alert.danger {
+  background: #fff6f6;
+  border-color: #e6aeb1;
+  border-left-color: var(--danger);
+  color: #7f151a;
+}
+.term-drawer-alert.warning {
+  background: #fffaf0;
+  border-color: #ecd09b;
+  border-left-color: #e69a12;
+  color: #6d3e00;
+}
+.term-drawer-alert.ok {
+  background: #f3fbf5;
+  border-color: #b7dfc1;
+  border-left-color: var(--ok);
+  color: #145929;
+}
+.term-clause-chip {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  margin-right: 5px;
+  border-radius: 3px;
+  background: rgba(21, 25, 31, 0.07);
+}
+.term-flags-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.term-flags-row .check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  color: var(--muted);
+}
+.term-ts-details {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-soft);
+}
+.term-ts-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  list-style: none;
+}
+.term-ts-details > summary::-webkit-details-marker { display: none; }
+
+.term-delay-form {
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: #f8f9fb;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.term-clause-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.term-delay-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 7px;
+}
+.term-delay-card {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.term-delay-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+.term-delay-summary {
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.term-cat-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.term-cat-badge.cat-terminal_qa  { background: #fde7e7; color: #991b1b; }
+.term-cat-badge.cat-corridor     { background: #e0e7ff; color: #312e81; }
+.term-cat-badge.cat-ullage       { background: #fff1d6; color: #8a4b00; }
+.term-cat-badge.cat-physics      { background: #daf4f0; color: #0f5c54; }
+.term-cat-badge.cat-counterparty { background: #f3e5fb; color: #6b21a8; }
+.term-cat-badge.cat-weather      { background: #dff0fc; color: #0b5388; }
+.term-cat-badge.cat-other        { background: #eceff3; color: #4a5563; }
+
+/* ================================================================
+   TAB 8 TOP TOOLBAR & SPLIT WORKSPACE
+   ================================================================ */
+.tm-toolbar {
+  padding: 4px 8px;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.tm-stat-pill {
+  cursor: pointer;
+  border: 1px solid var(--line);
+}
+.tm-stat-pill:hover {
+  filter: brightness(0.96);
+}
+
+/* Mode 1: Side-by-side Oil-Flow Schematic (left) + Berth Flow Timeline & Inspector (right) */
+.tm-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(530px, 58fr) minmax(380px, 42fr);
+  gap: 6px;
+}
+@media (max-width: 1080px) {
+  #view-terminal.active { overflow-y: auto; }
+  .tm-split {
+    grid-template-columns: 1fr;
+    min-height: auto;
+  }
+}
+
+/* Left: BOSTCO Oil-Flow Schematic Panel */
+.tm-map-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.tm-panel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #f8f9fb;
+  flex: 0 0 auto;
+}
+.tm-day-scrubber {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.tm-day-readout {
+  min-width: 118px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.tm-day-readout.is-today {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.tm-map-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted, #5d6673);
+  white-space: nowrap;
+}
+.tm-leg-line {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+  margin-left: 6px;
+}
+
+/* Compact Active Flows strip directly under map header */
+.tm-active-flows {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #f1f5f9;
+  max-height: 56px;
+  overflow-y: auto;
+}
+.tm-flows-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  margin-right: 2px;
+  white-space: nowrap;
+}
+.tm-flow-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  font-size: 11px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tm-flow-chip:hover {
+  border-color: var(--accent);
+  background: #f0f6ff;
+}
+.tm-flow-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 700;
+  box-shadow: 0 0 0 1px rgba(11, 92, 173, 0.2);
+}
+.tm-flow-chip.warn { border-color: #e69a12; background: #fffaf0; }
+.tm-flow-chip.danger { border-color: var(--danger); background: #fff5f5; }
+.tm-flow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.tm-map-canvas {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  background: #f4f6f9;
+  overflow: hidden;
+}
+.tm-map-canvas.tm-site-canvas {
+  padding: 6px;
+  background: #f4f6f9;
+}
+.tm-map-canvas svg {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  display: block;
+  user-select: none;
+}
+
+@keyframes tmFlowDash {
+  from { stroke-dashoffset: 24; }
+  to   { stroke-dashoffset: 0; }
+}
+.tm-flow-pulse {
+  stroke-dasharray: 5 7;
+  animation: tmFlowDash 1.05s linear infinite;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tm-flow-pulse { animation: none; }
+}
+
+/* Right: Berth/Corridor Swimlanes + Compact Inspector */
+.tm-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.tm-lanes-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tm-lanes-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* Collapsible 1-line alert drawer above swimlanes */
+.tm-alerts-drawer {
+  border-bottom: 1px solid var(--line-soft);
+  background: #fffaf2;
+  flex: 0 0 auto;
+}
+.tm-alerts-drawer > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  color: #6d3e00;
+  cursor: pointer;
+  user-select: none;
+}
+.tm-alerts-drawer > summary::-webkit-details-marker { display: none; }
+.tm-alerts-drawer > summary::before {
+  content: '▸';
+  font-size: 10px;
+  color: var(--muted);
+  transition: transform 0.12s ease;
+}
+.tm-alerts-drawer[open] > summary::before { transform: rotate(90deg); }
+.tm-alerts-drawer > summary:hover { background: #fef3dc; }
+.tm-inline-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 8px 6px 18px;
+  border-top: 1px dashed #ecd7b4;
+  max-height: 130px;
+  overflow-y: auto;
+}
+.tm-inline-alert {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  padding: 2px 5px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.tm-inline-alert:hover { background: rgba(11, 92, 173, 0.08); }
+.tm-inline-alert.danger { color: #8c191f; }
+.tm-inline-alert.warning { color: #784500; }
+
+/* Swimlane Timeline Table */
+.tm-lane-group-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px;
+  background: #e9edf3;
+  border-top: 1px solid #c9d1dc;
+  border-bottom: 1px solid #d5dce6;
+  font-size: 11px;
+  font-weight: 700;
+  color: #26303d;
+  position: sticky;
+  left: 0;
+}
+.tm-lane-group-hdr:first-child { border-top: 0; }
+.tm-lane-group-hdr.clickable { cursor: pointer; }
+.tm-lane-group-hdr.clickable:hover { background: #dde5f0; }
+
+.tm-axis-bar {
+  display: grid;
+  grid-template-columns: 186px 1fr;
+  background: #f4f6f9;
+  border-bottom: 1px solid #b9c2ce;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}
+.tm-axis-left {
+  padding: 3px 8px;
+  border-right: 1px solid var(--line);
+}
+.tm-axis-track {
+  position: relative;
+  height: 21px;
+  overflow: hidden;
+}
+.tm-axis-tick {
+  position: absolute;
+  top: 3px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: 10px;
+}
+.tm-axis-tick.is-sel {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.tm-swim-row {
+  display: grid;
+  grid-template-columns: 186px 1fr;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+  background: #fff;
+}
+.tm-swim-row:hover { background: #f0f6fd; }
+.tm-swim-row.selected { background: var(--accent-soft); }
+
+.tm-swim-meta {
+  padding: 4px 7px;
+  border-right: 1px solid var(--line-soft);
+  min-width: 0;
+}
+.tm-swim-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.tm-swim-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-swim-track {
+  position: relative;
+  min-height: 30px;
+}
+.tm-gridline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #eef1f5;
+  pointer-events: none;
+}
+.tm-gridline.weekend {
+  background: rgba(148, 163, 184, 0.14);
+}
+.tm-day-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(11, 92, 173, 0.08);
+  border-left: 1px dashed rgba(11, 92, 173, 0.45);
+  border-right: 1px dashed rgba(11, 92, 173, 0.45);
+  pointer-events: none;
+}
+.tm-now-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--danger);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tm-bar-wait {
+  position: absolute;
+  top: 7px;
+  height: 16px;
+  background: rgba(217, 119, 6, 0.22);
+  border: 1px dashed #d97706;
+  border-radius: 3px 0 0 3px;
+}
+.tm-bar-pump {
+  position: absolute;
+  top: 6px;
+  height: 18px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: nowrap;
+  z-index: 1;
+}
+.tm-bar-pump.hsfo   { background: var(--hsfo); }
+.tm-bar-pump.lsfo   { background: #c57f00; }
+.tm-bar-pump.rail   { background: #6d28d9; }
+.tm-bar-pump.xfer   { background: #0f766e; }
+.tm-bar-pump.warn   { outline: 2px solid #e69a12; }
+.tm-bar-pump.danger { background: var(--danger); }
+
+.tm-bar-strip {
+  position: absolute;
+  top: 8px;
+  height: 14px;
+  border-radius: 0 3px 3px 0;
+  background: repeating-linear-gradient(
+    -45deg,
+    rgba(93, 102, 115, 0.28),
+    rgba(93, 102, 115, 0.28) 3px,
+    rgba(255, 255, 255, 0.85) 3px,
+    rgba(255, 255, 255, 0.85) 6px
+  );
+  border: 1px solid #8f9aaa;
+}
+
+/* The line is finished pumping but waits for a stripper */
+.tm-bar-queue {
+  position: absolute;
+  top: 12px;
+  height: 6px;
+  background: rgba(217, 119, 6, 0.35);
+  border-top: 1px dashed #b45309;
+  border-bottom: 1px dashed #b45309;
+}
+/* Receiving tank settling before it can be closed out or shipped from */
+.tm-bar-settle {
+  position: absolute;
+  top: 19px;
+  height: 3px;
+  border-radius: 2px;
+  background: #94a3b8;
+}
+
+/* Bottom Contextual Inspector */
+.tm-inspector {
+  flex: 0 0 auto;
+  max-height: 46%;
+  overflow-y: auto;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: #fff;
+}
+.tm-insp-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.tm-insp-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.tm-insp-issue {
+  font-size: 11.5px;
+  line-height: 1.35;
+  padding: 3px 7px;
+  border-radius: 4px;
+  border-left: 3px solid #e69a12;
+  background: #fffaf0;
+  color: #6d3e00;
+}
+.tm-insp-issue.danger {
+  border-left-color: var(--danger);
+  background: #fff6f6;
+  color: #7f151a;
+}
+.tm-insp-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #3d4755;
+}
+
+/* Pre-arrival gates (Terminal inspector and movement drawer) */
+.tm-gates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+}
+.tm-gate {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid #cdd3dc;
+  background: #fff;
+  color: #3d4755;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: help;
+}
+.tm-gate.ok     { border-color: #b7dfc1; background: #f3fbf5; color: #145929; }
+.tm-gate.todo   { border-style: dashed; color: #5d6673; }
+.tm-gate.warn   { border-color: #ecd09b; background: #fffaf0; color: #6d3e00; }
+.tm-gate.danger { border-color: #e6aeb1; background: #fff6f6; color: #7f151a; }
+.term-drawer-alert.note {
+  background: #f8f9fb;
+  border-left-color: #94a3b8;
+  color: #3d4755;
+}
+.tm-insp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tm-insp-route {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #2b333e;
+  background: #f4f6f9;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  padding: 3px 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tm-insp-route.wrap {
+  white-space: normal;
+  line-height: 1.5;
+}
+.tm-insp-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+.tm-insp-controls select {
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+/* ================================================================
+   MODE 2 (DELAYS) & MODE 3 (PORTAL & DOCK LOG)
+   ================================================================ */
+.tm-subview {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+}
+.tm-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.tm-table-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tm-table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tm-pareto-row {
+  display: grid;
+  grid-template-columns: 165px 1fr 68px;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.tm-pareto-track {
+  height: 10px;
+  background: #e9edf3;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.tm-pareto-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+}
+
+.tm-csv-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px dashed #9aa7b8;
+  border-radius: 6px;
+  background: #f8fafd;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.tm-csv-bar:hover,
+.tm-csv-bar.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.tm-shell-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.tm-shell-card {
+  padding: 6px 9px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+/* BOSTCO Dock Scheduler Empirical Benchmark Cards & Paste Bar */
+.tm-dock-bench-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.tm-dock-bench-card {
+  padding: 6px 9px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.tm-dock-bench-card:hover {
+  border-color: var(--accent);
+  background: #f8fbff;
+}
+.tm-dock-bench-card.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.tm-dock-paste-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #f8fafd;
+  border: 1px dashed #9aa7b8;
+  border-radius: 6px;
+  flex: 0 0 auto;
+}
+.tm-dock-paste-box textarea {
+  flex: 1 1 320px;
+  min-height: 30px;
+  max-height: 70px;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 8px;
+  resize: vertical;
+}

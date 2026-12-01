@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BOSTCO Map — Gunvor Terminal 024 Operations &amp; Piping Planner</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="badge-terminal">TERM 024 · LA PORTE</span>
+      <div>
+        <h1>BOSTCO Piping &amp; Movement Planner</h1>
+        <p class="subtitle">Gunvor Fuel Oil Tankage (`200-3`, `100-16`, `100-14`, `30-1`, `30-2`) · Lockout Engine &amp; Portal Reconciler</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btnQuickAdd" class="btn btn-primary">+ New Nomination / Move</button>
+      <button id="btnOpenImport" class="btn btn-secondary">Import CSV</button>
+    </div>
+  </header>
+
+  <section id="kpiStrip" class="kpi-strip"></section>
+
+  <nav class="tabbar" role="tablist">
+    <button class="tab active" data-tab="map">1. Piping Schematic &amp; Lockout Checker</button>
+    <button class="tab" data-tab="reconciler">2. Line Segment Reconciler &amp; Throughput</button>
+    <button class="tab" data-tab="import">3. CSV Import &amp; Tank Gauges</button>
+    <button class="tab" data-tab="ledger">4. Delay &amp; TSA Guardrail Ledger</button>
+  </nav>
+
+  <main class="workspace">
+    <!-- TAB 1: PIPING SCHEMATIC & LOCKOUT CHECKER -->
+    <section id="tab-map" class="tab-panel active">
+      <div class="panel-header-row">
+        <div>
+          <h2>BOSTCO Fuel Oil Piping Schematic &amp; Corridor Contention</h2>
+          <p class="muted">Click any tank, manifold, bridge, dock, or scheduled movement below to trace its physical pipe segments, line-fill BBLs, strip lock, and shared-corridor conflicts.</p>
+        </div>
+        <div id="corridorFilterPills" class="pill-bar"></div>
+      </div>
+
+      <div class="map-layout">
+        <div class="map-stage card">
+          <div id="schematicContainer" class="schematic-wrap"></div>
+          <div id="schematicInspector" class="schematic-inspector"></div>
+        </div>
+
+        <div class="alerts-rail">
+          <div class="card">
+            <div class="card-header">
+              <span>Active Lockout &amp; TSA Alerts</span>
+              <span id="alertCountBadge" class="pill-sm">0</span>
+            </div>
+            <div id="alertsList" class="card-body alerts-scroll"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="panel-header-row">
+          <div>
+            <h2>Forward Schedule &amp; Shoreline-Strip Lockout Timeline</h2>
+            <p class="muted">Solid bar = active pumping + prior-cargo backload · Hatched = manifold lab / line verify · Outlined tail = shoreline strip &amp; tank-gauge lock.</p>
+          </div>
+          <div class="row-gap">
+            <button id="btnAddMoveInline" class="btn btn-primary">+ Add Move</button>
+          </div>
+        </div>
+        <div id="ganttContainer" class="card gantt-wrap"></div>
+        <div id="movementsTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: LINE SEGMENT RECONCILER & THROUGHPUT -->
+    <section id="tab-reconciler" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <span>BOSTCO Terminal Congestion Thermometer (`ΔORDER_NBR / Δdays`)</span>
+            <span id="congestionHeadline" class="pill-sm"></span>
+          </div>
+          <div class="card-body">
+            <p class="muted small">Sequential gaps between Gunvor&apos;s `ORDER_NBR`s measure total terminal-wide order velocity across all BOSTCO customers (~97% masked in portal exports).</p>
+            <div id="congestionChart"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span>Monthly Prepaid Throughput &amp; Working Headroom (Schedule B-1 §1–2)</span>
+            <span class="pill-sm">1x Shell/Mo · $0.24/bbl Excess</span>
+          </div>
+          <div class="card-body">
+            <p class="muted small">Inbound conveyances <strong>plus inbound tank-to-tank transfers</strong> count toward each tank&apos;s 1x nominal shell turn per month.</p>
+            <div id="throughputTableWrap"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="panel-header-row">
+          <div>
+            <h2>Portal Line Segment Order Explorer</h2>
+            <p class="muted">All deduplicated `ORDER_NBR` closeouts in `data/bostco.db`. Click any order to inspect its exact segment BBL capacities or link it to a Gunvor nomination.</p>
+          </div>
+          <div class="filter-controls">
+            <select id="filterOrderMonth" class="input-select">
+              <option value="all">All Months</option>
+            </select>
+            <select id="filterOrderCorridor" class="input-select">
+              <option value="all">All Corridors</option>
+            </select>
+            <select id="filterOrderFlag" class="input-select">
+              <option value="all">All Orders</option>
+              <option value="gap48">Idle Gap &gt;= 48h Before</option>
+              <option value="ooseq">Out-of-Sequence `ORDER_NBR`</option>
+              <option value="tagged">Has Tank (`Container`) Tag</option>
+            </select>
+            <input id="searchOrdersInput" type="search" class="input-text" placeholder="Search Order #, segment, tank..." />
+          </div>
+        </div>
+
+        <div class="reconciler-split">
+          <div id="ordersTableWrap" class="table-wrap"></div>
+          <div id="orderDetailCard" class="card order-detail-sticky"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CSV IMPORT & TANK GAUGES -->
+    <section id="tab-import" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <span>1. BOSTCO Kinder Morgan `Line Segment.csv` Dropzone</span>
+            <span class="pill-sm">Idempotent Deduplication</span>
+          </div>
+          <div class="card-body">
+            <p class="muted small">Drop any `Line Segment.csv` export from Kinder Morgan&apos;s portal. Overlapping date ranges are automatically deduplicated by `(TERM_NBR, ORDER_NBR, ORDER_SEQUENCE_NBR, Line Segment)`.</p>
+            <label class="dropzone" id="dropLineSegments">
+              <input type="file" id="fileLineSegments" accept=".csv,text/csv" hidden />
+              <span class="dropzone-title">Drop `Line Segment.csv` here or click to browse</span>
+              <span class="dropzone-sub">Auto-classifies corridors (`BD1A/1B`, `SD1B`, `SD1/2`, `RAIL_RC`, `SPINE`) &amp; updates `ORDER_NBR` velocity</span>
+            </label>
+            <div id="lineImportResult" class="import-feedback"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span>2. Gunvor Nomination / Schedule Sheet CSV Dropzone</span>
+            <a href="/api/templates/nominations.csv" class="link-small">Download CSV Template</a>
+          </div>
+          <div class="card-body">
+            <p class="muted small">Import forward barge, ship, railcar, or tank-transfer schedules exported from Excel. Automatically maps columns (`Conveyance/Vessel`, `Tank`, `Corridor/Dock`, `Volume`, `Tender/ETA`, `H2S ppm`).</p>
+            <label class="dropzone" id="dropNominations">
+              <input type="file" id="fileNominations" accept=".csv,text/csv" hidden />
+              <span class="dropzone-title">Drop Gunvor Nominations `.csv` here or click to browse</span>
+              <span class="dropzone-sub">Immediately runs Ullage, BD1 Self-Queue, Rail Lockout &amp; H2S TSA checks</span>
+            </label>
+            <div id="nomImportResult" class="import-feedback"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="two-col section-block">
+        <div class="card">
+          <div class="card-header">
+            <span>Live Shore Tank Gauges &amp; Working Capacity Calibration</span>
+            <span class="pill-sm">Persisted in SQLite</span>
+          </div>
+          <div class="card-body">
+            <p class="muted small">Update opening shore gauges (`Current Stock BBL`) and IFR / `&lt;10 API` derated `Working Capacity BBL` so forward ullage alerts stay exact.</p>
+            <div id="tankCalibrationWrap"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span>SQLite Import Batch History (`data/bostco.db`)</span>
+            <span class="pill-sm">Audit Trail</span>
+          </div>
+          <div class="card-body">
+            <div id="importHistoryWrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: DELAY & TSA GUARDRAIL LEDGER -->
+    <section id="tab-ledger" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <span>TSA &amp; Amendment No. 9 Quick-Reference Guardrails</span>
+            <span class="pill-sm">Contract 24-0019</span>
+          </div>
+          <div class="card-body rules-grid">
+            <div class="rule-item">
+              <strong>H2S Vapor Spec (Schedule A-1 §1.1(b))</strong>
+              <p>ASTM D-5705 max `100 ppm`; scavenger additive required only `&gt;10.0 ppm`. No compartment sampling trigger exists at `&lt;=10.0 ppm`.</p>
+            </div>
+            <div class="rule-item">
+              <strong>Prompt Notice of Delays (Section 1.3)</strong>
+              <p>BOSTCO must provide <em>prompt Notice</em> of operational/safety delays; ask for written terminal policies under <strong>Section 2.8</strong>.</p>
+            </div>
+            <div class="rule-item">
+              <strong>Railcar Hours &amp; Storage (Sch. A-1 §1.3 &amp; Am. 9 §1.5)</strong>
+              <p>Rail handled Mon–Fri (excl. holidays). Free rail storage for `3 days`; `$100/car/day` starting day 4 until unloaded &amp; pulled by UP.</p>
+            </div>
+            <div class="rule-item">
+              <strong>Commercial Renewal Levers (Amendment No. 9 §1.2)</strong>
+              <p>`Tank 100-14` (`$77,576/mo`) is Month-to-Month (`25 Days` notice). `200-3`, `100-16`, `30-1`, `30-2` (`$270k/mo`) require `120 Days` notice (`~May 3, 2027`).</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span>Log New Delay / Hold Event</span>
+            <span class="pill-sm">Commercial Evidence</span>
+          </div>
+          <div class="card-body">
+            <form id="incidentForm" class="compact-form">
+              <div class="form-row-3">
+                <label>Date Window<input name="date_window" class="input-text" placeholder="e.g. Dec 3–5, 2026" required /></label>
+                <label>Movement / Conveyance<input name="movement_title" class="input-text" placeholder="e.g. MMLP 340/341" required /></label>
+                <label>Wait / Hold Days<input name="wait_days" type="number" step="0.1" class="input-text" value="1.5" /></label>
+              </div>
+              <div class="form-row-4">
+                <label>Tanks<input name="tanks_involved" class="input-text" placeholder="100-16" /></label>
+                <label>Corridor<input name="corridor_id" class="input-text" placeholder="BD1A" /></label>
+                <label>Portal Order #<input name="matched_orders" class="input-text" placeholder="153350" /></label>
+                <label>Primary Driver
+                  <select name="primary_cause" class="input-select">
+                    <option value="terminal_qa">BOSTCO Queue / QA Hold</option>
+                    <option value="ullage">Tank Ullage Domino</option>
+                    <option value="corridor">Shared Line / Rail Lockout</option>
+                    <option value="physics">Line Strip / Verify Physics</option>
+                    <option value="counterparty">Counterparty Timing</option>
+                  </select>
+                </label>
+              </div>
+              <label>What Held It Up / Evidence Notes
+                <textarea name="summary" rows="2" class="input-textarea" placeholder="Record nomination timestamp, BOSTCO response lag, dock occupancy, or COA values..." required></textarea>
+              </label>
+              <div class="row-end">
+                <button type="submit" class="btn btn-primary">Save Delay Record</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-block">
+        <div class="panel-header-row">
+          <h2>Historical &amp; Active Delay Ledger</h2>
+          <div id="ledgerFilterPills" class="pill-bar"></div>
+        </div>
+        <div id="incidentsTableWrap" class="table-wrap"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: ADD / EDIT PLANNED MOVEMENT -->
+  <div id="moveModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-header">
+        <span id="moveModalTitle">Add / Edit Scheduled Movement</span>
+        <button id="btnCloseModal" class="btn-icon" title="Close">✕</button>
+      </div>
+      <form id="moveForm" class="card-body compact-form">
+        <input type="hidden" name="id" />
+        <div class="form-row-3">
+          <label>Vessel / Barge / Railcar ID *
+            <input name="conveyance_name" class="input-text" placeholder="e.g. KIRBY 28900 or LOKHOLMEN" required />
+          </label>
+          <label>Counterparty
+            <input name="counterparty" class="input-text" placeholder="e.g. Valero / Marathon / Vitol" />
+          </label>
+          <label>Status
+            <select name="status" class="input-select">
+              <option value="planned">Planned</option>
+              <option value="tendered">Tendered / Waiting Berth</option>
+              <option value="active">ActiveAlongside / Pumping</option>
+              <option value="completed">Completed</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-row-4">
+          <label>Direction
+            <select name="direction" id="formDirection" class="input-select">
+              <option value="inbound">Inbound (Receipt)</option>
+              <option value="outbound">Outbound (Load)</option>
+              <option value="internal">Internal Tank Transfer</option>
+            </select>
+          </label>
+          <label>Source / Primary Tank
+            <select name="tank_id" id="formTankId" class="input-select"></select>
+          </label>
+          <label>Dest Tank (Transfers)
+            <select name="target_tank_id" id="formTargetTankId" class="input-select">
+              <option value="">— None —</option>
+            </select>
+          </label>
+          <label>BOSTCO Piping Corridor
+            <select name="corridor_id" id="formCorridorId" class="input-select"></select>
+          </label>
+        </div>
+
+        <div class="form-row-4">
+          <label>Parcel Volume (BBL) *
+            <input name="volume_bbl" id="formVolumeBbl" type="number" step="100" class="input-text" value="35000" required />
+          </label>
+          <label>Grade
+            <input name="grade" class="input-text" value="VLSFO (<0.5% S)" />
+          </label>
+          <label>Vapor H2S (ppm)
+            <input name="h2s_vapor_ppm" type="number" step="0.1" class="input-text" value="5.0" />
+          </label>
+          <label>Railcar Count (if Rail)
+            <input name="railcar_count" type="number" step="1" class="input-text" value="0" />
+          </label>
+        </div>
+
+        <div class="form-row-2">
+          <label>Tender / NOR / Constructive Placement
+            <input name="tender_iso" type="datetime-local" class="input-text" required />
+          </label>
+          <label>Planned Hose-On / Start Pumping
+            <input name="planned_start_iso" type="datetime-local" class="input-text" required />
+          </label>
+        </div>
+
+        <div class="form-row-4">
+          <label>Est. Pump Hours
+            <input name="est_pump_hrs" id="formPumpHrs" type="number" step="0.5" class="input-text" placeholder="Auto" />
+          </label>
+          <label>Verify / Sample Hours
+            <input name="est_verify_hrs" id="formVerifyHrs" type="number" step="0.5" class="input-text" placeholder="Auto" />
+          </label>
+          <label>Shoreline Strip Hours
+            <input name="est_strip_hrs" id="formStripHrs" type="number" step="0.5" class="input-text" placeholder="Auto" />
+          </label>
+          <label>Prerequisite Move
+            <select name="predecessor_id" id="formPredecessorId" class="input-select">
+              <option value="">— None —</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="checkbox-row">
+          <label class="check-label">
+            <input type="checkbox" name="backload_first" />
+            <span>Must discharge existing cargo prior to backload (+18h · Valero pattern)</span>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" name="multi_grade" />
+            <span>Multi-grade ship/barge manifold verification stops (+8h · LOKHOLMEN/CHIP pattern)</span>
+          </label>
+        </div>
+
+        <label>Operational Notes
+          <input name="notes" class="input-text" placeholder="Optional COA notes, inspector, tug, or dock instructions..." />
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" id="btnDeleteMove" class="btn btn-danger hidden">Delete Move</button>
+          <div class="spacer"></div>
+          <button type="button" id="btnCancelModal" class="btn btn-secondary">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save &amp; Run Lockout Check</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -100,6 +100,102 @@ TANK_SEED = [
     ("200-7", "HSFO", 192116, 186500, 32600, 24000, 12000, 5000),
 ]
 
+# One id per pipe-to-a-place at BOSTCO, named as SCADA names the pipe (BD1A = 16" line 1A to Barge Dock 1).
+BOSTCO_CORRIDOR_IDS = (
+    "BD1A", "BD1B", "BD2A", "BD2B", "BD3A", "BD3B",
+    "SD1B_MAIN", "SD2A_MAIN", "SD12_SEG",
+    "SPINE_XFER", "RAIL_RC", "NO_LINE",
+)
+
+DELAY_CATEGORIES = (
+    "terminal_qa",
+    "corridor",
+    "ullage",
+    "physics",
+    "counterparty",
+    "weather",
+    "other",
+)
+
+DELAY_CATEGORY_LABELS = {
+    "terminal_qa": "Terminal Queue / QA Hold",
+    "corridor": "Line, Dock or Stripper Wait",
+    "ullage": "Tank Working-Ullage Domino",
+    "physics": "Strip / Verify / Backload Physics",
+    "counterparty": "Counterparty / Carrier Timing",
+    "weather": "Weather / Fog / Channel Closure",
+    "other": "Other Operational Delay",
+}
+
+TANK_LEASE_SEED = {
+    "30-1": {
+        "nominal_shell_bbl": 30000.0,
+        "is_active_lease": 1,
+        "mwc_usd": 22500.0,
+        "lease_end": "2027-08-31",
+        "notice_days": 120,
+        "notice_deadline": "2027-05-03",
+        "allowed_corridors": ["BD1A", "SD12_SEG", "RAIL_RC", "SPINE_XFER", "NO_LINE"],
+    },
+    "30-2": {
+        "nominal_shell_bbl": 30000.0,
+        "is_active_lease": 1,
+        "mwc_usd": 22500.0,
+        "lease_end": "2027-08-31",
+        "notice_days": 120,
+        "notice_deadline": "2027-05-03",
+        "allowed_corridors": ["SD12_SEG", "BD1A", "BD1B", "SPINE_XFER"],
+    },
+    "100-14": {
+        "nominal_shell_bbl": 100000.0,
+        "is_active_lease": 1,
+        "mwc_usd": 77576.05,
+        "lease_end": "Month-to-Month",
+        "notice_days": 25,
+        "notice_deadline": "25d prior to month-end",
+        "allowed_corridors": ["SD1B_MAIN", "SD2A_MAIN", "BD1B", "BD2A", "SPINE_XFER", "RAIL_RC"],  # HSFO: not the LSFO-only 1A
+    },
+    "100-16": {
+        "nominal_shell_bbl": 100000.0,
+        "is_active_lease": 1,
+        "mwc_usd": 75000.0,
+        "lease_end": "2027-08-31",
+        "notice_days": 120,
+        "notice_deadline": "2027-05-03",
+        "allowed_corridors": ["BD1A", "BD1B", "SD12_SEG", "RAIL_RC", "SPINE_XFER"],
+    },
+    "200-3": {
+        "nominal_shell_bbl": 200000.0,
+        "is_active_lease": 1,
+        "mwc_usd": 150000.0,
+        "lease_end": "2027-08-31",
+        "notice_days": 120,
+        "notice_deadline": "2027-05-03",
+        "allowed_corridors": ["BD1A", "BD1B", "SD12_SEG", "SD1B_MAIN", "SPINE_XFER"],
+    },
+    "200-7": {
+        "nominal_shell_bbl": 200000.0,
+        "is_active_lease": 0,
+        "mwc_usd": 0.0,
+        "lease_end": "Exited",
+        "notice_days": 0,
+        "notice_deadline": "Exited",
+        "allowed_corridors": ["BD2A", "BD3B", "BD1B", "SD1B_MAIN", "SPINE_XFER"],
+    },
+}
+
+
+def default_nominal_shell(gross_safe_fill: float) -> float:
+    """Nominal contract shell capacity (bbl) inferred from gross safe fill when unset."""
+    g = float(gross_safe_fill or 0.0)
+    if g <= 0:
+        return 0.0
+    if g < 50_000:
+        return 30_000.0
+    if g < 150_000:
+        return 100_000.0
+    return 200_000.0
+
 
 def default_critical_heel(gross_safe_fill: float, min_circ: float | None = None) -> float:
     """Default unpumpable critical-zone floor by shore tank capacity (~1k for 30k tanks, ~2k for 100k, ~3k for 200k)."""

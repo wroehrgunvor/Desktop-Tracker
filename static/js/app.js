@@ -12,10 +12,14 @@ import { initTerms, showTerms, focusTerm } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker } from './coas.js';
 import { initAdjust, applyToAdjust } from './adjust.js';
 import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout, exportCharybdisXlsx } from './charybdis.js';
+import {
+  initTerminal, showTerminal, openOrRouteTerminal, isTerminalPopout,
+  exportTerminalXlsx, uploadLineSegmentCsvFiles, isBostcoDockSchedulerText, importDockSchedulerText,
+} from './terminal.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust', 'charybdis'];
+const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'adjust', 'charybdis', 'terminal'];
 
 function setView(view) {
   state.view = view;
@@ -26,10 +30,13 @@ function setView(view) {
   const expBtn = document.getElementById('btn-export');
   if (expBtn) {
     const inChy = isCharybdisPopout() || view === 'charybdis';
-    expBtn.textContent = inChy ? 'Export Blend .xlsx' : 'Export .xlsx';
+    const inTerm = isTerminalPopout() || view === 'terminal';
+    expBtn.textContent = inChy ? 'Export Blend .xlsx' : inTerm ? 'Export Delay .xlsx' : 'Export .xlsx';
     expBtn.title = inChy
       ? 'Download an Excel Blend Sheet (.xlsx) for this Charybdis blend'
-      : 'Write the read-only Excel snapshot for the team';
+      : inTerm
+        ? 'Download an unlocked Delay, Milestone, Portal Audit & Throughput Evidence workbook (.xlsx)'
+        : 'Write the read-only Excel snapshot for the team';
   }
   if (view !== 'board') closeDrawer();
   if (view === 'tanks') showProjection();
@@ -37,6 +44,7 @@ function setView(view) {
   if (view === 'terms') showTerms();
   if (view === 'coas') showCoas();
   if (view === 'charybdis') showCharybdis();
+  if (view === 'terminal') showTerminal();
 }
 
 // ---------------------------------------------------------------- backup status (the button that also backs up)
@@ -97,6 +105,14 @@ async function exportNow() {
     }
     return;
   }
+  if (isTerminalPopout() || state.view === 'terminal') {
+    try {
+      await exportTerminalXlsx();
+    } catch (err) {
+      toast(err.message, { kind: 'error', timeout: 9000 });
+    }
+    return;
+  }
   if (isRemote()) {
     // On another PC the snapshot comes to this browser as a download (the host's copy is refreshed too).
     try { await downloadSnapshot(); } catch (err) { toast(err.message, { kind: 'error', timeout: 9000 }); }
@@ -112,11 +128,33 @@ async function exportNow() {
 
 // ---------------------------------------------------------------- reading emails and PDFs
 
-/** Files dropped on the board or picked with "Read email / PDF…": file them, then read what they say. */
+/** Files dropped on the board or picked with "Read email / PDF / CSV…": file them, then read what they say. */
 async function readFiles(files) {
   if (document.querySelector('.modal-backdrop')) return;
+  const csvFiles = files.filter((f) => /\.csv$/i.test(f.name || ''));
+  const nonCsv = files.filter((f) => !/\.csv$/i.test(f.name || ''));
+  if (csvFiles.length) {
+    await uploadLineSegmentCsvFiles(csvFiles, { switchToTab: state.view === 'terminal', setView });
+  }
+  const docFiles = [];
+  for (const f of nonCsv) {
+    if (/\.(txt|tsv)$/i.test(f.name || '')) {
+      try {
+        const txt = await f.text();
+        if (isBostcoDockSchedulerText(txt)) {
+          await importDockSchedulerText(txt, { switchToTab: state.view === 'terminal', setView });
+          continue;
+        }
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+        continue;
+      }
+    }
+    docFiles.push(f);
+  }
+  if (!docFiles.length) return;
   try {
-    const r = await upload(files);
+    const r = await upload(docFiles);
     await refreshBoard();
     const reviewed = await readUploaded(r.results, { quiet: false });
     const rest = r.results.length - reviewed;
@@ -156,7 +194,7 @@ function onKey(e) {
   if (state.view === 'board' && !onButton && boardKey(e)) { e.preventDefault(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
-  if (isCharybdisPopout()) return;
+  if (isCharybdisPopout() || isTerminalPopout()) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
   if (e.key === '3') return setView('todo');
@@ -164,6 +202,7 @@ function onKey(e) {
   if (e.key === '5') return setView('coas');
   if (e.key === '6') return setView('adjust');
   if (e.key === '7') return setView('charybdis');
+  if (e.key === '8') return setView('terminal');
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
     if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
@@ -181,9 +220,12 @@ async function boot() {
     document.body.innerHTML = `<div class="empty">Cannot reach the HELM server: ${err.message}</div>`;
     return;
   }
-  const popout = isCharybdisPopout();
-  if (popout) document.body.classList.add('charybdis-popout');
-  initBus(CLIENT, popout ? 'charybdis' : 'main');
+  const chyPop = isCharybdisPopout();
+  const termPop = isTerminalPopout();
+  const popout = chyPop || termPop;
+  if (chyPop) document.body.classList.add('charybdis-popout');
+  if (termPop) document.body.classList.add('terminal-popout');
+  initBus(CLIENT, chyPop ? 'charybdis' : termPop ? 'terminal' : 'main');
 
   initBoard();
   initDrawer();
@@ -193,6 +235,7 @@ async function boot() {
   initCoas();
   initAdjust();
   initCharybdis();
+  initTerminal();
 
   onBus('mutated', ({ path }) => {
     if (path?.startsWith('/tanks') || path?.startsWith('/lists')) loadMeta().catch(() => {});
@@ -231,11 +274,20 @@ async function boot() {
     readFiles(files);
   });
   document.addEventListener('keydown', onKey);
+  document.addEventListener('paste', (e) => {
+    if (isTyping(e) || document.querySelector('.modal-backdrop')) return;
+    const clipText = e.clipboardData?.getData('text/plain') || '';
+    if (!isBostcoDockSchedulerText(clipText)) return;
+    e.preventDefault();
+    importDockSchedulerText(clipText, { switchToTab: state.view === 'terminal', setView })
+      .catch((err) => toast(err.message, { kind: 'error' }));
+  });
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
   document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
   document.addEventListener('open-adjust', (e) => { setView('adjust'); applyToAdjust(e.detail); });
   document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });
   document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, setView));
+  document.addEventListener('open-terminal', (e) => openOrRouteTerminal(e.detail, setView));
   document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
   // Dropping a file outside a dropzone must not navigate the app window away.
   window.addEventListener('dragover', (e) => e.preventDefault());
@@ -246,6 +298,14 @@ async function boot() {
     c.textContent = b.unassigned_docs ? String(b.unassigned_docs) : '';
     const bc = document.getElementById('charybdis-count');
     if (bc) bc.textContent = b.potential_blends_count ? String(b.potential_blends_count) : '';
+    const tc = document.getElementById('terminal-alert-count');
+    if (tc) {
+      const alertCnt = (b.movements || []).reduce(
+        (n, m) => n + (m.warnings || []).filter((w) => w.code === 'bostco_lockout' || w.code === 'bostco_tsa').length,
+        0,
+      );
+      tc.textContent = alertCnt ? String(alertCnt) : '';
+    }
     refreshBackup();
   });
 
@@ -257,7 +317,8 @@ async function boot() {
     if (performance.now() - bootedAt < 4000 && state.view === 'board' && !isDrawerOpen()) scrollToToday();
   });
   const deep = location.hash.slice(1);
-  if (popout) setView('charybdis');
+  if (chyPop) setView('charybdis');
+  else if (termPop) setView('terminal');
   else if (VIEWS.includes(deep)) setView(deep);
   else if (/^m\d+$/.test(deep)) { const id = Number(deep.slice(1)); showOnBoard(id); openDrawer(id); }
   else if (/^read\d+$/.test(deep)) readDocument(Number(deep.slice(4)));

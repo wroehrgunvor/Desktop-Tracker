@@ -20,11 +20,15 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response,
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import blending, coa, config, db, domain, export_xlsx, intake, lists, mailread, platts_specs, sharing, vault
+from . import (
+    blending, bostco, bostco_dock_log, bostco_topology, coa, config, db, domain,
+    export_xlsx, intake, lists, mailread, platts_specs, sharing, vault,
+)
 from .backup import BackupEngine
 from .constants import (
-    API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, INCOTERM_INFO, SIDES, STAGES,
-    UNIT_TYPES, UNITS, api_from_sg, bbl_per_mt, default_bbl_per_unit, default_unit_type, linkage_list, parse_term,
+    API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, BOSTCO_CORRIDOR_IDS,
+    DELAY_CATEGORIES, DELAY_CATEGORY_LABELS, INCOTERM_INFO, SIDES, STAGES, UNIT_TYPES, UNITS,
+    api_from_sg, bbl_per_mt, default_bbl_per_unit, default_nominal_shell, default_unit_type, linkage_list, parse_term,
 )
 
 log = logging.getLogger("tracker.api")
@@ -55,6 +59,8 @@ async def lifespan(app: FastAPI):
     db.set_active_path(settings["db_path"])
     with db.session() as conn:
         db.init_db(conn)
+        with conn:
+            bostco_dock_log.ensure_dock_log_table(conn)
     app.state.last_heartbeat = time.monotonic()
     app.state.live_windows = {}
     if not os.environ.get("FOT_NO_AUTO_BACKUP"):
@@ -257,6 +263,23 @@ FIELDS = {
         "linkage": ("linkages", None, True),
         "inspector": _enum("inspectors"),
         "notes": ("text", None, True),
+        "corridor_id": _enum(BOSTCO_CORRIDOR_IDS, True),
+        "depends_on_id": ("int", None, True),
+        "nominated_at": ("datetime", None, True),
+        "terminal_cleared_at": ("datetime", None, True),
+        "tendered_at": ("datetime", None, True),
+        "berthed_at": ("datetime", None, True),
+        "commenced_at": ("datetime", None, True),
+        "completed_at": ("datetime", None, True),
+        "departed_at": ("datetime", None, True),
+        "line_cleared_at": ("datetime", None, True),
+        "pause_hours": ("float", None, True),
+        "pause_reason": ("text", None, True),
+        "backload_first": ("bool", None, False),
+        "multi_grade": ("bool", None, False),
+        "bostco_order_nbr": ("int", None, True),
+        "vessel_loa_ft": ("float", None, True),
+        "vessel_beam_ft": ("float", None, True),
         "sort_order": ("int", None, False),
     },
     "deal_legs": {
@@ -303,6 +326,24 @@ FIELDS = {
         "notes": ("text", None, True),
         "sort_order": ("int", None, False),
     },
+    "movement_delays": {
+        "movement_id": ("int", None, True),
+        "location": ("upper", None, True),
+        "move_label": ("text", None, True),
+        "date_window": ("text", None, True),
+        "category": _enum(DELAY_CATEGORIES, False),
+        "lost_hours": ("float", None, False),
+        "started_at": ("datetime", None, True),
+        "ended_at": ("datetime", None, True),
+        "h2s_ppm": ("float", None, True),
+        "bostco_order_text": ("text", None, True),
+        "tanks_text": ("text", None, True),
+        "corridor_id": _enum(BOSTCO_CORRIDOR_IDS, True),
+        "tsa_clause": ("text", None, True),
+        "cost_exposure_usd": ("float", None, True),
+        "summary": ("text", None, False),
+        "planning_rule": ("text", None, True),
+    },
 }
 
 
@@ -325,6 +366,8 @@ def clean(table: str, data: dict, required=()) -> dict:
         try:
             if kind == "date":
                 value = date.fromisoformat(str(value)[:10]).isoformat()
+            elif kind == "datetime":
+                value = bostco.norm_dt_iso(str(value))
             elif kind == "month":
                 m_str = str(value)
                 if len(m_str) != 7 or m_str[4] != "-":
@@ -342,7 +385,7 @@ def clean(table: str, data: dict, required=()) -> dict:
             elif kind == "linkages":  # as many numbers as the movement needs, kept as "A / B / C"
                 value = " / ".join(linkage_list(value)) or None
             elif kind == "enum":
-                value = str(value) if values is STAGES or values in lists.KEEPS_CASE else str(value).upper()
+                value = str(value) if values in (STAGES, DELAY_CATEGORIES) or values in lists.KEEPS_CASE else str(value).upper()
                 if not (lists.allowed(values, value) if isinstance(values, str) else value in values):
                     raise ValueError
             else:
@@ -413,6 +456,15 @@ FIELD_LABELS = {
     "term_month": "the quota month", "unit_type": "the carrier type", "name": "the vessel / barge name",
     "volume_bbl": "the parcel volume", "sample_date": "the sample date", "lab": "the lab",
     "document_id": "the linked certificate",
+    "corridor_id": "the dock and line", "depends_on_id": "the predecessor movement",
+    "nominated_at": "the nomination timestamp", "terminal_cleared_at": "the terminal clearance timestamp",
+    "tendered_at": "the arrival / NOR timestamp", "berthed_at": "the berthed timestamp",
+    "commenced_at": "the commenced timestamp", "completed_at": "the completed timestamp",
+    "departed_at": "the departed / hose-off timestamp",
+    "line_cleared_at": "the line cleared timestamp", "pause_hours": "the mid-op pause hours",
+    "pause_reason": "the pause reason", "backload_first": "the backload flag",
+    "multi_grade": "the multi-grade flag", "bostco_order_nbr": "the BOSTCO portal order #",
+    "vessel_loa_ft": "the ship's length overall", "vessel_beam_ft": "the ship's beam",
 }
 
 
@@ -620,6 +672,8 @@ def meta():
         "platts_specs": platts_specs.PLATTS_PROFILE_META,
         "blend_profiles": blending.BLEND_PROFILE_META,
         "blend_custom_catalog": blending.CUSTOM_RULE_CATALOG,
+        "bostco_corridors": bostco.CORRIDOR_CATALOG,
+        "delay_categories": [[k, DELAY_CATEGORY_LABELS[k]] for k in DELAY_CATEGORIES],
         "default_bbl_per_unit": {
             u: {g: default_bbl_per_unit(u, g) for g in merged["grades"]} for u in UNITS
         },
@@ -656,6 +710,8 @@ TANK_NUMBERS = {  # field: (label, may be left blank)
     "min_circ": ("min circulation", False), "critical_heel": ("critical heel", True),
     "rate_in": ("rate in", True), "rate_out": ("rate out", True),
     "rate_strip": ("strip rate", True),
+    "nominal_shell_bbl": ("nominal shell capacity", True),
+    "mwc_usd": ("monthly MWC", True),
 }
 
 
@@ -680,9 +736,23 @@ def update_tank(tank_id: str, payload: dict = Body(...)):
             number = float(raw)
         except (TypeError, ValueError):
             raise HTTPException(422, f"Tank {tank_id}: the {label} is not a number") from None
-        if isinstance(raw, bool) or number != number or number < 0 or (number == 0 and name not in ("min_circ", "critical_heel")):
+        if isinstance(raw, bool) or number != number or number < 0 or (number == 0 and name not in ("min_circ", "critical_heel", "mwc_usd")):
             raise HTTPException(422, f"Tank {tank_id}: the {label} must be more than zero")
         values[name] = number
+    if "is_active_lease" in payload:
+        values["is_active_lease"] = 1 if payload["is_active_lease"] in (True, 1, "1", "true", "True") else 0
+    for txt_col in ("lease_end", "notice_deadline"):
+        if txt_col in payload:
+            v = str(payload[txt_col]).strip() if payload[txt_col] is not None else ""
+            values[txt_col] = v or None
+    if "notice_days" in payload:
+        if payload["notice_days"] in (None, ""):
+            values["notice_days"] = None
+        else:
+            try:
+                values["notice_days"] = max(0, int(payload["notice_days"]))
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"Tank {tank_id}: notice days must be an integer") from None
     unknown = set(payload) - set(values)
     if unknown:
         raise HTTPException(422, f"Unknown tank field: {', '.join(sorted(unknown))}")
@@ -892,6 +962,17 @@ def movement_detail(conn, movement_id: int) -> dict:
     out["position"] = domain.deal_position(ds, movement_id)
     out["provisional"] = domain.suggest_provisional_leg(ds, m, proj)
     out["platts_check"] = ds.platts_checks.get(movement_id)
+    out["bostco_check"] = ds.bostco_checks.get(movement_id)
+    out["delays"] = ds.delays_by_move.get(movement_id, [])
+    try:
+        out["portal_events"] = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM bostco_line_events WHERE movement_id = ? ORDER BY event_iso, id",
+                (movement_id,),
+            )
+        ]
+    except sqlite3.OperationalError:
+        out["portal_events"] = []
     out["coa_api"] = _coa_api(conn, list(dict.fromkeys(leg["tank_id"] for leg in ds.legs.get(movement_id, []))))
     day = domain.parse_date(m["move_date"])
     out["tank_context"] = {
@@ -965,11 +1046,20 @@ def update_movement(movement_id: int, payload: dict = Body(...)):
     with db.session() as conn:
         with _writing(conn):
             row = _movement_or_404(conn, movement_id)
+            if "depends_on_id" in values and values["depends_on_id"] is not None:
+                if values["depends_on_id"] == movement_id:
+                    raise HTTPException(422, "A movement cannot depend on itself")
+                _movement_or_404(conn, values["depends_on_id"])
             _guard("movements", row, values, was, row)
             if values.get("move_date", row["move_date"]) != row["move_date"] and "sort_order" not in values:
                 values["sort_order"] = _end_of_day(conn, values["move_date"])  # moved to another day: after that day's rows
             values.update(_stamp())
             _update(conn, "movements", movement_id, values)
+            if "bostco_order_nbr" in values:
+                if values["bostco_order_nbr"] is not None:
+                    bostco.link_portal_order(conn, int(values["bostco_order_nbr"]), movement_id, fill_milestones=False)
+                elif row.get("bostco_order_nbr") is not None:
+                    conn.execute("UPDATE bostco_line_events SET movement_id = NULL WHERE movement_id = ?", (movement_id,))
             sharing.caller().touched.add(movement_id)
         return movement_detail(conn, movement_id)
 
@@ -3066,6 +3156,7 @@ def read_document(doc_id: int, movement_id: str | None = None, kind: str | None 
         "allow_new": p.allow_new,
         "new_movement": p.new_movement,
         "changes": [c.public() for c in p.changes],
+        "milestones": p.milestones,
         "notes": p.notes,
         # Already filed where it belongs and nothing to change: the dialog has nothing to ask.
         "nothing_to_do": bool(target and not p.changes and doc["movement_id"] == target["id"]
@@ -3153,6 +3244,14 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
                     _apply_operation(conn, movement_id, op)
                 applied.append(change.label)
             movement = _movement_or_404(conn, movement_id)
+            if p.milestones and payload.get("apply_milestones", True):
+                ms_updates = {
+                    k: v for k, v in p.milestones.items()
+                    if k in FIELDS["movements"] and v is not None and movement.get(k) in (None, "")
+                }
+                if ms_updates:
+                    _update(conn, "movements", movement_id, ms_updates)
+                    movement = _movement_or_404(conn, movement_id)
             filing = {}
             if doc["movement_id"] != movement_id:
                 filing["movement_id"] = movement_id
@@ -3539,6 +3638,7 @@ def charybdis_context(on: str | None = None, exclude_movement_id: int | None = N
         "allocatable_movements": allocatable,
         "tank_coas_history": tank_coas_hist,
         "profiles": blending.BLEND_PROFILE_META,
+        "counterparty_overlays": blending.COUNTERPARTY_OVERLAYS,
         "custom_catalog": blending.CUSTOM_RULE_CATALOG,
         "spec_catalog": coa.CATALOG,
     }
@@ -3679,6 +3779,9 @@ def charybdis_evaluate(payload: dict = Body(...)):
         sell_price_per_bbl=payload.get("sell_price_per_bbl"),
         receiving_tank=recv_tank,
         sliders=payload.get("sliders"),
+        forbid_h2s_scavenger=bool(payload.get("forbid_h2s_scavenger", False)),
+        delivery_temp_f=payload.get("delivery_temp_f"),
+        econ_sliders=payload.get("econ_sliders"),
     )
     sweep_cfg = payload.get("sweep")
     sweep = None
@@ -3890,6 +3993,9 @@ def charybdis_optimize(payload: dict = Body(...)):
         custom_limits=payload.get("custom_limits"),
         receiving_tank=recv_tank,
         blend_mode=blend_mode,
+        forbid_h2s_scavenger=bool(payload.get("forbid_h2s_scavenger", False)),
+        delivery_temp_f=payload.get("delivery_temp_f"),
+        econ_sliders=payload.get("econ_sliders"),
     )
 
     req_obj = str(payload.get("objective") or "min_change")
@@ -4781,6 +4887,450 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
             "movement": movement_detail(conn, created_mid),
             "pre_blend_movement": movement_detail(conn, secondary_mid) if secondary_mid else None,
         }
+
+
+# --------------------------------------------------------------------------- Terminal & Delays / BOSTCO Intelligence
+
+def _extract_movement_doc_milestones(conn, movement_id: int, ds) -> dict:
+    """Scan all filed emails/PDFs on a movement and fill blank milestone timestamps."""
+    row = _movement_or_404(conn, movement_id)
+    tank_ids = [t["id"] for t in ds.tanks]
+    inspectors = ds.added.get("inspectors", ())
+    merged: dict = {}
+    for doc in ds.docs.get(movement_id, []):
+        try:
+            msg = _message_for(doc)
+        except Exception:
+            continue
+        if msg is None:
+            continue
+        kind = intake.detect(msg, tank_ids, inspectors)
+        if kind == "t4":
+            tn = intake.parse_t4(msg, tank_ids, inspectors)
+            if tn.created_at and "nominated_at" not in merged:
+                merged["nominated_at"] = tn.created_at.strftime("%Y-%m-%dT%H:%M")
+        else:
+            ms = intake.extract_milestones(msg, tank_ids)
+            for k, v in ms.items():
+                if v is not None and (k not in merged or k in ("completed_at", "line_cleared_at")):
+                    merged[k] = v
+    updates = {
+        k: v for k, v in merged.items()
+        if k in FIELDS["movements"] and row.get(k) in (None, "")
+    }
+    if updates:
+        updates.update(_stamp())
+        _update(conn, "movements", movement_id, updates)
+        sharing.caller().touched.add(movement_id)
+    return {k: v for k, v in updates.items() if k not in ("updated_at", "updated_by")}
+
+
+@app.post("/api/movements/{movement_id}/extract-milestones")
+def extract_movement_milestones(movement_id: int):
+    with db.session() as conn:
+        ds = domain.load(conn)
+        with _writing(conn):
+            applied = _extract_movement_doc_milestones(conn, movement_id, ds)
+        return {"movement_id": movement_id, "applied": applied, "movement": movement_detail(conn, movement_id)}
+
+
+@app.post("/api/terminal/backfill-milestones")
+def backfill_all_milestones():
+    """Scan filed emails/PDFs across movements and backfill any blank operational timestamps."""
+    updated_moves = 0
+    fields_filled = 0
+    with db.session() as conn:
+        ds = domain.load(conn)
+        with _writing(conn):
+            for mid in list(ds.docs.keys()):
+                if mid not in ds.movements:
+                    continue
+                applied = _extract_movement_doc_milestones(conn, mid, ds)
+                if applied:
+                    updated_moves += 1
+                    fields_filled += len(applied)
+    return {"movements_updated": updated_moves, "fields_filled": fields_filled}
+
+
+@app.post("/api/movements/{movement_id}/delays")
+def create_movement_delay(movement_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    payload["movement_id"] = movement_id
+    payload.setdefault("category", "terminal_qa")
+    payload.setdefault("lost_hours", 0.0)
+    values = clean("movement_delays", payload, required=("category", "summary"))
+    with db.session() as conn:
+        with _writing(conn):
+            m = _movement_or_404(conn, movement_id)
+            ds = domain.load(conn)
+            ex = bostco.movement_execution(ds, m, today=today())
+            values.setdefault("location", m["location"])
+            values.setdefault(
+                "move_label",
+                f"{m['move_code']} · {m.get('transport') or m.get('description') or m['movement_type']}",
+            )
+            values.setdefault(
+                "tanks_text",
+                ", ".join(dict.fromkeys(l["tank_id"] for l in ds.legs.get(movement_id, []))) or None,
+            )
+            if not values.get("corridor_id") and ex.get("corridor_id"):
+                values["corridor_id"] = ex["corridor_id"]
+            if not values.get("bostco_order_text") and m.get("bostco_order_nbr"):
+                values["bostco_order_text"] = str(m["bostco_order_nbr"])
+            values.update(_stamp())
+            did = _insert(conn, "movement_delays", values)
+            _touch(conn, movement_id)
+        return {"delay_id": did, "movement": movement_detail(conn, movement_id)}
+
+
+@app.post("/api/delays")
+def create_delay(payload: dict = Body(...)):
+    payload = dict(payload)
+    mid = payload.get("movement_id")
+    if mid not in (None, ""):
+        return create_movement_delay(int(mid), payload)
+    payload.setdefault("category", "terminal_qa")
+    payload.setdefault("location", "BOSTCO")
+    payload.setdefault("lost_hours", 0.0)
+    values = clean("movement_delays", payload, required=("category", "summary"))
+    with db.session() as conn:
+        with _writing(conn):
+            values.update(_stamp())
+            did = _insert(conn, "movement_delays", values)
+            row = dict(conn.execute("SELECT * FROM movement_delays WHERE id = ?", (did,)).fetchone())
+    return {"delay": row}
+
+
+@app.put("/api/delays/{delay_id}")
+def update_delay(delay_id: int, payload: dict = Body(...)):
+    payload = dict(payload)
+    payload.pop("_was", None)
+    values = clean("movement_delays", payload)
+    with db.session() as conn:
+        with _writing(conn):
+            existing = conn.execute("SELECT * FROM movement_delays WHERE id = ?", (delay_id,)).fetchone()
+            if not existing:
+                raise HTTPException(404, f"Delay {delay_id} not found")
+            if "movement_id" in values and values["movement_id"] is not None:
+                _movement_or_404(conn, values["movement_id"])
+            values.update(_stamp())
+            _update(conn, "movement_delays", delay_id, values)
+            for mid in {existing["movement_id"], values.get("movement_id")} - {None}:
+                _touch(conn, mid)
+            updated = dict(conn.execute("SELECT * FROM movement_delays WHERE id = ?", (delay_id,)).fetchone())
+        mid_out = updated.get("movement_id")
+        return {"delay": updated, "movement": movement_detail(conn, mid_out) if mid_out else None}
+
+
+@app.delete("/api/delays/{delay_id}")
+def delete_delay(delay_id: int):
+    with db.session() as conn:
+        with _writing(conn):
+            existing = conn.execute("SELECT * FROM movement_delays WHERE id = ?", (delay_id,)).fetchone()
+            if not existing:
+                raise HTTPException(404, f"Delay {delay_id} not found")
+            mid = existing["movement_id"]
+            conn.execute("DELETE FROM movement_delays WHERE id = ?", (delay_id,))
+            if mid is not None and conn.execute("SELECT 1 FROM movements WHERE id = ?", (mid,)).fetchone():
+                _touch(conn, mid)
+        return {"deleted": delay_id, "movement": movement_detail(conn, mid) if mid else None}
+
+
+@app.post("/api/bostco/seed-postmortems")
+def seed_bostco_postmortems():
+    with db.session() as conn:
+        ds = domain.load(conn)
+        with _writing(conn):
+            inserted = bostco.seed_nov_2026_postmortems(conn, ds, updated_by=sharing.caller().name)
+    return {"inserted": inserted}
+
+
+@app.post("/api/bostco/line-segments/import")
+async def import_bostco_line_segments(
+    request: Request,
+    files: list[UploadFile] | None = File(default=None),
+):
+    """Import one or more Kinder Morgan BOSTCO Line Segment CSV exports (multipart upload or JSON text)."""
+    csv_items: list[tuple[str, str]] = []
+    if files:
+        for f in files:
+            raw_bytes = await f.read()
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+            csv_items.append((f.filename or "Line Segment.csv", text))
+    else:
+        body = await request.json()
+        text = str(body.get("csv_text") or "")
+        fname = str(body.get("filename") or "Line Segment.csv")
+        csv_items.append((fname, text))
+
+    if not csv_items:
+        raise HTTPException(422, "Provide at least one Line Segment CSV file")
+
+    results = []
+    with db.session() as conn:
+        ds = domain.load(conn)
+        with _writing(conn):
+            for fname, text in csv_items:
+                if not bostco.is_line_segment_csv(fname, text):
+                    raise HTTPException(
+                        422,
+                        f"{fname} does not look like a BOSTCO Line Segment export (expected columns 'Line Segment' and 'ORDER_NBR')",
+                    )
+                res = bostco.import_line_segment_csv(
+                    conn,
+                    text,
+                    source_file=fname,
+                    ds=ds,
+                    imported_by=sharing.caller().name,
+                    auto_link=True,
+                )
+                results.append(res)
+                ds = domain.load(conn)
+    return {
+        "results": results,
+        "rows_inserted": sum(r["rows_inserted"] for r in results),
+        "rows_skipped": sum(r["rows_skipped"] for r in results),
+        "auto_linked_orders": sum(r["auto_linked_orders"] for r in results),
+    }
+
+
+@app.post("/api/bostco/orders/{order_nbr}/link")
+def link_bostco_order(order_nbr: int, payload: dict = Body(...)):
+    raw_mid = payload.get("movement_id")
+    mid = None if raw_mid in (None, "") else int(raw_mid)
+    with db.session() as conn:
+        with _writing(conn):
+            if mid is not None:
+                _movement_or_404(conn, mid)
+            bostco.link_portal_order(conn, order_nbr, mid, fill_milestones=bool(payload.get("fill_milestones", True)))
+            if mid is not None:
+                _touch(conn, mid)
+    return {"order_nbr": order_nbr, "movement_id": mid}
+
+
+@app.post("/api/bostco/dock-log/import")
+async def import_bostco_dock_log(request: Request):
+    ctype = (request.headers.get("content-type") or "").lower()
+    raw_text = ""
+    auto_link = True
+    apply_to_movements = True
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        auto_link = str(form.get("auto_link") or "true").lower() not in ("0", "false", "no")
+        apply_to_movements = str(form.get("apply_to_movements") or "true").lower() not in ("0", "false", "no")
+        chunks: list[str] = []
+        if form.get("text"):
+            chunks.append(str(form.get("text")))
+        for item in form.getlist("files"):
+            if hasattr(item, "read"):
+                raw = await item.read()
+                try:
+                    chunks.append(raw.decode("utf-8-sig"))
+                except UnicodeDecodeError:
+                    chunks.append(raw.decode("cp1252", errors="replace"))
+        raw_text = "\n".join(chunks)
+    else:
+        body = await request.json()
+        raw_text = str(body.get("text") or "")
+        if "auto_link" in body:
+            auto_link = bool(body.get("auto_link"))
+        if "apply_to_movements" in body:
+            apply_to_movements = bool(body.get("apply_to_movements"))
+
+    if not raw_text.strip() or not bostco_dock_log.is_bostco_dock_scheduler_text(raw_text):
+        raise HTTPException(
+            422,
+            "Text does not look like a BOSTCO Historical Dock Scheduler copy-paste (expected tab-delimited Barge/Ship & Dock columns)",
+        )
+
+    with db.session() as conn:
+        with _writing(conn):
+            bostco_dock_log.ensure_dock_log_table(conn)
+            res = bostco_dock_log.import_dock_scheduler_text(
+                conn,
+                raw_text,
+                auto_link=auto_link,
+                apply_to_movements=apply_to_movements,
+            )
+            for m_item in res.get("matches") or []:
+                if m_item.get("applied_fields") and m_item.get("movement_id"):
+                    _touch(conn, int(m_item["movement_id"]))
+    return {
+        **res,
+        "unmatched_rows": res.get("unmatched", []),
+    }
+
+
+@app.post("/api/bostco/dock-log/{log_id}/link")
+def link_bostco_dock_log(log_id: int, payload: dict = Body(...)):
+    raw_mid = payload.get("movement_id")
+    mid = None if raw_mid in (None, "") else int(raw_mid)
+    apply_to_movement = bool(payload.get("apply_to_movement", True))
+    with db.session() as conn:
+        with _writing(conn):
+            bostco_dock_log.ensure_dock_log_table(conn)
+            if mid is not None:
+                _movement_or_404(conn, mid)
+            try:
+                res = bostco_dock_log.link_dock_log(conn, log_id, mid, apply_to_movement=apply_to_movement)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
+            if mid is not None:
+                _touch(conn, mid)
+    return res
+
+
+@app.get("/api/terminal/overview")
+def terminal_overview(month: str | None = None, horizon_days: int = 21, past_days: int = 14):
+    t = today()
+    target_month = (month or t.isoformat()[:7])[:7]
+    horizon_days = max(3, min(90, int(horizon_days)))
+    past_days = max(0, min(90, int(past_days)))
+    start_day = t - timedelta(days=past_days)
+    end_day = t + timedelta(days=horizon_days)
+
+    with db.session() as conn:
+        ds = domain.load(conn)
+        warnings, proj = domain.analyze(ds, t, config.load_settings())
+        delay_data = bostco.delay_ledger_and_analytics(conn, ds, today=t)
+        orders = bostco.portal_orders_rollup(conn, ds)
+        dock_logs = bostco_dock_log.dock_logs_rollup(conn)
+        congestion = bostco.congestion_thermometer(orders)
+        throughput = bostco.prepaid_throughput_summary(ds, target_month, today=t)
+        try:
+            batches = [
+                dict(r) for r in conn.execute(
+                    "SELECT * FROM bostco_import_batches ORDER BY id DESC LIMIT 12"
+                )
+            ]
+        except sqlite3.OperationalError:
+            batches = []
+
+    gantt_items = []
+    active_alerts = []
+    for mid, m in ds.movements.items():
+        if m["movement_type"] == "BOOKOUT":
+            continue
+        chk = ds.bostco_checks.get(mid) or {}
+        ex = chk.get("execution") or {}
+        m_day = domain.parse_date(m["move_date"])
+        has_alert = bool(chk.get("lockouts") or [x for x in (chk.get("tsa") or []) if x["severity"] != "ok"])
+        if start_day <= m_day <= end_day or (has_alert and m_day >= t - timedelta(days=3)):
+            deals = ds.deals.get(mid, [])
+            legs = ds.legs.get(mid, [])
+            own_tanks = [l["tank_id"] for l in legs if l.get("tank_id")]
+            blob_txt = f"{m.get('transport') or ''} {m.get('description') or ''}"
+            peer_tanks = [
+                tk for tk in dict.fromkeys(re.findall(r"\b(?:9|20|30|50|100|150|200|300|320)-\d{1,2}\b", blob_txt))
+                if tk not in own_tanks and tk not in {x["id"] for x in ds.tanks}
+            ]
+            tank_grade_map = {x["id"]: x.get("grade") for x in ds.tanks}
+            move_grades = list(dict.fromkeys(
+                [*(d["grade"] for d in deals if d.get("grade")), *(tank_grade_map.get(tid) for tid in own_tanks if tank_grade_map.get(tid))]
+            ))
+            gantt_items.append({
+                "id": mid,
+                "move_code": m["move_code"],
+                "move_date": m["move_date"],
+                "stage": m["stage"],
+                "is_potential": bool(m["is_potential"]),
+                "location": m["location"],
+                "movement_type": m["movement_type"],
+                "transport": m.get("transport"),
+                "description": m.get("description"),
+                "counterparty": ", ".join(dict.fromkeys(d["counterparty"] for d in deals if d.get("counterparty"))),
+                "deal_sides": sorted({d["side"] for d in deals if d.get("side")}),
+                "grades": move_grades,
+                "tanks": own_tanks,
+                "leg_deltas": [
+                    {"tank_id": l["tank_id"], "bbl": round(domain.effective_bbl(l), 1)}
+                    for l in legs if l.get("tank_id")
+                ],
+                "peer_tanks": peer_tanks,
+                "depends_on_id": m.get("depends_on_id"),
+                "bostco_order_nbr": m.get("bostco_order_nbr"),
+                "backload_first": bool(m.get("backload_first")),
+                "multi_grade": bool(m.get("multi_grade")),
+                "status": chk.get("status", "ok"),
+                "execution": ex,
+                "h2s": chk.get("h2s") or {},
+                "lockouts": chk.get("lockouts") or [],
+                "tsa": chk.get("tsa") or [],
+                "advisories": chk.get("advisories") or [],
+                "gates": chk.get("gates") or [],
+                "vessel_loa_ft": m.get("vessel_loa_ft"),
+                "vessel_beam_ft": m.get("vessel_beam_ft"),
+            })
+        if m_day >= t - timedelta(days=3) and m["stage"] not in ("Gauged", "Actualized"):
+            for lk in chk.get("lockouts") or []:
+                active_alerts.append({
+                    "movement_id": mid,
+                    "move_code": m["move_code"],
+                    "move_date": m["move_date"],
+                    "location": m["location"],
+                    "kind": "lockout",
+                    "severity": lk["severity"],
+                    "rule": lk["rule"],
+                    "title": lk["title"],
+                    "detail": lk["detail"],
+                })
+            for ts in chk.get("tsa") or []:
+                if ts["severity"] == "ok":
+                    continue
+                active_alerts.append({
+                    "movement_id": mid,
+                    "move_code": m["move_code"],
+                    "move_date": m["move_date"],
+                    "location": m["location"],
+                    "kind": "tsa",
+                    "severity": ts["severity"],
+                    "rule": ts["rule"],
+                    "clause": ts.get("clause"),
+                    "title": ts["title"],
+                    "detail": ts["detail"],
+                })
+
+    sev_rank = {"danger": 0, "warning": 1, "info": 2}
+    active_alerts.sort(key=lambda a: (sev_rank.get(a["severity"], 9), a["move_date"], a["move_code"]))
+    gantt_items.sort(key=lambda g: (g["execution"].get("window_start") or g["move_date"], g["move_code"]))
+
+    tank_days = {
+        d.isoformat(): {tid: round(float(bal or 0), 1) for tid, bal in bals.items()}
+        for d, bals in proj.eod.items()
+        if start_day <= d <= end_day
+    }
+
+    return {
+        "today": t.isoformat(),
+        "month": target_month,
+        "window": {"start": start_day.isoformat(), "end": end_day.isoformat(), "past_days": past_days, "horizon_days": horizon_days},
+        "corridors": bostco.CORRIDOR_CATALOG,
+        "topology": bostco_topology.topology_payload(),
+        "strip_observed": bostco.strip_observations(ds),
+        "tanks": domain.tank_strip(ds, proj, t),
+        "tank_days": tank_days,
+        "gantt_movements": gantt_items,
+        "active_alerts": active_alerts,
+        "delay_analytics": delay_data,
+        "portal_orders": orders,
+        "dock_logs": dock_logs,
+        "congestion": congestion,
+        "throughput": throughput,
+        "import_batches": batches,
+    }
+
+
+@app.get("/api/terminal/export.xlsx")
+def export_terminal_delays_xlsx(month: str | None = None):
+    t = today()
+    with db.session() as conn:
+        xlsx_bytes = export_xlsx.build_delay_workbook_bytes(conn, today=t, month=month)
+    fname = f"HELM_Terminal_Delay_Evidence_{t.isoformat()}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 # --------------------------------------------------------------------------- backup / export / settings

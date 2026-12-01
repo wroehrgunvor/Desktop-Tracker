@@ -539,7 +539,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
         self.assertEqual(db.pending_upgrades(conn), ["tank_critical_heel"])
         db.init_db(conn, safety_copy=True)
         self.assertEqual(db.pending_upgrades(conn), [])
-        self.assertEqual(db.get_meta(conn, "schema_version"), "16")
+        self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
         heels = dict(conn.execute("SELECT id, critical_heel FROM tanks").fetchall())
         conn.close()
         self.assertEqual(heels, {
@@ -1540,6 +1540,212 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             self.assertEqual(r_api["status"], "optimal")
             self.assertEqual(r_api["target_grade"], "LSFO")
             self.assertGreater(r_api["hsfo_in_lsfo_bbl"], 2000.0)
+
+    def test_14_spec_register_rmk500_ulo_sliders_guards_and_compat(self):
+        """Verify all 5 Spec Register upgrades: RMK 500/PMI presets & overlays, ULO/Org-Cl optimization,
+        economic API/Flash sliders, No-H2S-Scavenger & 125F delivery temp guards, and ATB+Slurry compat hints."""
+        from app import blending, coa, platts_specs
+
+        # 1) RMK 500 vs RMG 380 & Organic Chlorides COA parsing
+        self.assertIn("ISO_RMK_500", platts_specs.PLATTS_PROFILES)
+        self.assertIn("PMI_Q4_TERM", blending.BLEND_PROFILES)
+        heavy_rmk = {
+            "source_kind": "TANK",
+            "label": "Heavy Maersk RMK",
+            "volume_bbl": 30000.0,
+            "specs": [
+                {"key": "api", "value": "9.2", "unit": "°API"},
+                {"key": "visc50", "value": "470", "unit": "cSt"},
+                {"key": "sulfur", "value": "3.20", "unit": "wt%"},
+                {"key": "carbon", "value": "19.2", "unit": "wt%"},
+                {"key": "ash", "value": "0.13", "unit": "wt%"},
+                {"key": "vanadium", "value": "410", "unit": "mg/kg"},
+                {"key": "flash", "value": "165", "unit": "°F"},
+                {"key": "pour", "value": "70", "unit": "°F"},
+            ],
+        }
+        ev_rmk = blending.predict_blend([heavy_rmk], spec_profile="ISO_RMK_500")
+        ev_rmg = blending.predict_blend([heavy_rmk], spec_profile="USGC_HSFO")
+        self.assertEqual(ev_rmk["evaluation"]["breaches"], [])
+        self.assertIn(ev_rmk["evaluation"]["status"], ("ok", "warn"))
+        self.assertEqual(ev_rmg["evaluation"]["status"], "fail")
+
+        parsed_cl = coa.read_specs("Organic Chlorides (D7536): 4.2 mg/kg\nTotal Chlorides: 18 mg/kg\n")
+        by_k = {s["key"]: s["value"] for s in parsed_cl}
+        self.assertEqual(by_k.get("organic_chlorides"), "4.2")
+        self.assertEqual(by_k.get("chlorides"), "18")
+
+        # 2) Valero Pajaritos ULO & Organic Chlorides linear optimization
+        paj_dirty = {
+            "source_kind": "TANK",
+            "label": "Pajaritos HSFO High-ULO",
+            "volume_bbl": 20000.0,
+            "cost_per_bbl": 55.0,
+            "specs": [
+                {"key": "api", "value": "12.0", "unit": "°API"},
+                {"key": "visc50", "value": "260", "unit": "cSt"},
+                {"key": "sulfur", "value": "2.90", "unit": "wt%"},
+                {"key": "phosphorus", "value": "8.0", "unit": "mg/kg"},
+                {"key": "zinc", "value": "4.0", "unit": "mg/kg"},
+                {"key": "calcium", "value": "30.0", "unit": "mg/kg"},
+                {"key": "organic_chlorides", "value": "9.0", "unit": "mg/kg"},
+            ],
+        }
+        clean_hsfo = {
+            "source_kind": "TANK",
+            "label": "Clean HSFO",
+            "volume_bbl": 10000.0,
+            "cost_per_bbl": 62.0,
+            "specs": [
+                {"key": "api", "value": "12.5", "unit": "°API"},
+                {"key": "visc50", "value": "240", "unit": "cSt"},
+                {"key": "sulfur", "value": "2.60", "unit": "wt%"},
+                {"key": "phosphorus", "value": "0.5", "unit": "mg/kg"},
+                {"key": "zinc", "value": "0.2", "unit": "mg/kg"},
+                {"key": "calcium", "value": "2.0", "unit": "mg/kg"},
+                {"key": "organic_chlorides", "value": "0.5", "unit": "mg/kg"},
+            ],
+        }
+        valero_lims = {
+            "sulfur": {"max": 3.50},
+            "phosphorus": {"max": 5.0},
+            "zinc": {"max": 2.0},
+            "calcium": {"max": 20.0},
+            "organic_chlorides": {"max": 5.0},
+        }
+        opt_ulo = blending.optimize_blend(
+            [paj_dirty, clean_hsfo],
+            objective="min_cost",
+            target_total_bbl=30000.0,
+            headroom_pct=0.0,
+            spec_profile="CUSTOM",
+            custom_limits=valero_lims,
+        )
+        self.assertEqual(opt_ulo["status"], "optimal")
+        hl_u = opt_ulo["prediction"]["headline"]
+        self.assertLessEqual(hl_u["phosphorus"], 5.05)
+        self.assertLessEqual(hl_u["zinc"], 2.05)
+        self.assertLessEqual(hl_u["calcium"], 20.1)
+        self.assertLessEqual(hl_u["organic_chlorides"], 5.05)
+
+        # 3) Economic Sliders (P66 Flash discount trade-off & Maersk API slider)
+        low_fl = {
+            "source_kind": "TANK",
+            "label": "Low-Flash Pajaritos HSFO",
+            "volume_bbl": 30000.0,
+            "cost_per_bbl": 55.0,
+            "specs": [
+                {"key": "api", "value": "11.5", "unit": "°API"},
+                {"key": "visc50", "value": "280", "unit": "cSt"},
+                {"key": "sulfur", "value": "2.80", "unit": "wt%"},
+                {"key": "flash", "value": "130", "unit": "°F"},
+            ],
+        }
+        hi_fl = {
+            "source_kind": "TANK",
+            "label": "High-Flash Expensive HSFO",
+            "volume_bbl": 0.0,
+            "cost_per_bbl": 78.0,
+            "specs": [
+                {"key": "api", "value": "12.0", "unit": "°API"},
+                {"key": "visc50", "value": "260", "unit": "cSt"},
+                {"key": "sulfur", "value": "2.60", "unit": "wt%"},
+                {"key": "flash", "value": "180", "unit": "°F"},
+            ],
+        }
+        # Small flash discount ($0.05/bbl per °F = $0.50/bbl for 10°F) << $23/bbl cutter spread -> takes discount!
+        opt_take_disc = blending.optimize_blend(
+            [low_fl, hi_fl],
+            objective="max_margin",
+            sell_price_per_bbl=70.0,
+            target_total_bbl=30000.0,
+            headroom_pct=0.0,
+            spec_profile="CUSTOM",
+            custom_limits={"sulfur": {"max": 3.50}, "flash": {"min": 140, "scale": "F"}},
+            soft_specs=["flash"],
+            econ_sliders={"flash_basis_f": 140.0, "flash_discount_per_f": 0.05},
+        )
+        self.assertGreater(opt_take_disc["prediction"]["components"][0]["volume_bbl"], 29000.0)
+        self.assertLess(opt_take_disc["prediction"]["economics"]["slider_adj_per_bbl"], -0.40)
+
+        # Huge flash discount ($3.00/bbl per °F = $30/bbl) > cutter spread -> blends up to >= 140°F!
+        opt_avoid_disc = blending.optimize_blend(
+            [low_fl, hi_fl],
+            objective="max_margin",
+            sell_price_per_bbl=70.0,
+            target_total_bbl=30000.0,
+            headroom_pct=0.0,
+            spec_profile="CUSTOM",
+            custom_limits={"sulfur": {"max": 3.50}, "flash": {"min": 140, "scale": "F"}},
+            soft_specs=["flash"],
+            econ_sliders={"flash_basis_f": 140.0, "flash_discount_per_f": 3.00},
+        )
+        self.assertGreaterEqual(opt_avoid_disc["prediction"]["headline"]["flash_f"], 139.5)
+
+        # 4) Operational Guards: Forbid H2S Scavenger + 125°F Max Delivery Temp check
+        scav_cheap = {**clean_hsfo, "label": "Cheap Scavenger HSFO", "cost_per_bbl": 50.0, "h2s_scavenger_treated": True}
+        untreated = {**clean_hsfo, "label": "Untreated HSFO", "cost_per_bbl": 60.0, "h2s_scavenger_treated": False}
+        opt_no_scav = blending.optimize_blend(
+            [scav_cheap, untreated],
+            objective="min_cost",
+            target_total_bbl=20000.0,
+            forbid_h2s_scavenger=True,
+            spec_profile="USGC_HSFO",
+        )
+        self.assertEqual(opt_no_scav["prediction"]["components"][0]["volume_bbl"], 0.0)
+        self.assertAlmostEqual(opt_no_scav["prediction"]["components"][1]["volume_bbl"], 20000.0, delta=5.0)
+
+        ev_scav_alert = blending.predict_blend([scav_cheap], forbid_h2s_scavenger=True, spec_profile="USGC_HSFO")
+        self.assertTrue(any(a["code"] == "h2s_scavenger_forbidden" for a in ev_scav_alert["evaluation"]["alerts"]))
+
+        high_pour_atb = {
+            "source_kind": "TANK",
+            "label": "Mt. Airy ATB ST 208",
+            "volume_bbl": 15000.0,
+            "specs": [
+                {"key": "api", "value": "16.5", "unit": "°API"},
+                {"key": "visc50", "value": "180", "unit": "cSt"},
+                {"key": "sulfur", "value": "0.42", "unit": "wt%"},
+                {"key": "pour", "value": "121", "unit": "°F"},
+            ],
+        }
+        norco_slurry = {
+            "source_kind": "TANK",
+            "label": "Shell Norco Slurry WEB 274",
+            "volume_bbl": 15000.0,
+            "specs": [
+                {"key": "api", "value": "2.5", "unit": "°API"},
+                {"key": "visc50", "value": "350", "unit": "cSt"},
+                {"key": "sulfur", "value": "0.95", "unit": "wt%"},
+                {"key": "pour", "value": "40", "unit": "°F"},
+            ],
+        }
+        ev_deliv = blending.predict_blend([high_pour_atb], delivery_temp_f=125.0, spec_profile="CUSTOM")
+        self.assertEqual(ev_deliv["delivery_temp_check"]["status"], "fail")
+        self.assertAlmostEqual(ev_deliv["delivery_temp_check"]["pour_margin_f"], 4.0, places=1)
+
+        # 5) Compatibility (ATB + Slurry) & Wide-ΔAPI (14° spread) physics alerts
+        ev_compat = blending.predict_blend([high_pour_atb, norco_slurry], spec_profile="CUSTOM")
+        alert_codes = {a["code"] for a in ev_compat["evaluation"]["alerts"]}
+        self.assertIn("feedstock_compatibility", alert_codes)
+        self.assertIn("wide_spread_physics", alert_codes)
+
+        # 6) HTTP API exposes counterparty_overlays & supports new evaluate/optimize fields
+        with self.TestClient(self.app) as c:
+            ctx_r = c.get("/api/charybdis/context").json()
+            ov_codes = {o["code"] for o in ctx_r.get("counterparty_overlays", [])}
+            self.assertIn("VALERO_PAJARITOS_ULO", ov_codes)
+            self.assertIn("SUNOCO_API_CAP", ov_codes)
+            self.assertIn("P66_PAJARITOS", ov_codes)
+
+            ev_r = c.post("/api/charybdis/calc/evaluate", json={
+                "blend_mode": "what_if",
+                "spec_profile": "USGC_HSFO",
+                "forbid_h2s_scavenger": True,
+                "delivery_temp_f": 125.0,
+                "components": [high_pour_atb],
+            }).json()
+            self.assertIsNotNone(ev_r.get("delivery_temp_check"))
 
 
 if __name__ == "__main__":

@@ -139,8 +139,15 @@ function moveIndicators(m) {
   const multi = m.deals.length > 1;
   const platts = m.deals.filter((d) => d.is_platts_window);
   const sliders = m.deals.filter((d) => d.api_slider || d.visc_slider || d.flash_slider);
-  if (!platts.length && !sliders.length) return null;
+  const delayH = (m.logged_delay_hours || 0) > 0 ? m.logged_delay_hours : 0;
+  if (!platts.length && !sliders.length && !delayH) return null;
   const tags = [];
+  if (delayH > 0) {
+    tags.push(h('span', {
+      class: `ind-tag${delayH >= 48 ? ' fail' : ''}`,
+      title: `${fmtNum(m.logged_delay_hours, 1)} h logged across ${m.logged_delay_count || 1} operational delay(s)`,
+    }, `⏱ ${Math.round(delayH)}h`));
+  }
   if (platts.length) {
     const who = multi ? ` (${platts.map(legWord).join(', ')})` : '';
     const ps = m.platts_status;
@@ -209,6 +216,22 @@ function flagText(w) {
     if (tank && hit) return hit[2].toLowerCase() === 'over' ? `${tank} +${hit[1]} over` : `${tank} −${hit[1]} low`;
   }
   if (w.code === 'platts_spec') return w.short || 'Platts spec';
+  if (w.code === 'bostco_lockout') {
+    if (/BD1/i.test(w.title)) return 'BD1 queue';
+    if (/rail lockout/i.test(w.title)) return 'Rail lockout';
+    if (/weekend rail/i.test(w.title)) return 'Weekend rail';
+    if (/net working/i.test(w.title)) return 'Net ullage';
+    if (/Predecessor/i.test(w.title)) return 'Pred overlap';
+    if (/strip overlap/i.test(w.title)) return 'Strip lock';
+    return w.title.slice(0, 18);
+  }
+  if (w.code === 'bostco_tsa') {
+    if (/H2S.*> 100/i.test(w.title)) return 'H2S >100!';
+    if (/H2S/i.test(w.title)) return 'H2S >10 ppm';
+    if (/Rail storage/i.test(w.title)) return 'Rail >3d';
+    if (/response lag|Unanswered/i.test(w.title)) return 'Notice lag';
+    return w.title.slice(0, 18);
+  }
   if (w.code === 'unbalanced') return `≠ ${fmtNum(w.gap_bbl)}`; // how many barrels apart the two sides are
   if (w.code === 'unallocated') return 'No tank';
   if (w.code === 'paperwork') { // the column is headed "To do", so the chip only names what is missing
