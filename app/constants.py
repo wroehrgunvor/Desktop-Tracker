@@ -81,11 +81,11 @@ UNIT_TYPES = ["VESSEL", "BARGE", "RAIL", "TRUCK", "TRANSFER"]
 BLEND_STATUSES = ["potential", "template", "scheduled", "executed", "archived"]
 BLEND_MODES = ["in_tank", "inline_out", "floating", "what_if"]
 BLEND_UNITS = ["BBL", "KB", "MT", "CARS", "PCT"]
-BLEND_SOURCE_KINDS = ["TANK", "HEEL", "VESSEL", "BARGE", "RAIL", "TRUCK", "TRANSFER", "COUNTERPARTY_AVG", "ADHOC"]
+BLEND_SOURCE_KINDS = ["TANK", "HEEL", "VESSEL", "BARGE", "RAIL", "TRUCK", "TRANSFER", "COUNTERPARTY_AVG", "BLEND", "ADHOC"]
 FINAL_REPORT = "Final inspection report"
 INSPECTOR_UPDATE = "Inspector update"
 DOC_TYPES = ["Recap", "Nomination/T4", INSPECTOR_UPDATE, FINAL_REPORT, "COA", "NOR/SOF", "BOL", "COQ", "Invoice",
-             "Other"]
+             "Month-End Gauge", "Reconciliation", "Other"]
 
 PRE_GAUGE_STAGES = ("Booked", "Planned", "Nominated")
 PHYSICAL_TYPES = ("VESSEL", "BARGE", "RAIL", "TANK TRANSFER")

@@ -7,6 +7,7 @@ export const state = {
   view: 'board',
   selectedId: null,
   drawerId: null,
+  drawerMonth: null,
   filters: {
     q: '',
     stages: new Set(),
@@ -63,4 +64,8 @@ export function movementById(id) {
 
 export function tankById(id) {
   return state.meta?.tanks.find((t) => t.id === id) || null;
+}
+
+export function monthEndByMonth(ym) {
+  return state.board?.month_ends?.[ym] || null;
 }

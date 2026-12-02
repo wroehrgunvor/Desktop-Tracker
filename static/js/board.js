@@ -4,6 +4,7 @@ import { post, del } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
 import { h, setChildren, fmtNum, fmtDate, toast, debounce, options, stageName, addDays, parseISO, iso } from './util.js';
 import { openDrawer, closeDrawer } from './drawer.js';
+import { openMonthEndDrawer } from './monthend.js';
 import { colorKey } from './colorkey.js';
 import { initSheet, renderSheet, scrollToToday } from './sheet.js';
 import { gridKey, select, edit, selection, pushUndo } from './cells.js';
@@ -41,7 +42,7 @@ export function initBoard() {
     sheet: h('div', { class: 'sheet-panel' }),
   };
   r.append(els.strip, h('div', { class: 'board-bar panel' }, els.filters, els.issues), els.sheet);
-  initSheet(els.sheet, { open: openDrawer, close: closeDrawer, add: addMovement });
+  initSheet(els.sheet, { open: openDrawer, close: closeDrawer, add: addMovement, openMonthEnd: openMonthEndDrawer });
   buildFilters();
   on('board', () => renderAll());
   // A location added in Settings belongs in the location filter (left alone while someone is typing in the search box).
@@ -264,9 +265,15 @@ function renderTable() {
   syncReset();
   const today = state.board.today;
   const plain = !f.q && !f.issue && !f.stages.size && !f.location && !f.tank;
+  const searchTerms = f.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const showMonthEnds = !searchTerms.length && !f.issue && !f.stages.size && (!f.location || f.location === 'BOSTCO');
   renderSheet({
     rows,
     activeTank: f.tank,
+    showMonthEnds,
+    from: f.from,
+    to: f.to,
+    searchTerms,
     // Today always has a heading in the plain view, so there is somewhere to add a row.
     withToday: plain && (!f.from || f.from <= today) && (!f.to || f.to >= today),
     empty: h('div', { class: 'empty' },

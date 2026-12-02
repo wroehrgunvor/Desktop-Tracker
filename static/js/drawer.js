@@ -83,6 +83,7 @@ async function reloadQuietly() {
 
 export async function openDrawer(id) {
   if (state.drawerId !== id) { linkageBlank = false; execOpen = null; delayFormOpen = false; }
+  state.drawerMonth = null;
   state.drawerId = id;
   const el = drawerEl();
   el.classList.add('open');
@@ -103,6 +104,7 @@ export async function openDrawer(id) {
 export function closeDrawer() {
   linkageBlank = false;
   state.drawerId = null;
+  state.drawerMonth = null;
   current = null;
   staleBy = null;
   const el = drawerEl();
@@ -111,7 +113,7 @@ export function closeDrawer() {
 }
 
 export function isDrawerOpen() {
-  return !!state.drawerId;
+  return !!(state.drawerId || state.drawerMonth);
 }
 
 /** The record a PUT edits, as this window last saw it (sent along so HELM can spot a clash). */

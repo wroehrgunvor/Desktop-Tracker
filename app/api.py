@@ -830,11 +830,20 @@ def board():
         terminal_alerts_count += len(bc.get("lockouts", [])) + sum(
             1 for x in bc.get("tsa", []) if x.get("severity") != "ok"
         )
+    months_set = (
+        {m["move_date"][:7] for m in ds.movements.values()}
+        | {t.isoformat()[:7]}
+        | {g["gauge_date"][:7] for g in ds.gauges}
+        | set(ds.month_ends.keys())
+        | set(ds.month_end_docs.keys())
+    )
+    month_ends = {ym: domain.month_end_summary(ds, proj, ym) for ym in sorted(months_set)}
     return {
         "today": t.isoformat(),
         "movements": [domain.movement_summary(ds, m, warnings.get(m["id"], [])) for m in ds.movements.values()],
         "tanks": domain.tank_strip(ds, proj, t),
         "eod": eod,
+        "month_ends": month_ends,
         "unassigned_docs": len(ds.unassigned_docs),
         "potential_blends_count": pot_blends_count,
         "terminal_alerts_count": terminal_alerts_count,
@@ -1530,6 +1539,117 @@ def delete_gauge(gauge_id: int):
         with conn:
             conn.execute("DELETE FROM gauges WHERE id = ?", (gauge_id,))
     return list_gauges()
+
+
+# --------------------------------------------------------------------------- month-end reconciliation
+
+def _parse_month(month: str) -> tuple[str, date]:
+    try:
+        ym = str(month or "").strip()
+        end_day = domain.month_last_day(ym)
+        return ym, end_day
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+def _month_end_detail(conn, ym: str) -> dict:
+    ds = domain.load(conn)
+    end_day = domain.month_last_day(ym)
+    proj_end = max(domain.horizon(ds, today()), end_day)
+    proj = domain.project(ds, proj_end, include_potential=True)
+    summary = domain.month_end_summary(ds, proj, ym)
+    for d in summary["documents"]:
+        try:
+            d["exists"] = vault.abs_path(d["rel_path"]).exists()
+        except ValueError:
+            d["exists"] = False
+    return summary
+
+
+@app.get("/api/month-ends/{month}")
+def get_month_end(month: str):
+    ym, _ = _parse_month(month)
+    with db.session() as conn:
+        return _month_end_detail(conn, ym)
+
+
+@app.put("/api/month-ends/{month}")
+def update_month_end(month: str, payload: dict = Body(...)):
+    ym, _ = _parse_month(month)
+    allowed = {"reconciled", "notes"}
+    unknown = set(payload.keys()) - allowed
+    if unknown:
+        raise HTTPException(422, f"Unknown field(s): {', '.join(sorted(unknown))}")
+    stamp = _stamp()
+    with db.session() as conn:
+        existing = conn.execute("SELECT * FROM month_ends WHERE month = ?", (ym,)).fetchone()
+        reconciled = bool(existing["reconciled"]) if existing else False
+        reconciled_at = existing["reconciled_at"] if existing else None
+        notes = existing["notes"] if existing else None
+        if "reconciled" in payload:
+            want = payload["reconciled"] in (True, 1, "1", "true", "True", "yes")
+            if want and not reconciled:
+                reconciled_at = stamp["updated_at"]
+            elif not want:
+                reconciled_at = None
+            reconciled = want
+        if "notes" in payload:
+            raw_notes = payload["notes"]
+            notes = str(raw_notes).strip() if raw_notes is not None and str(raw_notes).strip() else None
+        with conn:
+            conn.execute(
+                """INSERT INTO month_ends (month, reconciled, reconciled_at, notes, updated_at, updated_by)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(month) DO UPDATE SET
+                       reconciled = excluded.reconciled,
+                       reconciled_at = excluded.reconciled_at,
+                       notes = excluded.notes,
+                       updated_at = excluded.updated_at,
+                       updated_by = excluded.updated_by""",
+                (ym, 1 if reconciled else 0, reconciled_at, notes, stamp["updated_at"], stamp["updated_by"]),
+            )
+        return _month_end_detail(conn, ym)
+
+
+@app.post("/api/month-ends/{month}/gauges")
+def save_month_end_gauges(month: str, payload: dict = Body(...)):
+    ym, end_day = _parse_month(month)
+    end_iso = end_day.isoformat()
+    entries = payload.get("entries") or []
+    partial = bool(payload.get("partial"))
+    stamp = _stamp()
+    with db.session() as conn:
+        with conn:
+            for e in entries:
+                tid = e.get("tank_id")
+                _check_tank(conn, tid)
+                value = e.get("gauged_bbl")
+                if value in (None, ""):
+                    conn.execute("DELETE FROM gauges WHERE gauge_date = ? AND tank_id = ?", (end_iso, tid))
+                    continue
+                try:
+                    num = float(str(value).replace(",", ""))
+                except (TypeError, ValueError):
+                    raise HTTPException(422, f"Invalid gauge value for {tid}: {value!r}") from None
+                if partial and "notes" not in e:
+                    cur = conn.execute(
+                        "SELECT notes FROM gauges WHERE gauge_date = ? AND tank_id = ?", (end_iso, tid)
+                    ).fetchone()
+                    note_val = cur["notes"] if cur else None
+                else:
+                    raw_n = e.get("notes")
+                    note_val = str(raw_n).strip() if raw_n is not None and str(raw_n).strip() else None
+                conn.execute(
+                    "INSERT INTO gauges (gauge_date, tank_id, gauged_bbl, notes) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(gauge_date, tank_id) DO UPDATE SET gauged_bbl = excluded.gauged_bbl, "
+                    "notes = excluded.notes",
+                    (end_iso, tid, num, note_val),
+                )
+            conn.execute(
+                "UPDATE month_ends SET updated_at = ?, updated_by = ? WHERE month = ?",
+                (stamp["updated_at"], stamp["updated_by"], ym),
+            )
+        return _month_end_detail(conn, ym)
 
 
 # --------------------------------------------------------------------------- terms & paperwork
@@ -2233,11 +2353,18 @@ def _doc_or_404(conn, doc_id: int) -> dict:
 @app.get("/api/documents")
 def list_documents(unassigned: bool = False):
     with db.session() as conn:
-        # "Unassigned" = waiting to be linked to a movement; a certificate filed on the COAs tab is not.
-        where = " WHERE movement_id IS NULL AND id NOT IN (SELECT document_id FROM coas)" if unassigned else ""
+        # "Unassigned" = waiting to be linked to a movement; certificates filed on COAs or month-end paperwork are not.
+        where = (
+            " WHERE movement_id IS NULL"
+            " AND id NOT IN (SELECT document_id FROM coas)"
+            " AND id NOT IN (SELECT document_id FROM month_end_docs)"
+            if unassigned else ""
+        )
         sql = "SELECT * FROM documents" + where + " ORDER BY added_at DESC"
         docs = [dict(r) for r in conn.execute(sql)]
+        me_map = {r["document_id"]: r["month"] for r in conn.execute("SELECT document_id, month FROM month_end_docs")}
     for d in docs:
+        d["month_end"] = me_map.get(d["id"])
         try:
             d["exists"] = vault.abs_path(d["rel_path"]).exists()
         except ValueError:
@@ -2247,9 +2374,12 @@ def list_documents(unassigned: bool = False):
 
 @app.post("/api/documents/upload")
 def upload_documents(files: list[UploadFile] = File(...), movement_id: int | None = Form(None),
-                     doc_type: str | None = Form(None)):
+                     doc_type: str | None = Form(None), month_end: str | None = Form(None)):
     if doc_type and not lists.allowed("doc_types", doc_type):
         raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
+    if movement_id and month_end:
+        raise HTTPException(422, "Cannot link a document to both a movement and a month-end")
+    me_ym = _parse_month(month_end)[0] if month_end else None
     results = []
     with db.session() as conn:
         movement = _movement_or_404(conn, movement_id) if movement_id else None
@@ -2267,12 +2397,28 @@ def upload_documents(files: list[UploadFile] = File(...), movement_id: int | Non
                 existing = conn.execute("SELECT * FROM documents WHERE sha256 = ?", (digest,)).fetchone()
                 if existing:
                     existing = dict(existing)
-                    if existing["movement_id"] is None and movement:
+                    existing_me = conn.execute(
+                        "SELECT month FROM month_end_docs WHERE document_id = ?", (existing["id"],)
+                    ).fetchone()
+                    existing_coa = conn.execute(
+                        "SELECT 1 FROM coas WHERE document_id = ?", (existing["id"],)
+                    ).fetchone()
+                    if existing["movement_id"] is None and not existing_me and movement:
                         new_rel = vault.relocate(existing["rel_path"], vault.folder_for(movement))
                         with conn:
                             conn.execute("UPDATE documents SET movement_id = ?, rel_path = ? WHERE id = ?",
                                          (movement["id"], new_rel, existing["id"]))
                             _touch(conn, movement["id"])
+                        results.append({"filename": filename, "status": "linked", "document_id": existing["id"]})
+                    elif existing["movement_id"] is None and not existing_me and not existing_coa and me_ym:
+                        new_rel = vault.relocate(existing["rel_path"], vault.folder_for_month_end(me_ym))
+                        with conn:
+                            conn.execute("UPDATE documents SET rel_path = ? WHERE id = ?", (new_rel, existing["id"]))
+                            conn.execute(
+                                "INSERT INTO month_end_docs (month, document_id) VALUES (?, ?) "
+                                "ON CONFLICT(document_id) DO UPDATE SET month = excluded.month",
+                                (me_ym, existing["id"]),
+                            )
                         results.append({"filename": filename, "status": "linked", "document_id": existing["id"]})
                     else:
                         where = None
@@ -2280,18 +2426,28 @@ def upload_documents(files: list[UploadFile] = File(...), movement_id: int | Non
                             mv = conn.execute("SELECT move_code FROM movements WHERE id = ?",
                                               (existing["movement_id"],)).fetchone()
                             where = mv["move_code"] if mv else None
+                        elif existing_me:
+                            where = f"Month End {existing_me['month']}"
                         results.append({"filename": filename, "status": "duplicate", "document_id": existing["id"],
                                         "existing_filename": existing["filename"], "linked_to": where})
                     continue
-                rel = vault.place_file(tmp, vault.folder_for(movement), filename)
+                target_folder = vault.folder_for_month_end(me_ym) if me_ym else vault.folder_for(movement)
+                rel = vault.place_file(tmp, target_folder, filename)
+                guessed = vault.guess_doc_type(filename)
+                chosen_type = doc_type or ("Reconciliation" if me_ym and guessed == "Other" else guessed)
                 with conn:
                     doc_id = _insert(conn, "documents", {
                         "movement_id": movement["id"] if movement else None,
-                        "doc_type": doc_type or vault.guess_doc_type(filename),
+                        "doc_type": chosen_type,
                         "filename": filename, "rel_path": rel, "sha256": digest,
                     })
                     if movement:
                         _touch(conn, movement["id"])
+                    if me_ym:
+                        conn.execute(
+                            "INSERT INTO month_end_docs (month, document_id) VALUES (?, ?)",
+                            (me_ym, doc_id),
+                        )
                 results.append({"filename": filename, "status": "added", "document_id": doc_id, "rel_path": rel})
             finally:
                 tmp.unlink(missing_ok=True)
@@ -2300,23 +2456,55 @@ def upload_documents(files: list[UploadFile] = File(...), movement_id: int | Non
 
 @app.put("/api/documents/{doc_id}")
 def update_document(doc_id: int, payload: dict = Body(...)):
-    values = clean("documents", payload)
+    has_me = "month_end" in payload
+    raw_me = payload.get("month_end")
+    clean_payload = {k: v for k, v in payload.items() if k != "month_end"}
+    values = clean("documents", clean_payload)
+    me_ym = _parse_month(raw_me)[0] if (has_me and raw_me not in (None, "")) else None
+    if me_ym and values.get("movement_id") is not None:
+        raise HTTPException(422, "Cannot link a document to both a movement and a month-end")
     with db.session() as conn:
         doc = _doc_or_404(conn, doc_id)
-        if "movement_id" in values and values["movement_id"] != doc["movement_id"]:
+        old_me_row = conn.execute("SELECT month FROM month_end_docs WHERE document_id = ?", (doc_id,)).fetchone()
+        old_me = old_me_row["month"] if old_me_row else None
+        filed = conn.execute("SELECT tank_id FROM coas WHERE document_id = ?", (doc_id,)).fetchone()
+
+        if has_me and me_ym:
+            values["movement_id"] = None
+            values["rel_path"] = vault.relocate(doc["rel_path"], vault.folder_for_month_end(me_ym))
+        elif has_me and me_ym is None and old_me is not None and not values.get("movement_id"):
+            folder = _coa_folder(filed["tank_id"]) if filed else vault.folder_for(None)
+            values["rel_path"] = vault.relocate(doc["rel_path"], folder)
+        elif "movement_id" in values and values["movement_id"] != doc["movement_id"]:
             movement = _movement_or_404(conn, values["movement_id"]) if values["movement_id"] else None
-            filed = conn.execute("SELECT tank_id FROM coas WHERE document_id = ?", (doc_id,)).fetchone()
             # Unlinked from its movement, a tank's certificate goes back with the tank's others.
             folder = _coa_folder(filed["tank_id"]) if filed and not movement else vault.folder_for(movement)
             values["rel_path"] = vault.relocate(doc["rel_path"], folder)
+
         with conn:
-            _update(conn, "documents", doc_id, values)
+            if values:
+                _update(conn, "documents", doc_id, values)
+            if has_me:
+                if me_ym:
+                    conn.execute(
+                        "INSERT INTO month_end_docs (month, document_id) VALUES (?, ?) "
+                        "ON CONFLICT(document_id) DO UPDATE SET month = excluded.month",
+                        (me_ym, doc_id),
+                    )
+                else:
+                    conn.execute("DELETE FROM month_end_docs WHERE document_id = ?", (doc_id,))
+            elif values.get("movement_id") is not None and old_me is not None:
+                conn.execute("DELETE FROM month_end_docs WHERE document_id = ?", (doc_id,))
+
             if "movement_id" in values and values["movement_id"] != doc["movement_id"] and doc["movement_id"] is not None:
                 conn.execute("UPDATE delivery_units SET document_id = NULL WHERE document_id = ? AND movement_id = ?",
                              (doc_id, doc["movement_id"]))
             for mid in {doc["movement_id"], values.get("movement_id")} - {None}:
                 _touch(conn, mid)
-        return _doc_or_404(conn, doc_id)
+        out = _doc_or_404(conn, doc_id)
+        cur_me = conn.execute("SELECT month FROM month_end_docs WHERE document_id = ?", (doc_id,)).fetchone()
+        out["month_end"] = cur_me["month"] if cur_me else None
+        return out
 
 
 @app.delete("/api/documents/{doc_id}")
@@ -2328,6 +2516,7 @@ def delete_document(doc_id: int):
         with conn:
             conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
             conn.execute("DELETE FROM coas WHERE document_id = ?", (doc_id,))
+            conn.execute("DELETE FROM month_end_docs WHERE document_id = ?", (doc_id,))
             conn.execute("UPDATE delivery_units SET document_id = NULL WHERE document_id = ?", (doc_id,))
             for mid in ({doc["movement_id"], *unit_moves} - {None}):
                 _touch(conn, mid)
@@ -4195,6 +4384,50 @@ def charybdis_parse_text(payload: dict = Body(...)):
 
 # --------------------------------------------------------------------------- Saved Blends Library CRUD & Push
 
+def _would_create_blend_cycle(conn, blend_id: int | None, source_blend_id: int) -> bool:
+    """Return True if referencing `source_blend_id` from `blend_id` would create a direct or indirect cycle."""
+    if blend_id is None:
+        return False
+    if source_blend_id == blend_id:
+        return True
+    visited: set[int] = set()
+    stack = [source_blend_id]
+    while stack:
+        cur_id = stack.pop()
+        if cur_id == blend_id:
+            return True
+        if cur_id in visited:
+            continue
+        visited.add(cur_id)
+        for row in conn.execute(
+            "SELECT source_blend_id FROM blend_components WHERE blend_id = ? AND source_blend_id IS NOT NULL",
+            (cur_id,),
+        ):
+            nxt = row["source_blend_id"]
+            if nxt is not None and nxt not in visited:
+                stack.append(int(nxt))
+    return False
+
+
+def _specs_fingerprint(specs: list[dict]) -> dict[str, tuple]:
+    """Compact fingerprint of numeric/qualifier COA specs for saved-blend drift checks."""
+    out: dict[str, tuple] = {}
+    for s in specs or []:
+        if not isinstance(s, dict):
+            continue
+        k = str(s.get("key") or s.get("name") or "").strip().lower()
+        if not k:
+            continue
+        val = s.get("value")
+        try:
+            num = round(float(val), 4) if val not in (None, "") else None
+        except (TypeError, ValueError):
+            num = str(val).strip()
+        qual = str(s.get("qualifier") or "").strip()
+        out[k] = (num, qual)
+    return out
+
+
 def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> tuple[dict, list[dict]]:
     cur = dict(existing or {})
     name = " ".join(str(payload.get("name", cur.get("name") or "")).split())[:100]
@@ -4269,16 +4502,30 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
                 exists_u = conn.execute("SELECT 1 FROM delivery_units WHERE id = ?", (uid,)).fetchone()
                 if not exists_u:
                     uid = None
+            src_bid = int(rc["source_blend_id"]) if rc.get("source_blend_id") not in (None, "") else None
+            src_blend_row = None
+            if src_bid is not None:
+                if _would_create_blend_cycle(conn, cur.get("id") if cur else None, src_bid):
+                    raise HTTPException(422, "Cannot use a blend as an input to itself (circular blend reference).")
+                src_blend_row = conn.execute(
+                    "SELECT id, blend_code, name, predicted_specs FROM blends WHERE id = ?",
+                    (src_bid,),
+                ).fetchone()
+                if not src_blend_row:
+                    src_bid = None
             coa_id = int(rc["coa_id"]) if rc.get("coa_id") not in (None, "") else None
-            lbl = " ".join(str(rc.get("label") or tid or f"Stream {idx + 1}").split())[:80]
+            lbl = " ".join(str(rc.get("label") or tid or (f"{src_blend_row['blend_code']} · {src_blend_row['name']}" if src_blend_row else f"Stream {idx + 1}")).split())[:80]
             i_unit = str(rc.get("input_unit") or "BBL").strip().upper()
             if i_unit not in BLEND_UNITS:
                 i_unit = "BBL"
             raw_sp = rc.get("specs") if "specs" in rc else rc.get("specs_snapshot")
+            parsed_sp = blending._parse_specs_list(raw_sp)
+            if not parsed_sp and src_blend_row is not None:
+                parsed_sp = blending._parse_specs_list(src_blend_row["predicted_specs"])
             try:
-                sp_clean = coa.clean_specs(blending._parse_specs_list(raw_sp))
+                sp_clean = coa.clean_specs(parsed_sp)
             except ValueError:
-                sp_clean = blending._parse_specs_list(raw_sp)
+                sp_clean = parsed_sp
 
             props = blending._extract_stream_props(sp_clean, model_config["censored_mode"])
             vol_bbl = blending.resolve_component_bbl(rc, props, target_total_bbl)
@@ -4288,6 +4535,7 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
                 "source_kind": sk,
                 "tank_id": tid,
                 "delivery_unit_id": uid,
+                "source_blend_id": src_bid,
                 "coa_id": coa_id,
                 "label": lbl,
                 "volume_bbl": round(vol_bbl, 2),
@@ -4358,6 +4606,8 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
     for cr in comp_rows:
         sp = json.loads(cr["specs_snapshot"] or "[]")
         tid = cr.get("tank_id")
+        src_bid = cr.get("source_blend_id")
+        src_blend_code = None
         drift = None
         if tid and cr["source_kind"] in ("TANK", "HEEL"):
             tk_ctx = tanks_on_date.get(tid)
@@ -4370,9 +4620,25 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
                     drift = f"Tank {tid} received +{fresh['total_bbl']:,.0f} bbl since COA {live_coa['sample_date']}"
                 if drift:
                     drift_items.append({"tank_id": tid, "reason": drift, "latest_coa_id": live_coa.get("id")})
+        elif src_bid:
+            sb_row = conn.execute(
+                "SELECT id, blend_code, name, predicted_specs FROM blends WHERE id = ?",
+                (src_bid,),
+            ).fetchone()
+            if sb_row:
+                src_blend_code = sb_row["blend_code"]
+                live_sp = json.loads(sb_row["predicted_specs"] or "[]")
+                if live_sp and _specs_fingerprint(live_sp) != _specs_fingerprint(sp):
+                    drift = f"Saved blend {sb_row['blend_code']} ({sb_row['name']}) specs changed since pulled"
+                    drift_items.append({
+                        "source_blend_id": src_bid,
+                        "blend_code": sb_row["blend_code"],
+                        "reason": drift,
+                    })
         comps_out.append({
             **cr,
             "is_fixed": bool(cr["is_fixed"]),
+            "source_blend_code": src_blend_code,
             "specs": sp,
             "drift": drift,
         })
@@ -4577,6 +4843,10 @@ def refresh_blend_live_specs(blend_id: int):
                     u_row = conn.execute("SELECT specs FROM delivery_units WHERE id = ?", (c["delivery_unit_id"],)).fetchone()
                     if u_row:
                         sp = json.loads(u_row["specs"] or "[]")
+                elif c.get("source_blend_id"):
+                    sb_row = conn.execute("SELECT predicted_specs FROM blends WHERE id = ?", (c["source_blend_id"],)).fetchone()
+                    if sb_row and sb_row["predicted_specs"]:
+                        sp = json.loads(sb_row["predicted_specs"] or "[]")
                 updated_comps.append({
                     **c,
                     "coa_id": coa_id,

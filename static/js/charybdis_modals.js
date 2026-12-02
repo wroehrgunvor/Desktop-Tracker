@@ -6,15 +6,41 @@ import { h, setChildren, fmtNum, fmtDate, options, toast, parseNumber } from './
 import { openModal } from './modals.js';
 import { renderRecipeStack } from './charybdis_visuals.js';
 
-export function openCarrierPickerModal({ ctx, onAddStream } = {}) {
-  let tab = 'units'; // 'units' | 'moves' | 'avg'
+export function savedBlendToStreamComponent(b) {
+  const isTemplate = b?.status === 'template';
+  const rawVol = Number(b?.total_bbl || 0);
+  const vol = !isTemplate && rawVol > 0 ? Math.round(rawVol) : 25000;
+  const avgCost = b?.economics?.avg_cost_per_bbl;
+  const specs = Array.isArray(b?.predicted_specs)
+    ? JSON.parse(JSON.stringify(b.predicted_specs))
+    : [];
+  const code = b?.blend_code ? `${b.blend_code} · ` : '';
+  return {
+    source_kind: 'BLEND',
+    source_blend_id: b?.id ?? null,
+    label: `${code}${b?.name || 'Saved Blend'}`.slice(0, 80),
+    volume_bbl: vol,
+    input_qty: vol,
+    input_unit: 'BBL',
+    max_bbl: null,
+    is_fixed: false,
+    cost_per_bbl: avgCost != null && Number.isFinite(Number(avgCost)) ? Number(Number(avgCost).toFixed(2)) : null,
+    specs,
+  };
+}
+
+export function openCarrierPickerModal({ ctx, blends = [], excludeBlendId = null, initialTab = 'units', onAddStream } = {}) {
+  let tab = ['units', 'moves', 'avg', 'blends'].includes(initialTab) ? initialTab : 'units';
   let q = '';
   let typeFilter = '';
+  let includeArchived = false;
 
   const listHost = h('div', { class: 'chy-picker-list' });
   const searchInp = h('input', {
     type: 'search',
-    placeholder: 'Filter by cargo / parcel name, counterparty, grade, move code…',
+    placeholder: tab === 'blends'
+      ? 'Filter saved blends by code, name, grade, receiving tank or component…'
+      : 'Filter by cargo / parcel name, counterparty, grade, move code…',
     style: { flex: '1 1 240px' },
     oninput: (e) => { q = e.target.value.toLowerCase(); drawList(); },
   });
@@ -27,23 +53,85 @@ export function openCarrierPickerModal({ ctx, onAddStream } = {}) {
     ['TRUCK', 'Truck Parcels'],
     ['TRANSFER', 'Tank Transfers'],
   ], '', { blank: true, blankLabel: 'All cargo / parcel types' }));
+  const archLbl = h('label', { class: 'small muted', style: { display: 'none', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' } },
+    h('input', {
+      type: 'checkbox',
+      onchange: (e) => { includeArchived = e.target.checked; drawList(); },
+    }),
+    'Show archived');
+
+  const usableBlends = (blends || []).filter((b) => b && b.id !== excludeBlendId);
+  const activeBlendCount = usableBlends.filter((b) => b.status !== 'archived').length;
 
   const tabBar = h('div', { class: 'chy-picker-tabs' });
   let closeModalFn = null;
 
+  function syncToolbar() {
+    const isBlends = tab === 'blends';
+    const isAvg = tab === 'avg';
+    typeSel.style.display = isBlends || isAvg ? 'none' : '';
+    archLbl.style.display = isBlends ? 'inline-flex' : 'none';
+    searchInp.placeholder = isBlends
+      ? 'Filter saved blends by code, name, grade, receiving tank or component…'
+      : 'Filter by cargo / parcel name, counterparty, grade, move code…';
+  }
+
   function drawTabs() {
     setChildren(tabBar,
-      [['units', `Cargo / Parcel COA Objects (${ctx?.delivery_units?.length || 0})`],
+      [['blends', `Saved Blends (${activeBlendCount})`],
+       ['units', `Cargo / Parcel COA Objects (${ctx?.delivery_units?.length || 0})`],
        ['moves', `Scheduled Cargo / Parcel Moves (${ctx?.ununitized_movements?.length || 0})`],
        ['avg', `Counterparty Quality Avgs (${ctx?.counterparty_composites?.length || 0})`]].map(([k, lbl]) =>
         h('button', {
           class: `toggle-pill ${tab === k ? 'on' : ''}`,
-          onclick: () => { tab = k; drawTabs(); drawList(); },
+          onclick: () => { tab = k; syncToolbar(); drawTabs(); drawList(); },
         }, lbl)));
   }
 
   function drawList() {
-    if (tab === 'units') {
+    if (tab === 'blends') {
+      const items = usableBlends.filter((b) => {
+        if (!includeArchived && b.status === 'archived') return false;
+        if (q) {
+          const hay = `${b.blend_code || ''} ${b.name || ''} ${b.target_grade || ''} ${b.status || ''} ${b.receiving_tank_id || ''} ${(b.components || []).map((c) => c.label).join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      setChildren(listHost, items.length ? items.map((b) => {
+        const hl = b.headline || {};
+        const cost = b.economics?.avg_cost_per_bbl;
+        const compSummary = (b.components || []).slice(0, 4)
+          .map((c) => `${c.label}${c.vol_pct != null ? ` ${Math.round(c.vol_pct)}%` : ''}`)
+          .join(' · ');
+        const volStr = b.status === 'template' ? '100% Template (25k default)' : `${fmtNum(b.total_bbl)} bbl`;
+        return h('div', { class: 'chy-picker-item' },
+          h('div', {},
+            h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('span', { class: 'chy-src-badge chy-src-BLEND' }, 'BLEND'),
+              b.blend_code ? h('span', { class: 'chy-code-pill' }, b.blend_code) : null,
+              h('b', {}, b.name),
+              h('span', { class: 'pill' }, b.status === 'template' ? '% template' : b.status),
+              b.target_grade ? h('span', { class: `grade-tag grade-${b.target_grade}` }, b.target_grade) : null,
+              h('span', { class: 'small muted' }, fmtDate(b.target_date, true))),
+            h('div', { class: 'small muted' },
+              `${volStr} · API ${hl.api != null ? Number(hl.api).toFixed(2) : '—'} · Visc ${hl.visc50 != null ? Number(hl.visc50).toFixed(1) : '—'} cSt · S ${hl.sulfur != null ? Number(hl.sulfur).toFixed(3) : '—'}%${hl.alsi != null ? ` · Al+Si ${Math.round(hl.alsi)}` : ''}${cost != null ? ` · $${Number(cost).toFixed(2)}/bbl` : ''}`),
+            compSummary
+              ? h('div', { class: 'small muted', style: { opacity: '0.8' } }, `Recipe: ${compSummary}${(b.components || []).length > 4 ? ' …' : ''}`)
+              : null),
+          h('button', {
+            class: 'btn xs primary',
+            onclick: () => {
+              onAddStream?.(savedBlendToStreamComponent(b));
+              toast(`Added saved blend ${b.blend_code || b.name} as an input stream`);
+              closeModalFn?.();
+            },
+          }, '+ Use as Input'));
+      }) : h('div', { class: 'empty small' },
+        excludeBlendId && (blends || []).length <= 1
+          ? 'No other saved blends yet. Save a blend first to reuse it as an input stream.'
+          : 'No saved blends match your filter.'));
+    } else if (tab === 'units') {
       const items = (ctx?.delivery_units || []).filter((u) => {
         if (typeFilter && u.unit_type !== typeFilter) return false;
         if (q && !`${u.name} ${u.counterparty || ''} ${u.grade || ''} ${u.move_code || ''}`.toLowerCase().includes(q)) return false;
@@ -139,14 +227,17 @@ export function openCarrierPickerModal({ ctx, onAddStream } = {}) {
     }
   }
 
+  syncToolbar();
   drawTabs();
   drawList();
   closeModalFn = openModal({
-    title: 'Pull Cargo / Parcel COA, Scheduled Move or Counterparty Stream',
+    title: tab === 'blends'
+      ? 'Pull Saved Blend as Input Stream'
+      : 'Pull Saved Blend, Cargo / Parcel COA, Scheduled Move or Counterparty Stream',
     wide: true,
     body: h('div', {},
       tabBar,
-      h('div', { style: { display: 'flex', gap: '6px', marginBottom: '8px' } }, searchInp, typeSel),
+      h('div', { style: { display: 'flex', gap: '6px', marginBottom: '8px', alignItems: 'center' } }, searchInp, typeSel, archLbl),
       listHost),
     actions: [{ label: 'Close' }],
   });

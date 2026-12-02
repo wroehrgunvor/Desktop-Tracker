@@ -51,12 +51,18 @@ def folder_for(movement: dict | None) -> str:
     return f"Documents/{month}/{sanitize(key)}"
 
 
+def folder_for_month_end(month: str) -> str:
+    return f"Documents/{sanitize(month)}/Month-End"
+
+
 def guess_doc_type(filename: str) -> str:
     n = filename.upper()
     rules = [
         # Inspectors reply on the nomination's own subject ("**FINAL REPORT** T4 Nom KME-...",
         # "003-26-00276 UPDATE: Barge Load Nomination"), so their rules sit ahead of the nomination rule.
         (r"\bFINAL[ _-]*(INSPECTION[ _-]*)?REP(O?R)?T\b", FINAL_REPORT),  # also "FINAL REPRT", as one PDF is named
+        (r"\bMONTH[ _-]*END\b|\bEOM\b|\bEND(ING)?[ _-]*GAUGE", "Month-End Gauge"),
+        (r"\bRECON(CIL(IATION)?)?\b|\bINVENTORY[ _-]*(REPORT|STAT(EMENT)?)\b", "Reconciliation"),
         (r"\bCOQ\b|CERT(IFICATE)?[ _-]*OF[ _-]*QUAL", "COQ"),
         (r"\bCOA\b|CERT(IFICATE)?[ _-]*OF[ _-]*ANAL", "COA"),
         (r"\bB/?L\b|\bBOL\b|BILL[ _-]*OF[ _-]*LADING", "BOL"),

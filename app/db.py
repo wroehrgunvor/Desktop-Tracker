@@ -42,7 +42,9 @@ log = logging.getLogger("tracker.db")
 #     models full stripping below min_circ down to the true critical heel).
 # 17: BOSTCO piping corridors, sub-day operational milestones, structured movement_delays across all locations,
 #     Prepaid 1x Shell Throughput / lease metadata on tanks, and idempotent Kinder Morgan Line Segment CSV events.
-SCHEMA_VERSION = 17
+# 18: blend_components.source_blend_id + 'BLEND' source_kind so saved blends can be used as inputs into new blends
+#     with live upstream drift detection & sync.
+SCHEMA_VERSION = 18
 _active_path: Path | None = None
 
 
@@ -292,6 +294,7 @@ CREATE TABLE IF NOT EXISTS blend_components (
     source_kind TEXT NOT NULL DEFAULT 'TANK' CHECK (source_kind IN {_in(BLEND_SOURCE_KINDS)}),
     tank_id TEXT REFERENCES tanks(id) ON DELETE SET NULL,
     delivery_unit_id INTEGER REFERENCES delivery_units(id) ON DELETE SET NULL,
+    source_blend_id INTEGER REFERENCES blends(id) ON DELETE SET NULL,
     coa_id INTEGER,
     label TEXT NOT NULL,
     volume_bbl REAL NOT NULL DEFAULT 0,
@@ -371,6 +374,25 @@ CREATE TABLE IF NOT EXISTS bostco_import_batches (
     imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
     imported_by TEXT
 );
+
+-- Month-end reconciliation state and notes (one row per YYYY-MM once touched).
+CREATE TABLE IF NOT EXISTS month_ends (
+    month TEXT PRIMARY KEY,
+    reconciled INTEGER NOT NULL DEFAULT 0,
+    reconciled_at TEXT,
+    notes TEXT,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+    updated_by TEXT
+);
+
+-- Documents filed for a month's end-of-month reconciliation (BOSTCO ending gauges report, inventory statement, etc.).
+-- document_id is documents.id (kept in step by the API when documents are deleted or moved, like coas).
+CREATE TABLE IF NOT EXISTS month_end_docs (
+    month TEXT NOT NULL,
+    document_id INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY (month, document_id)
+);
+CREATE INDEX IF NOT EXISTS ix_month_end_docs_month ON month_end_docs (month);
 """
 
 
@@ -484,6 +506,11 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("tank_critical_heel")
     if (tank_cols and not set(TANK_V17_COLUMNS) <= tank_cols) or not set(MOVEMENT_V17_COLUMNS) <= columns:
         steps.append("bostco_delays_v17")
+    bc_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'blend_components'").fetchone()
+    if bc_row:
+        bc_cols = {r[1] for r in conn.execute("PRAGMA table_info(blend_components)")}
+        if "'BLEND'" not in bc_row[0] or "source_blend_id" not in bc_cols:
+            steps.append("blend_source_kind_v18")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -573,7 +600,7 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     # Rebuilding a table that other tables point at needs foreign keys off, and SQLite only lets that be
     # changed between transactions. They go back on whether the upgrade commits or not.
     foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
-    if "open_lists" in steps or "unit_types" in steps:
+    if "open_lists" in steps or "unit_types" in steps or "blend_source_kind_v18" in steps:
         conn.execute("PRAGMA foreign_keys = OFF")
     try:
         _run_upgrade(conn, steps)
@@ -616,6 +643,9 @@ def _run_upgrade(conn, steps: list[str]) -> None:
                 _rebuild(conn, table)
         if "unit_types" in steps:
             _rebuild(conn, "delivery_units")
+        if "blend_source_kind_v18" in steps:
+            _rebuild(conn, "blend_components")
+            conn.execute("CREATE INDEX IF NOT EXISTS ix_blend_components_source_blend ON blend_components (source_blend_id)")
         if "tank_critical_heel" in steps:
             tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
             if "critical_heel" not in tank_cols:
@@ -679,6 +709,7 @@ def init_db(conn: sqlite3.Connection, safety_copy: bool = True) -> None:
     conn.executescript(SCHEMA)
     if existing:
         upgrade(conn, safety_copy=safety_copy)
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_blend_components_source_blend ON blend_components (source_blend_id)")
     with conn:
         for order, (tid, grade, gross, net, circ, r_in, r_out, r_strip) in enumerate(TANK_SEED):
             crit = default_critical_heel(gross, circ)

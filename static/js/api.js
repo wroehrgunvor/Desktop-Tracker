@@ -46,11 +46,12 @@ export const post = (p, body) => api(p, { method: 'POST', body: body ?? {} });
 export const put = (p, body) => api(p, { method: 'PUT', body });
 export const del = (p) => api(p, { method: 'DELETE' });
 
-export function upload(files, { movementId = null, docType = null } = {}) {
+export function upload(files, { movementId = null, docType = null, monthEnd = null } = {}) {
   const form = new FormData();
   for (const f of files) form.append('files', f, f.name);
   if (movementId) form.append('movement_id', movementId);
   if (docType) form.append('doc_type', docType);
+  if (monthEnd) form.append('month_end', monthEnd);
   return api('/documents/upload', { method: 'POST', form });
 }
 

@@ -4,6 +4,7 @@ import { state, on, refreshBoard } from './state.js';
 import { h, fmtDate, fmtDateTime, fmtDay, daysBetween, options, toast } from './util.js';
 import { confirmDialog } from './modals.js';
 import { openDoc } from './drawer.js';
+import { fmtMonthShort } from './monthend.js';
 import { readDocument, canRead } from './intake.js';
 import { typeChip } from './colorkey.js';
 
@@ -143,6 +144,11 @@ function movementOptions() {
   return ms.map((m) => [m.id, `${m.move_code} · ${fmtDate(m.move_date)} · ${(m.description || '').split('\n')[0].slice(0, 50)}`]);
 }
 
+function monthEndOptions() {
+  const mes = Object.keys(state.board?.month_ends || {}).sort().reverse();
+  return mes.map((ym) => [`me:${ym}`, `Month End · ${fmtMonthShort(ym)} (${state.board.month_ends[ym].end_date})`]);
+}
+
 function renderDocs() {
   const docs = data.docs;
   const hasDocs = docs.length > 0;
@@ -150,8 +156,21 @@ function renderDocs() {
   els.layout.classList.toggle('single', !hasDocs);
   if (!hasDocs) return;
   const movOpts = movementOptions();
+  const meOpts = monthEndOptions();
   const list = docs.map((d) => {
     const match = matches?.find((m) => m.document_id === d.id);
+    const linkSelect = h('select', {
+      style: { flex: 1, width: 'auto' },
+      onchange: async (e) => {
+        const v = e.target.value;
+        if (!v) return;
+        if (v.startsWith('me:')) await assignMonthEnd(d.id, v.slice(3));
+        else await assign(d.id, Number(v));
+      },
+    },
+      h('option', { value: '' }, 'choose movement or month end…'),
+      meOpts.length ? h('optgroup', { label: 'Month-End Reconciliation' }, options(meOpts, '')) : null,
+      movOpts.length ? h('optgroup', { label: 'Movements' }, options(movOpts, '')) : null);
     return h('div', { class: 'match-card' },
       h('div', { class: 'doc-row', style: { borderTop: 0 } },
         h('select', {
@@ -173,10 +192,7 @@ function renderDocs() {
         }, '×')),
       h('div', { class: 'doc-row', style: { borderTop: 0 } },
         h('span', { class: 'small muted' }, 'Link to'),
-        h('select', {
-          style: { flex: 1, width: 'auto' },
-          onchange: async (e) => { if (e.target.value) await assign(d.id, Number(e.target.value)); },
-        }, options(movOpts, '', { blank: true, blankLabel: 'choose movement…' }))),
+        linkSelect),
       match ? renderMatch(match) : null);
   });
   els.docs.replaceChildren(
@@ -206,6 +222,17 @@ async function assign(docId, movementId, docType) {
     await put(`/documents/${docId}`, body);
     if (matches) matches = matches.filter((m) => m.document_id !== docId);
     toast('Document linked');
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, { kind: 'error' });
+  }
+}
+
+async function assignMonthEnd(docId, ym) {
+  try {
+    await put(`/documents/${docId}`, { month_end: ym });
+    if (matches) matches = matches.filter((m) => m.document_id !== docId);
+    toast(`Filed under ${fmtMonthShort(ym)} Month End`);
     await refreshAll();
   } catch (err) {
     toast(err.message, { kind: 'error' });

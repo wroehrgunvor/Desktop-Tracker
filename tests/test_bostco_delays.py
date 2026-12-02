@@ -110,7 +110,7 @@ class BostcoDelaysIntegrationTest(unittest.TestCase):
         steps = db.pending_upgrades(conn)
         self.assertIn("bostco_delays_v17", steps)
         db.init_db(conn)
-        self.assertEqual(db.get_meta(conn, "schema_version"), "17")
+        self.assertEqual(db.get_meta(conn, "schema_version"), str(db.SCHEMA_VERSION))
         t200_3 = dict(conn.execute("SELECT * FROM tanks WHERE id = '200-3'").fetchone())
         t200_7 = dict(conn.execute("SELECT * FROM tanks WHERE id = '200-7'").fetchone())
         self.assertEqual(t200_3["nominal_shell_bbl"], 200000.0)

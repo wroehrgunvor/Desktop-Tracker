@@ -134,6 +134,149 @@ tr.day-row:not(.today) .day-add { opacity: 0; }
 tr.day-row:hover .day-add, .day-add:focus-visible { opacity: 1; }
 table.grid.sheet .eod-label { font-weight: 500; color: #7a8594; font-size: 11px; }
 
+/* ---------- month-end BOSTCO gauge & reconciliation row ---------- */
+table.grid.sheet tbody tr.month-end-row { cursor: pointer; }
+table.grid.sheet tbody tr.month-end-row td {
+  background: #e6eefb;
+  border-top: 2px solid #7aa2dc;
+  border-bottom: 2px solid #96b5e3;
+  height: 28px;
+  padding: 0 6px;
+  vertical-align: middle;
+}
+table.grid.sheet tbody tr.month-end-row.is-reconciled td {
+  background: #e6f4ec;
+  border-top-color: #6ab084;
+  border-bottom-color: #8cc4a0;
+}
+table.grid.sheet tbody tr.month-end-row.future:not(.has-gauges) td {
+  background: #eff3f9;
+  border-top: 1px dashed #9fb2cc;
+  border-bottom: 2px solid #c5d1e2;
+}
+table.grid.sheet tbody tr.month-end-row:hover td { background: #dce8fb; }
+table.grid.sheet tbody tr.month-end-row.is-reconciled:hover td { background: #daf0e3; }
+table.grid.sheet tbody tr.month-end-row.me-drop-over td {
+  background: #dbeafe !important;
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+table.grid.sheet tbody tr.month-end-row td.me-rowhead {
+  padding: 0;
+  background: #d5e3f7;
+  border-right: 1px solid #96b5e3;
+}
+table.grid.sheet tbody tr.month-end-row.is-reconciled td.me-rowhead {
+  background: #ccead8;
+  border-right-color: #8cc4a0;
+}
+table.grid.sheet tbody tr.month-end-row td.me-rowhead button {
+  display: block; width: 100%; height: 27px; border: 0; background: none; cursor: pointer;
+  color: #1e3a6e; font-size: 17px; font-weight: 700; line-height: 1; padding: 0 0 2px;
+}
+table.grid.sheet tbody tr.month-end-row td.me-rowhead button:hover { background: rgba(37, 99, 235, .14); color: var(--accent); }
+
+table.grid.sheet tbody tr.month-end-row td.me-cell { border-right: 1px solid rgba(122, 162, 220, .35); }
+table.grid.sheet tbody tr.month-end-row td.me-cell .c {
+  height: 27px; line-height: 27px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+table.grid.sheet tbody tr.month-end-row td.me-date {
+  font-weight: 700; font-variant-numeric: tabular-nums; color: #1d3557;
+}
+table.grid.sheet tbody tr.month-end-row td.me-type {
+  background: #2b4c7e; color: #fff; font-weight: 700; font-size: 11.5px; letter-spacing: .01em;
+}
+table.grid.sheet tbody tr.month-end-row.is-reconciled td.me-type { background: #1e6b43; }
+table.grid.sheet tbody tr.month-end-row.future:not(.has-gauges) td.me-type { background: #64748b; }
+table.grid.sheet tbody tr.month-end-row:hover td.me-type { filter: brightness(1.06); }
+
+table.grid.sheet tbody tr.month-end-row td.me-loc {
+  background: #e9e3f9; color: #4c2a9b; font-weight: 700; font-size: 12px;
+}
+
+.me-pill {
+  display: inline-flex; align-items: center; justify-content: center; width: 100%;
+  height: 19px; margin-top: 4px; padding: 0 6px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; line-height: 1;
+}
+.me-pill.me-st-reconciled { background: #16a34a; color: #fff; }
+.me-pill.me-st-gauged { background: #2563eb; color: #fff; }
+.me-pill.me-st-open { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; }
+.me-pill.me-st-proj { background: #e2e8f0; color: #475569; }
+
+.me-label-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.me-title { font-weight: 700; color: #162a47; flex: none; }
+.me-sub { font-size: 11.5px; color: #445a78; flex: none; }
+.me-var-tag {
+  flex: none; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 700;
+  font-variant-numeric: tabular-nums; line-height: 17px;
+}
+.me-var-tag.pos { background: #dcfce7; color: #166534; }
+.me-var-tag.neg { background: #fee2e2; color: #991b1b; }
+.me-var-tag.even { background: #e2e8f0; color: #334155; }
+.me-note-snip {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-size: 11.5px; color: #475569; font-style: italic;
+}
+
+.me-pw-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.me-doc-summary {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-size: 12px; font-weight: 600; color: #1e3a5f;
+}
+.me-doc-types { font-weight: 400; color: #4b5e78; }
+.me-doc-empty {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-size: 11.5px; color: #64748b; font-style: italic;
+}
+.me-open-btn {
+  flex: none; border: 1px solid #8eaed9; background: rgba(255, 255, 255, .75); color: #1d4ed8;
+  border-radius: 4px; font-size: 11px; font-weight: 600; line-height: 17px; padding: 0 6px;
+  cursor: pointer; white-space: nowrap;
+}
+.me-open-btn:hover { background: #fff; border-color: var(--accent); }
+
+table.grid.sheet tbody tr.month-end-row td.me-tank {
+  position: relative; cursor: cell; padding: 0 6px 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+table.grid.sheet tbody tr.month-end-row td.me-tank .c { height: 27px; line-height: 27px; }
+table.grid.sheet tbody tr.month-end-row td.me-tank.me-gauged {
+  font-weight: 700; color: #0f294d; background: #d6e4fa;
+}
+table.grid.sheet tbody tr.month-end-row.is-reconciled td.me-tank.me-gauged {
+  background: #d2eddd; color: #114429;
+}
+table.grid.sheet tbody tr.month-end-row td.me-tank.me-unentered {
+  color: #6b7c93; font-style: italic; font-weight: 500;
+}
+table.grid.sheet tbody tr.month-end-row td.me-tank:hover {
+  outline: 1.5px solid var(--accent); outline-offset: -1.5px;
+}
+table.grid.sheet tbody tr.month-end-row td.me-tank.danger { background: #f9cfd0 !important; color: #8c1016 !important; font-weight: 700; }
+table.grid.sheet tbody tr.month-end-row td.me-tank.warning { background: #ffe2a8 !important; color: #6e3d00 !important; font-weight: 700; }
+
+table.grid.sheet tbody tr.month-end-row td.me-flags .status.me-ok {
+  background: #dcfce7; color: #166534; border-color: #86efac;
+}
+table.grid.sheet tbody tr.month-end-row td.me-flags .docs { font-size: 12px; color: #334155; font-weight: 600; }
+
+/* Month-End Reconciliation Drawer helpers */
+.me-drawer-head .btn.me-rec-done {
+  background: #dcfce7; border-color: #86efac; color: #166534; font-weight: 700;
+}
+.me-drawer-head .btn.me-rec-done:hover { background: #bbf7d0; }
+.me-gauge-table tfoot tr.me-gauge-total td {
+  border-top: 2px solid #cbd5e1; background: #f8fafc; font-weight: 700; padding-top: 6px; padding-bottom: 6px;
+}
+.me-gauge-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.me-attach-waiting {
+  display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 8px;
+  background: #f8fafc; border: 1px solid var(--line); border-radius: 6px;
+}
+.me-attach-waiting select { flex: 1; min-width: 0; }
+
 /* ---------- the line under the grid ---------- */
 .cellbar {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px; min-height: 31px; padding: 3px 10px;

@@ -67,6 +67,8 @@ class Dataset:
     dock_rate_obs: list[dict] = field(default_factory=list)  # finished dock-log visits (dock, kind, direction, bbls, hours)
     platts_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for Platts SELL moves
     bostco_checks: dict[int, dict] = field(default_factory=dict)  # populated during analyze() for terminal/TSA execution checks
+    month_ends: dict[str, dict] = field(default_factory=dict)  # month-end reconciliation state, by YYYY-MM
+    month_end_docs: dict[str, list[dict]] = field(default_factory=dict)  # month-end reconciliation documents, by YYYY-MM
     tank_by_id: dict[str, dict] = field(init=False)
 
     def __post_init__(self):
@@ -114,9 +116,23 @@ def load(conn) -> Dataset:
             tank_coas_by_tank[tid].append(entry)
             if tid not in tank_coas:
                 tank_coas[tid] = entry
+    try:
+        me_rows = rows("SELECT * FROM month_ends")
+    except sqlite3.OperationalError:
+        me_rows = []
+    month_ends = {r["month"]: r for r in me_rows}
+    try:
+        me_doc_links = rows("SELECT month, document_id FROM month_end_docs")
+    except sqlite3.OperationalError:
+        me_doc_links = []
+    doc_to_me_month = {r["document_id"]: r["month"] for r in me_doc_links}
+    month_end_docs: dict[str, list[dict]] = defaultdict(list)
+
     for d in rows("SELECT * FROM documents ORDER BY added_at, id"):
         if d["movement_id"] is not None:
             docs[d["movement_id"]].append(d)
+        elif d["id"] in doc_to_me_month:
+            month_end_docs[doc_to_me_month[d["id"]]].append(d)
         elif d["id"] not in filed_coas:
             unassigned.append(d)
     movements = {
@@ -154,6 +170,8 @@ def load(conn) -> Dataset:
         tank_coas_by_tank=dict(tank_coas_by_tank),
         coas=coa_rows,
         delays_by_move=dict(delays_by_move),
+        month_ends=month_ends,
+        month_end_docs=dict(month_end_docs),
         tanks=[{**r, "critical_heel": tank_critical_heel(r)} for r in rows("SELECT * FROM tanks ORDER BY sort_order")],
         movements=movements,
         deals=deals,
@@ -266,7 +284,115 @@ def horizon(ds: Dataset, today: date, extra_days=LOOKAHEAD_DAYS) -> date:
         d = parse_date(m["move_date"])
         if d and d > last:
             last = d
+    for g in ds.gauges:
+        d = parse_date(g["gauge_date"])
+        if d and d > last:
+            last = d
     return max(last, today) + timedelta(days=extra_days)
+
+
+def month_last_day(ym: str) -> date:
+    """Last calendar day of a YYYY-MM month (handles 28/29/30/31-day months)."""
+    s = str(ym or "").strip()
+    if len(s) != 7 or s[4] != "-":
+        raise ValueError(f"Invalid month {ym!r} (expected YYYY-MM)")
+    y, m = int(s[:4]), int(s[5:7])
+    if m < 1 or m > 12:
+        raise ValueError(f"Invalid month {ym!r}")
+    if m == 12:
+        return date(y, 12, 31)
+    return date(y, m + 1, 1) - timedelta(days=1)
+
+
+def month_end_summary(ds: Dataset, proj: Projection, ym: str) -> dict:
+    """BOSTCO ending gauges, book comparison, reconciliation status and paperwork for one YYYY-MM month."""
+    end_day = month_last_day(ym)
+    end_iso = end_day.isoformat()
+    me = ds.month_ends.get(ym) or {}
+    docs = ds.month_end_docs.get(ym, [])
+    day_gauges = {g["tank_id"]: g for g in ds.gauges if g["gauge_date"] == end_iso}
+    has_moves_on_or_before = any(
+        (md := parse_date(m["move_date"])) is not None and md <= end_day and bool(ds.legs.get(m["id"]))
+        for m in ds.movements.values()
+    )
+    has_prior_history = end_day > proj.start or has_moves_on_or_before
+
+    tanks_map: dict[str, dict] = {}
+    tanks_list: list[dict] = []
+    lsfo_bbl = 0.0
+    hsfo_bbl = 0.0
+    variances: list[float] = []
+    gauged_count = 0
+
+    for t in ds.tanks:
+        tid = t["id"]
+        g = day_gauges.get(tid)
+        if g is not None:
+            gauged_count += 1
+            gauged_bbl = float(g["gauged_bbl"])
+            prior = proj.prior_book.get((end_day, tid)) if has_prior_history else None
+            book_bbl = float(prior) if prior is not None else None
+            variance_bbl = round(gauged_bbl - book_bbl, 2) if book_bbl is not None else None
+            if variance_bbl is not None:
+                variances.append(variance_bbl)
+            eff = gauged_bbl
+        else:
+            gauged_bbl = None
+            book_bbl = float(proj.balance(end_day, tid))
+            variance_bbl = None
+            eff = book_bbl
+
+        if t["grade"] == "HSFO":
+            hsfo_bbl += eff
+        else:
+            lsfo_bbl += eff
+
+        entry = {
+            "tank_id": tid,
+            "grade": t["grade"],
+            "gross_safe_fill": t["gross_safe_fill"],
+            "min_circ": t["min_circ"],
+            "gauged_bbl": gauged_bbl,
+            "gauge_id": g["id"] if g else None,
+            "gauge_notes": g.get("notes") if g else None,
+            "book_bbl": book_bbl,
+            "effective_bbl": eff,
+            "variance_bbl": variance_bbl,
+            "state": limit_state(t, eff),
+        }
+        tanks_map[tid] = entry
+        tanks_list.append(entry)
+
+    return {
+        "month": ym,
+        "end_date": end_iso,
+        "reconciled": bool(me.get("reconciled")),
+        "reconciled_at": me.get("reconciled_at"),
+        "notes": me.get("notes"),
+        "updated_at": me.get("updated_at"),
+        "updated_by": me.get("updated_by"),
+        "tanks": tanks_map,
+        "tanks_list": tanks_list,
+        "gauged_count": gauged_count,
+        "total_tanks": len(ds.tanks),
+        "has_gauges": gauged_count > 0,
+        "lsfo_bbl": round(lsfo_bbl, 2),
+        "hsfo_bbl": round(hsfo_bbl, 2),
+        "net_variance_bbl": round(sum(variances), 2) if variances else None,
+        "doc_count": len(docs),
+        "doc_types": sorted({d["doc_type"] for d in docs}),
+        "documents": [
+            {
+                "id": d["id"],
+                "doc_type": d["doc_type"],
+                "filename": d["filename"],
+                "rel_path": d["rel_path"],
+                "added_at": d["added_at"],
+                "notes": d.get("notes"),
+            }
+            for d in docs
+        ],
+    }
 
 
 def tank_critical_heel(tank: dict) -> float:

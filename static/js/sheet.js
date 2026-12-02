@@ -1,20 +1,23 @@
 // The schedule drawn as a sheet: one line per movement, one cell per field, tank volumes in the tank columns
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
-import { post } from './api.js';
+import { post, upload } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade } from './util.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade, parseNumber } from './util.js';
 import { slug, openFields, typeClass, isAdded, incotermTip } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel, pushUndo } from './cells.js';
 import { wireReorder } from './reorder.js';
+import { fmtMonthShort, reloadMonthEndIfOpen } from './monthend.js';
+import { summarizeUpload } from './drawer.js';
 
 let host = null;   // the scrolling area holding the table
 let bar = null;    // the line under it describing the cell the cursor is on
-let hooks = null;  // { open(id), close(), add(date) } from board.js
+let hooks = null;  // { open(id), close(), add(date), openMonthEnd(ym) } from board.js
 let cols = [];
 let rowIds = [];
 let last = null;
 let pending = false;
 let dragging = false; // a deal leg is being dragged: the table is not redrawn under it
+let meEditing = false; // a BOSTCO month-end gauge cell is being edited inline
 const LEFT_COLS = 11; // everything before the tank columns
 
 function buildCols() {
@@ -318,6 +321,10 @@ function dayRow(date, count, touched) {
   const rel = relDay(date, today);
   const bal = state.board.eod?.[date];
   const tanks = state.meta.tanks;
+  const me = state.board.month_ends?.[date.slice(0, 7)];
+  // When a month's last calendar day has BOSTCO ending gauges entered, show the pre-gauge book balance
+  // on this day's heading row so the Month End row immediately below clearly displays the physical gauges.
+  const showBookBeforeGauge = !!(me && me.end_date === date && me.has_gauges && me.tanks_list?.some((x) => x.book_bbl != null));
   return h('tr', { class: `day-row ${date === today ? 'today' : date < today ? 'past' : 'future'}`, dataset: { date } },
     h('td', { colspan: LEFT_COLS },
       h('div', { class: 'day-head' },
@@ -328,28 +335,318 @@ function dayRow(date, count, touched) {
           onclick: (e) => { e.currentTarget.blur(); hooks.add(date); },
         }, '+ Add row'),
         !count ? h('span', { class: 'day-count' }, 'No movements') : null,
-        bal ? h('span', { class: 'eod-label' }, date > today ? 'Closing balance · projected' : 'Closing balance') : null)),
+        bal ? h('span', { class: 'eod-label' },
+          showBookBeforeGauge ? 'Book closing · pre-gauge' : (date > today ? 'Closing balance · projected' : 'Closing balance')) : null)),
     tanks.map((t, i) => {
       const b = bal?.[t.id];
+      const meTank = showBookBeforeGauge ? me.tanks?.[t.id] : null;
+      const val = (showBookBeforeGauge && meTank?.book_bbl != null) ? meTank.book_bbl : b?.bbl;
+      const st = showBookBeforeGauge && meTank?.book_bbl != null
+        ? (val > t.gross_safe_fill + 1e-6 ? 'danger' : val < t.min_circ - 1e-6 ? 'warning' : '')
+        : (b?.state || '');
       return h('td', {
         // balances that moved that day stand out
-        class: `num tank eod ${tankEdge(i, tanks.length)} ${b?.state || ''} ${touched?.has(t.id) ? 'changed' : ''}`,
-        title: b ? `${t.id} end of ${fmtDay(date)}: ${fmtNum(b.bbl, 2)} bbl` +
-          (b.state === 'danger' ? `\n${fmtNum(b.bbl - t.gross_safe_fill)} over gross safe fill ${fmtNum(t.gross_safe_fill)}`
-            : b.state === 'warning' ? `\n${fmtNum(t.min_circ - b.bbl)} under min circulation ${fmtNum(t.min_circ)}`
-            : `\nRoom to safe fill: ${fmtNum(t.gross_safe_fill - b.bbl)}`) : null,
-      }, b ? fmtNum(b.bbl) : '');
+        class: `num tank eod ${tankEdge(i, tanks.length)} ${st} ${touched?.has(t.id) ? 'changed' : ''}`,
+        title: val != null ? `${t.id} ${showBookBeforeGauge ? 'book balance before gauge on' : 'end of'} ${fmtDay(date)}: ${fmtNum(val, 2)} bbl` +
+          (st === 'danger' ? `\n${fmtNum(val - t.gross_safe_fill)} over gross safe fill ${fmtNum(t.gross_safe_fill)}`
+            : st === 'warning' ? `\n${fmtNum(t.min_circ - val)} under min circulation ${fmtNum(t.min_circ)}`
+            : `\nRoom to safe fill: ${fmtNum(t.gross_safe_fill - val)}`) : null,
+      }, val != null ? fmtNum(val) : '');
     }),
     h('td', {}));
 }
 
+// ---------------------------------------------------------------- month-end row
+
+function lastDayOfMonth(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m, 0);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function monthEndFallback(ym) {
+  const tanks = state.meta.tanks;
+  return {
+    month: ym,
+    end_date: lastDayOfMonth(ym),
+    reconciled: false,
+    notes: null,
+    tanks: {},
+    tanks_list: [],
+    gauged_count: 0,
+    total_tanks: tanks.length,
+    has_gauges: false,
+    net_variance_bbl: null,
+    doc_count: 0,
+    doc_types: [],
+    documents: [],
+  };
+}
+
+function editMonthEndTank(td, ym, tankId) {
+  if (meEditing || isEditing()) return;
+  const me = state.board.month_ends?.[ym] || monthEndFallback(ym);
+  const info = me.tanks?.[tankId];
+  const oldVal = info?.gauged_bbl ?? null;
+  const input = h('input', {
+    type: 'text',
+    class: 'cell-editor num',
+    placeholder: info?.book_bbl != null ? fmtNum(info.book_bbl, 2) : 'bbl',
+    value: oldVal != null ? String(oldVal) : '',
+  });
+  td.classList.add('cell-editing');
+  td.append(input);
+  meEditing = true;
+  let closed = false;
+  let busy = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    input.remove();
+    td.classList.remove('cell-editing');
+    meEditing = false;
+    if (pending) renderSheet(last);
+  };
+
+  const openSiblingTank = (step) => {
+    const tanks = state.meta.tanks.map((t) => t.id);
+    const nextTank = tanks[tanks.indexOf(tankId) + step];
+    if (!nextTank) return;
+    const nextTd = host.querySelector(`tr.month-end-row[data-month="${ym}"] td.me-tank[data-tank="${CSS.escape(nextTank)}"]`);
+    if (nextTd) editMonthEndTank(nextTd, ym, nextTank);
+  };
+
+  const finish = async (save, tabStep = 0, fromBlur = false) => {
+    if (closed || busy) return;
+    if (save) {
+      const parsed = parseNumber(input.value);
+      if (Number.isNaN(parsed)) {
+        toast(`"${input.value}" is not a number — enter barrels, e.g. 26388.12 or 26.4k`, { kind: 'error' });
+        if (!fromBlur && input.isConnected) { input.focus(); return; }
+        close();
+        return;
+      }
+      const changed = (parsed == null ? null : Number(parsed)) !== (oldVal == null ? null : Number(oldVal));
+      if (changed) {
+        busy = true;
+        try {
+          await post(`/month-ends/${ym}/gauges`, {
+            partial: true,
+            entries: [{ tank_id: tankId, gauged_bbl: parsed }],
+          });
+          pushUndo(`BOSTCO gauge ${tankId} (${fmtMonthShort(ym)})`, () =>
+            post(`/month-ends/${ym}/gauges`, {
+              partial: true,
+              entries: [{ tank_id: tankId, gauged_bbl: oldVal }],
+            }));
+          await refreshBoard();
+          await reloadMonthEndIfOpen(ym);
+          toast(parsed == null
+            ? `Cleared ${tankId} BOSTCO gauge for ${fmtMonthShort(ym)}`
+            : `Saved ${tankId} BOSTCO gauge: ${fmtNum(parsed, 2)} bbl`);
+        } catch (err) {
+          toast(err.message, { kind: 'error' });
+          busy = false;
+          if (!fromBlur && input.isConnected) { input.focus(); return; }
+          close();
+          return;
+        }
+        busy = false;
+      }
+    }
+    close();
+    if (tabStep) openSiblingTank(tabStep);
+  };
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      finish(false);
+    } else if (e.key === 'Tab') {
+      e.preventDefault(); e.stopPropagation();
+      finish(true, e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault(); e.stopPropagation();
+      finish(true);
+    }
+  });
+  input.addEventListener('blur', () => setTimeout(() => finish(true, 0, true), 0));
+  input.focus();
+  input.select();
+}
+
+function monthEndRow(ym) {
+  const me = state.board.month_ends?.[ym] || monthEndFallback(ym);
+  const today = state.board.today;
+  const tanks = state.meta.tanks;
+  const isPast = me.end_date <= today;
+  const openMe = () => hooks.openMonthEnd?.(ym);
+
+  const stageLabel = me.reconciled
+    ? 'Reconciled'
+    : me.has_gauges
+      ? (me.gauged_count === me.total_tanks ? 'Gauged' : `${me.gauged_count}/${me.total_tanks} gauged`)
+      : isPast ? 'Needs gauge' : 'Projected';
+  const stageCls = me.reconciled
+    ? 'me-st-reconciled'
+    : me.has_gauges
+      ? 'me-st-gauged'
+      : isPast ? 'me-st-open' : 'me-st-proj';
+
+  const noteSnippet = (me.notes || '').split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
+  const varPill = me.has_gauges && me.net_variance_bbl != null
+    ? h('span', {
+        class: `me-var-tag ${Math.abs(me.net_variance_bbl) < 0.5 ? 'even' : me.net_variance_bbl < 0 ? 'neg' : 'pos'}`,
+        title: `Net BOSTCO gain / loss vs book across gauged tanks: ${fmtSigned(me.net_variance_bbl, 2)} bbl`,
+      }, `Net ${fmtSigned(me.net_variance_bbl)}`)
+    : null;
+
+  const docSummary = me.doc_count
+    ? h('span', { class: 'me-doc-summary', title: me.documents.map((d) => `${d.doc_type}: ${d.filename}`).join('\n') },
+        `📎 ${me.doc_count} file${me.doc_count > 1 ? 's' : ''}`,
+        me.doc_types?.length ? h('span', { class: 'me-doc-types' }, ` · ${me.doc_types.join(', ')}`) : null)
+    : h('span', { class: 'me-doc-empty' }, 'Drop reconciliation paperwork or click to open');
+
+  const flagContent = [];
+  if (me.reconciled) {
+    flagContent.push(h('span', { class: 'status me-ok' }, '✓ Reconciled'));
+  } else if (isPast && !me.has_gauges) {
+    flagContent.push(h('span', { class: 'status warning' }, 'Enter gauges'));
+  } else if (isPast && !me.doc_count) {
+    flagContent.push(h('span', { class: 'status info' }, 'No docs'));
+  }
+  if (me.doc_count) {
+    flagContent.push(h('span', { class: 'docs' }, `📎${me.doc_count}`));
+  }
+
+  const tr = h('tr', {
+    class: `month-end-row ${me.reconciled ? 'is-reconciled' : ''} ${me.has_gauges ? 'has-gauges' : 'no-gauges'} ${isPast ? 'past' : 'future'}`,
+    dataset: { month: ym, date: me.end_date },
+  },
+    h('td', { class: 'me-rowhead' }, h('button', {
+      title: `Open ${fmtMonthShort(ym)} Month-End Reconciliation — BOSTCO ending gauges & paperwork`,
+      onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); openMe(); },
+    }, '›')),
+    h('td', { class: 'me-cell me-date', title: `Last calendar day of ${fmtMonthShort(ym)}: ${fmtDate(me.end_date, true)}`, onclick: openMe },
+      h('div', { class: 'c' }, fmtDate(me.end_date))),
+    h('td', { class: 'me-cell me-stage', onclick: openMe },
+      h('div', { class: 'c' }, h('span', { class: `pill me-pill ${stageCls}` }, me.reconciled ? '✓ Reconciled' : stageLabel))),
+    h('td', { class: 'me-cell me-type', onclick: openMe },
+      h('div', { class: 'c' }, 'Month End')),
+    h('td', {
+      class: 'me-cell me-label', colspan: 3,
+      title: [
+        `BOSTCO Month-End Gauges & Reconciliation — ${fmtMonthShort(ym)} (${fmtDate(me.end_date, true)})`,
+        me.has_gauges ? `${me.gauged_count}/${me.total_tanks} tanks gauged` : 'No BOSTCO ending gauges entered yet',
+        me.net_variance_bbl != null ? `Net gain / loss vs book: ${fmtSigned(me.net_variance_bbl, 2)} bbl` : null,
+        noteSnippet ? `Notes: ${noteSnippet}` : null,
+        'Click to open gauges & paperwork drawer',
+      ].filter(Boolean).join('\n'),
+      onclick: openMe,
+    },
+      h('div', { class: 'c me-label-wrap' },
+        h('span', { class: 'me-title' }, `${fmtMonthShort(ym)} Month End`),
+        h('span', { class: 'me-sub' }, 'BOSTCO ending gauges'),
+        varPill,
+        noteSnippet ? h('span', { class: 'me-note-snip' }, noteSnippet) : null)),
+    h('td', { class: 'me-cell fill loc-bostco me-loc', onclick: openMe },
+      h('div', { class: 'c' }, 'BOSTCO')),
+    h('td', { class: 'me-cell me-paperwork', colspan: 3, onclick: openMe },
+      h('div', { class: 'c me-pw-wrap' },
+        docSummary,
+        h('button', {
+          class: 'me-open-btn',
+          title: `Edit BOSTCO gauges & attach reconciliation paperwork for ${fmtMonthShort(ym)}`,
+          onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); openMe(); },
+        }, me.has_gauges ? 'Reconcile ›' : 'Enter gauges ›'))),
+    tanks.map((t, i) => {
+      const info = me.tanks?.[t.id];
+      const gauged = info?.gauged_bbl != null;
+      const val = gauged ? info.gauged_bbl : info?.book_bbl;
+      const st = info?.state || '';
+      const tipLines = [
+        `${t.id} · ${fmtMonthShort(ym)} Month End (${fmtDate(me.end_date, true)})`,
+        gauged
+          ? `BOSTCO ending gauge: ${fmtNum(info.gauged_bbl, 2)} bbl`
+          : 'No BOSTCO ending gauge entered yet',
+        info?.book_bbl != null
+          ? `${gauged ? 'Book before gauge' : 'Book / projected EOD'}: ${fmtNum(info.book_bbl, 2)} bbl`
+          : (gauged ? 'Opening baseline gauge' : null),
+        info?.variance_bbl != null ? `Gain / loss: ${fmtSigned(info.variance_bbl, 2)} bbl` : null,
+        info?.gauge_notes ? `Note: ${info.gauge_notes}` : null,
+        'Click to type BOSTCO ending gauge in place',
+      ].filter(Boolean);
+      const td = h('td', {
+        class: `num tank me-tank ${tankEdge(i, tanks.length)} ${gauged ? 'me-gauged' : 'me-unentered'} ${st}`,
+        dataset: { month: ym, tank: t.id },
+        title: tipLines.join('\n'),
+        onclick: (e) => {
+          e.stopPropagation();
+          editMonthEndTank(e.currentTarget, ym, t.id);
+        },
+      }, h('div', { class: 'c' }, val != null ? fmtNum(val) : '—'));
+      return td;
+    }),
+    h('td', {
+      class: 'me-cell me-flags',
+      title: [
+        me.reconciled ? 'Reconciled' : 'Not yet marked reconciled',
+        me.doc_count ? `Paperwork: ${me.documents.map((d) => d.filename).join(', ')}` : 'No reconciliation paperwork attached yet',
+      ].join('\n'),
+      onclick: openMe,
+    }, h('div', { class: 'c' }, flagContent)));
+
+  // Drag-and-drop reconciliation paperwork directly onto the Month End row!
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  tr.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    tr.classList.add('me-drop-over');
+  });
+  tr.addEventListener('dragleave', (e) => {
+    if (!tr.contains(e.relatedTarget)) tr.classList.remove('me-drop-over');
+  });
+  tr.addEventListener('drop', async (e) => {
+    tr.classList.remove('me-drop-over');
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      const r = await upload(files, { monthEnd: ym });
+      toast(`${fmtMonthShort(ym)} Month End: ${summarizeUpload(r.results)}`, {
+        kind: r.results.some((x) => x.status === 'duplicate') ? 'warn' : '',
+      });
+      await refreshBoard();
+      await reloadMonthEndIfOpen(ym);
+    } catch (err) {
+      toast(err.message, { kind: 'error' });
+    }
+  });
+
+  return tr;
+}
+
+function monthEndMatchesSearch(ym, me, terms) {
+  const parts = [
+    'month end', 'month-end', 'bostco', 'gauge', 'gauges', 'reconciliation',
+    ym, me.end_date, fmtMonthShort(ym), me.notes,
+    ...(me.documents || []).flatMap((d) => [d.filename, d.doc_type]),
+  ];
+  const hay = parts.filter(Boolean).join(' ').toLowerCase();
+  return terms.every((t) => hay.includes(t));
+}
+
 // ---------------------------------------------------------------- the table
 
-/** view = { rows, withToday, activeTank, empty } */
+/** view = { rows, withToday, activeTank, showMonthEnds, from, to, searchTerms, empty } */
 export function renderSheet(view) {
   last = view;
   rowIds = view.rows.map((m) => m.id);
-  if (isEditing() || dragging) { pending = true; return; } // never redraw the table under an open cell or a drag
+  if (isEditing() || meEditing || dragging) { pending = true; return; } // never redraw the table under an open cell or a drag
   pending = false;
   cols = buildCols();
   const today = state.board.today;
@@ -365,7 +662,25 @@ export function renderSheet(view) {
     const at = groups.findIndex((g) => g.date > today);
     groups.splice(at < 0 ? groups.length : at, 0, { date: today, moves: [] });
   }
-  if (!groups.length) {
+
+  // Decide which months get a Month End line right after their last calendar day.
+  const monthEndSet = new Set();
+  const boardMes = state.board.month_ends || {};
+  if (view.showMonthEnds) {
+    for (const g of groups) monthEndSet.add(g.date.slice(0, 7));
+    for (const [ym, me] of Object.entries(boardMes)) {
+      if (!(me.has_gauges || me.doc_count > 0 || me.notes || me.reconciled)) continue;
+      if (view.from && me.end_date < view.from) continue;
+      if (view.to && me.end_date > view.to) continue;
+      monthEndSet.add(ym);
+    }
+  } else if (view.searchTerms?.length) {
+    for (const [ym, me] of Object.entries(boardMes)) {
+      if (monthEndMatchesSearch(ym, me, view.searchTerms)) monthEndSet.add(ym);
+    }
+  }
+
+  if (!groups.length && !monthEndSet.size) {
     setChildren(host, view.empty);
     paint();
     return;
@@ -384,7 +699,27 @@ export function renderSheet(view) {
       title: `${t.id} · ${t.grade} · gross safe fill ${fmtNum(t.gross_safe_fill)}\nType barrels in this column: + into the tank, − out of it`,
     }, t.id, h('div', { class: `th-grade grade-text-${t.grade}` }, t.grade));
   })));
-  const body = h('tbody', {}, groups.flatMap((g) => [dayRow(g.date, g.moves.length, touched[g.date]), ...g.moves.map((m) => moveRow(m, today))]));
+
+  // Weave day groups and Month End rows chronologically, placing each Month End line right after the last day of its month.
+  const groupsByMonth = new Map();
+  for (const g of groups) {
+    const ym = g.date.slice(0, 7);
+    if (!groupsByMonth.has(ym)) groupsByMonth.set(ym, []);
+    groupsByMonth.get(ym).push(g);
+  }
+  const allMonths = [...new Set([...groupsByMonth.keys(), ...monthEndSet])].sort();
+  const bodyRows = [];
+  for (const ym of allMonths) {
+    for (const g of groupsByMonth.get(ym) || []) {
+      bodyRows.push(dayRow(g.date, g.moves.length, touched[g.date]));
+      for (const m of g.moves) bodyRows.push(moveRow(m, today));
+    }
+    if (monthEndSet.has(ym)) {
+      bodyRows.push(monthEndRow(ym));
+    }
+  }
+
+  const body = h('tbody', {}, bodyRows);
   const colgroup = h('colgroup', {}, cols.map((c) => h('col', { class: c.cls || 'c-open' })));
   setChildren(host, h('table', { class: 'grid sheet' }, colgroup, head, body));
   paint();

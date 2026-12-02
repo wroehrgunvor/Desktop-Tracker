@@ -5,6 +5,7 @@ import { toast, isTyping, fmtDateTime } from './util.js';
 import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate, addMovement } from './board.js';
 import { clearSelection, selection } from './cells.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } from './drawer.js';
+import { initMonthEnd, openMonthEndDrawer } from './monthend.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
 import { initTodo, showTodo } from './todo.js';
@@ -229,6 +230,7 @@ async function boot() {
 
   initBoard();
   initDrawer();
+  initMonthEnd();
   initProjection();
   initTodo();
   initTerms();
@@ -283,6 +285,7 @@ async function boot() {
       .catch((err) => toast(err.message, { kind: 'error' }));
   });
   document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
+  document.addEventListener('open-month-end', (e) => { setView('board'); openMonthEndDrawer(e.detail); });
   document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
   document.addEventListener('open-adjust', (e) => openAdjustModal(e.detail));
   document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });

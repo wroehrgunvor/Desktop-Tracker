@@ -21,6 +21,7 @@ import {
   renderSensitivitySweepPanel,
 } from './charybdis_visuals.js';
 import {
+  savedBlendToStreamComponent,
   openCarrierPickerModal,
   openSpotStreamModal,
   openEditStreamSpecsModal,
@@ -567,6 +568,7 @@ function savedBlendToDraft(b) {
         source_kind: c.source_kind,
         tank_id: c.tank_id,
         delivery_unit_id: c.delivery_unit_id,
+        source_blend_id: c.source_blend_id ?? null,
         coa_id: c.coa_id,
         label: c.label,
         volume_bbl: c.volume_bbl,
@@ -583,6 +585,42 @@ function savedBlendToDraft(b) {
       return comp;
     }),
   };
+}
+
+function newDraftWithSavedBlend(b) {
+  const next = freshDraft(b?.target_date || state.meta?.today || '');
+  const comp = savedBlendToStreamComponent(b);
+  ensureBaseSpecs(comp);
+  next.name = `New Blend (from ${b.blend_code || b.name})`.slice(0, 100);
+  if (b.target_grade) next.target_grade = b.target_grade;
+  const baseVol = Math.max(25000, Math.round(comp.volume_bbl || 25000));
+  next.target_total_bbl = Math.max(45000, baseVol);
+  next._target_qty = next.target_total_bbl;
+  next._target_unit = 'BBL';
+  next.components = [comp];
+  return next;
+}
+
+function specsFingerprintDiffers(specsA, specsB) {
+  const fp = (arr) => {
+    const m = {};
+    for (const s of (arr || [])) {
+      if (!s || typeof s !== 'object') continue;
+      const k = String(s.key || s.name || '').trim().toLowerCase();
+      if (!k) continue;
+      const n = Number(s.value);
+      const v = s.value != null && s.value !== '' && Number.isFinite(n) ? n.toFixed(4) : String(s.value ?? '').trim();
+      m[k] = `${v}|${String(s.qualifier || '').trim()}`;
+    }
+    return m;
+  };
+  const a = fp(specsA);
+  const b = fp(specsB);
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const k of keys) {
+    if (a[k] !== b[k]) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- Initialization & Cross-Window Sync
@@ -1250,6 +1288,24 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
           }, inStudio ? 'Open in Studio' : 'Open in Charybdis ↗'),
           h('button', {
             class: 'btn xs',
+            title: 'Start a brand-new blend using this saved blend as an input stream',
+            onclick: async () => {
+              const seeded = newDraftWithSavedBlend(b);
+              if (inStudio) {
+                draft = seeded;
+                await fetchContext(draft.target_date, draft.movement_id).catch(() => {});
+                fixStreamPairIndices();
+                subMode = 'workbench';
+                renderStudioAll();
+                runEvaluate();
+                toast(`Started new blend using ${b.blend_code || b.name} as an input stream`);
+              } else {
+                popoutCharybdis({ handoffDraft: seeded });
+              }
+            },
+          }, '+ Use in New Blend'),
+          h('button', {
+            class: 'btn xs',
             onclick: () => openDuplicateScaleDialog(b, {
               primaryLabel: inStudio ? 'Create & Open in Studio' : 'Create & Open in Charybdis ↗',
               onDuplicated: async (copy) => {
@@ -1294,15 +1350,15 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
       b.has_drift
         ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
             h('span', { class: 'chy-drift-pill', title: b.drift_items.map((d) => d.reason).join('\n') },
-              `⚠ Live Tank COA Drift: ${b.drift_items[0].reason}`),
+              `⚠ Source Drift: ${b.drift_items[0].reason}`),
             h('button', {
               class: 'btn xs',
               onclick: async () => {
                 await post(`/blends/${b.id}/refresh-live`);
                 await loadBlendsLibrary();
-                toast(`Refreshed ${b.blend_code} with latest shore tank COAs`);
+                toast(`Synced ${b.blend_code} with latest source COAs & saved blends`);
               },
-            }, 'Refresh Live COAs'))
+            }, 'Sync Live Sources'))
         : null,
 
       b.backcast?.deltas?.length
@@ -4495,7 +4551,24 @@ function renderStudioStreams() {
     h('div', { style: { flex: '1 1 auto' } }),
     h('button', {
       class: 'btn xs',
-      onclick: () => openCarrierPickerModal({ ctx, onAddStream: appendStream }),
+      title: 'Pull a saved blend from your Library as an input stream into this blend',
+      onclick: () => openCarrierPickerModal({
+        ctx,
+        blends: blendsList,
+        excludeBlendId: draft.id,
+        initialTab: 'blends',
+        onAddStream: appendStream,
+      }),
+    }, '+ Saved Blend…'),
+    h('button', {
+      class: 'btn xs',
+      onclick: () => openCarrierPickerModal({
+        ctx,
+        blends: blendsList,
+        excludeBlendId: draft.id,
+        initialTab: 'units',
+        onAddStream: appendStream,
+      }),
     }, '+ Cargo / Parcel COA…'),
     h('button', {
       class: 'btn xs',
@@ -4631,6 +4704,11 @@ function renderStudioStreams() {
     const qMap = extractQuickSpecMap(c.specs || []);
     const chip = (lbl, val, cls = '') => (val != null && val !== '' ? h('span', { class: `chy-mini-spec ${cls}` }, `${lbl} `, h('b', {}, String(val))) : null);
     const srcBadge = c.source_kind === 'COUNTERPARTY_AVG' ? 'AVG' : (c.source_kind === 'ADHOC' ? 'SPOT' : c.source_kind);
+    const srcBlend = c.source_kind === 'BLEND' && c.source_blend_id
+      ? blendsList.find((b) => b.id === c.source_blend_id)
+      : null;
+    const srcBlendDrifted = !!(srcBlend && Array.isArray(srcBlend.predicted_specs) && srcBlend.predicted_specs.length
+      && specsFingerprintDiffers(srcBlend.predicted_specs, c.specs));
     const tgtShareStr = tgtVol ? `${((100 * curBbl) / tgtVol).toFixed(1)}% tgt · ` : '';
 
     return h('div', {
@@ -4640,13 +4718,35 @@ function renderStudioStreams() {
     },
       h('div', { class: 'chy-sc-top' },
         h('span', { class: 'chy-swatch', style: { background: color } }),
-        h('span', { class: `chy-src-badge chy-src-${c.source_kind}` }, srcBadge),
+        h('span', {
+          class: `chy-src-badge chy-src-${c.source_kind}`,
+          title: srcBlend ? `Saved blend ${srcBlend.blend_code} (${srcBlend.name})` : '',
+        }, srcBadge),
         h('input', {
           type: 'text',
           class: 'chy-stream-name',
           value: c.label || '',
           oninput: (e) => { c.label = e.target.value; renderFlowPanel(); renderStudioAssumptions(); },
         }),
+        srcBlendDrifted
+          ? h('button', {
+              type: 'button',
+              class: 'btn xs',
+              title: `Saved blend ${srcBlend.blend_code} (${srcBlend.name}) has updated predicted specs — click to sync this input stream`,
+              onclick: () => {
+                c.specs = JSON.parse(JSON.stringify(srcBlend.predicted_specs));
+                if (c.cost_per_bbl == null && srcBlend.economics?.avg_cost_per_bbl != null) {
+                  c.cost_per_bbl = Number(Number(srcBlend.economics.avg_cost_per_bbl).toFixed(2));
+                }
+                c._baseSpecs = null;
+                ensureBaseSpecs(c);
+                renderStudioStreams();
+                renderStudioAssumptions();
+                runEvaluate();
+                toast(`Synced ${srcBlend.blend_code} specs into ${c.label}`);
+              },
+            }, '↻ Sync Blend')
+          : null,
         !isHeel && !locked && studioUi.lockTotalToTarget && tgtVol && flexNonHeelCount >= 3
           ? h('button', {
               type: 'button',

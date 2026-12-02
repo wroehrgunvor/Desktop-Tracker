@@ -1747,6 +1747,202 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             }).json()
             self.assertIsNotNone(ev_r.get("delivery_temp_check"))
 
+    def test_15_saved_blend_as_input_drift_sync_and_cycle_guard(self):
+        """Saved blends can be used as inputs into new blends with drift detection, refresh-live sync,
+        duplication preservation, cycle guards, and safe schema 17 -> 18 migration."""
+        from app import db
+
+        # 1) Schema 17 -> 18 migration preserves existing blend_components and adds 'BLEND' + source_blend_id
+        mig_path = self.tmp / "schema17_mig.db"
+        mconn = db.connect(mig_path)
+        db.init_db(mconn, safety_copy=False)
+        # Simulate pre-v18 blend_components table (no 'BLEND' in CHECK and no source_blend_id column)
+        mconn.execute("PRAGMA foreign_keys = OFF")
+        mconn.execute("DROP TABLE blend_components")
+        mconn.execute(
+            """CREATE TABLE blend_components (
+                id INTEGER PRIMARY KEY,
+                blend_id INTEGER NOT NULL REFERENCES blends(id) ON DELETE CASCADE,
+                source_kind TEXT NOT NULL DEFAULT 'TANK' CHECK (source_kind IN ('TANK','HEEL','VESSEL','BARGE','RAIL','TRUCK','TRANSFER','COUNTERPARTY_AVG','ADHOC')),
+                tank_id TEXT REFERENCES tanks(id) ON DELETE SET NULL,
+                delivery_unit_id INTEGER REFERENCES delivery_units(id) ON DELETE SET NULL,
+                coa_id INTEGER,
+                label TEXT NOT NULL,
+                volume_bbl REAL NOT NULL DEFAULT 0,
+                input_qty REAL,
+                input_unit TEXT NOT NULL DEFAULT 'BBL' CHECK (input_unit IN ('BBL','KB','MT','CARS','PCT')),
+                min_bbl REAL,
+                max_bbl REAL,
+                is_fixed INTEGER NOT NULL DEFAULT 0,
+                cost_per_bbl REAL,
+                specs_snapshot TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0
+            )"""
+        )
+        mconn.execute("INSERT INTO blends (blend_code, name, status, target_date) VALUES ('BLD-MIG', 'Legacy Blend', 'potential', '2026-11-25')")
+        bid_mig = mconn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        mconn.execute(
+            "INSERT INTO blend_components (blend_id, source_kind, label, volume_bbl) VALUES (?, 'ADHOC', 'Legacy Stream', 10000)",
+            (bid_mig,),
+        )
+        db.set_meta(mconn, "schema_version", "17")
+        mconn.execute("PRAGMA foreign_keys = ON")
+        mconn.commit()
+        self.assertIn("blend_source_kind_v18", db.pending_upgrades(mconn))
+        db.init_db(mconn, safety_copy=False)
+        self.assertEqual(db.get_meta(mconn, "schema_version"), str(db.SCHEMA_VERSION))
+        bc_cols = {r[1] for r in mconn.execute("PRAGMA table_info(blend_components)")}
+        self.assertIn("source_blend_id", bc_cols)
+        kept = mconn.execute("SELECT label, volume_bbl FROM blend_components WHERE blend_id = ?", (bid_mig,)).fetchall()
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["label"], "Legacy Stream")
+        mconn.close()
+
+        # 2) Save Blend A (pre-blend) and pull it into Blend B as a 'BLEND' input stream
+        created_ids: list[int] = []
+        with self.TestClient(self.app) as c:
+            try:
+                base_a = {
+                    "name": "Pre-Blend Base A",
+                    "status": "potential",
+                    "blend_mode": "what_if",
+                    "target_date": "2026-11-25",
+                    "target_grade": "LSFO",
+                    "spec_profile": "USGC_MF_05",
+                    "components": [
+                        {
+                            "source_kind": "ADHOC",
+                            "label": "Low-S Residuum",
+                            "volume_bbl": 20000.0,
+                            "cost_per_bbl": 62.0,
+                            "specs": [
+                                {"key": "api", "value": "14.0", "unit": "°API"},
+                                {"key": "visc50", "value": "300", "unit": "cSt"},
+                                {"key": "sulfur", "value": "0.40", "unit": "wt%"},
+                            ],
+                        },
+                        {
+                            "source_kind": "ADHOC",
+                            "label": "Sweet Cutter",
+                            "volume_bbl": 10000.0,
+                            "cost_per_bbl": 74.0,
+                            "specs": [
+                                {"key": "api", "value": "26.0", "unit": "°API"},
+                                {"key": "visc50", "value": "8", "unit": "cSt"},
+                                {"key": "sulfur", "value": "0.10", "unit": "wt%"},
+                            ],
+                        },
+                    ],
+                }
+                r_a = c.post("/api/blends", json=base_a)
+                self.assertEqual(r_a.status_code, 200, r_a.text)
+                blend_a = r_a.json()
+                a_id = blend_a["id"]
+                created_ids.append(a_id)
+                a_sulfur = blend_a["headline"]["sulfur"]
+                self.assertAlmostEqual(blend_a["economics"]["avg_cost_per_bbl"], 66.0, places=2)
+
+                # Create Blend B referencing Blend A with specs omitted (auto-populates from Blend A's predicted_specs)
+                r_b = c.post("/api/blends", json={
+                    "name": "Final Cargo Blend B",
+                    "status": "potential",
+                    "blend_mode": "what_if",
+                    "target_date": "2026-11-25",
+                    "target_grade": "LSFO",
+                    "spec_profile": "USGC_MF_05",
+                    "components": [
+                        {
+                            "source_kind": "BLEND",
+                            "source_blend_id": a_id,
+                            "label": f"{blend_a['blend_code']} · {blend_a['name']}",
+                            "volume_bbl": 30000.0,
+                            "cost_per_bbl": blend_a["economics"]["avg_cost_per_bbl"],
+                        },
+                        {
+                            "source_kind": "ADHOC",
+                            "label": "HS Trim Stream",
+                            "volume_bbl": 10000.0,
+                            "cost_per_bbl": 54.0,
+                            "specs": [
+                                {"key": "api", "value": "12.0", "unit": "°API"},
+                                {"key": "visc50", "value": "350", "unit": "cSt"},
+                                {"key": "sulfur", "value": "1.00", "unit": "wt%"},
+                            ],
+                        },
+                    ],
+                })
+                self.assertEqual(r_b.status_code, 200, r_b.text)
+                blend_b = r_b.json()
+                b_id = blend_b["id"]
+                created_ids.append(b_id)
+                self.assertEqual(blend_b["raw_components"][0]["source_kind"], "BLEND")
+                self.assertEqual(blend_b["raw_components"][0]["source_blend_id"], a_id)
+                self.assertEqual(blend_b["raw_components"][0]["source_blend_code"], blend_a["blend_code"])
+                self.assertFalse(blend_b["has_drift"])
+                # Blend B sulfur must sit cleanly between Blend A sulfur (~0.30%) and HS Trim (1.00%)
+                b_sulfur_initial = blend_b["headline"]["sulfur"]
+                self.assertGreater(b_sulfur_initial, a_sulfur)
+                self.assertLess(b_sulfur_initial, 0.65)
+
+                # 3) Optimize Blend B cleanly (source_blend_id component behaves like any blendable stream)
+                r_opt = c.post("/api/charybdis/calc/optimize", json={
+                    "blend_mode": "what_if",
+                    "spec_profile": "USGC_MF_05",
+                    "objective": "min_cost",
+                    "target_total_bbl": 40000.0,
+                    "components": blend_b["raw_components"],
+                })
+                self.assertEqual(r_opt.status_code, 200, r_opt.text)
+                opt_res = r_opt.json()
+                self.assertEqual(opt_res["status"], "optimal")
+                self.assertLessEqual(opt_res["evaluation_result"]["headline"]["sulfur"], 0.501)
+                self.assertEqual(opt_res["evaluation_result"]["components"][0]["source_blend_id"], a_id)
+
+                # 4) Duplicating Blend B preserves source_blend_id
+                r_dup = c.post(f"/api/blends/{b_id}/duplicate", json={"name": "Final Cargo Blend B Copy"})
+                self.assertEqual(r_dup.status_code, 200, r_dup.text)
+                dup_b = r_dup.json()
+                created_ids.append(dup_b["id"])
+                self.assertEqual(dup_b["raw_components"][0]["source_blend_id"], a_id)
+
+                # 5) Direct and indirect circular references are rejected cleanly with 422
+                r_self = c.put(f"/api/blends/{a_id}", json={
+                    "components": [{"source_kind": "BLEND", "source_blend_id": a_id, "volume_bbl": 10000.0}],
+                })
+                self.assertEqual(r_self.status_code, 422)
+                r_cycle = c.put(f"/api/blends/{a_id}", json={
+                    "components": [{"source_kind": "BLEND", "source_blend_id": b_id, "volume_bbl": 10000.0}],
+                })
+                self.assertEqual(r_cycle.status_code, 422)
+
+                # 6) Edit Blend A specs -> Blend B flags drift -> refresh-live syncs Blend B & clears drift
+                r_upd_a = c.put(f"/api/blends/{a_id}", json={
+                    "components": [
+                        {
+                            "source_kind": "ADHOC",
+                            "label": "Higher-S Residuum",
+                            "volume_bbl": 20000.0,
+                            "specs": [
+                                {"key": "api", "value": "14.0", "unit": "°API"},
+                                {"key": "visc50", "value": "300", "unit": "cSt"},
+                                {"key": "sulfur", "value": "0.80", "unit": "wt%"},
+                            ],
+                        },
+                        base_a["components"][1],
+                    ],
+                })
+                self.assertEqual(r_upd_a.status_code, 200, r_upd_a.text)
+                b_drifted = c.get(f"/api/blends/{b_id}").json()
+                self.assertTrue(b_drifted["has_drift"])
+                self.assertEqual(b_drifted["drift_items"][0]["source_blend_id"], a_id)
+
+                b_synced = c.post(f"/api/blends/{b_id}/refresh-live").json()
+                self.assertFalse(b_synced["has_drift"])
+                self.assertGreater(b_synced["headline"]["sulfur"], b_sulfur_initial + 0.10)
+            finally:
+                for cid in reversed(created_ids):
+                    c.delete(f"/api/blends/{cid}")
+
 
 if __name__ == "__main__":
     unittest.main()

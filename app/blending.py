@@ -924,6 +924,7 @@ def predict_blend(
             "source_kind": comp.get("source_kind") or "TANK",
             "tank_id": comp.get("tank_id"),
             "delivery_unit_id": comp.get("delivery_unit_id"),
+            "source_blend_id": comp.get("source_blend_id"),
             "coa_id": comp.get("coa_id"),
             "label": lbl_str,
             "volume_bbl": round(vol, 2),

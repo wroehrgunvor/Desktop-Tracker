@@ -65,6 +65,11 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     by_date: dict[str, dict[str, dict]] = {}
     for g in ds.gauges:
         by_date.setdefault(g["gauge_date"], {})[g["tank_id"]] = g
+    me_by_date: dict[str, str] = {}
+    for ym in sorted(set(ds.month_ends.keys()) | set(ds.month_end_docs.keys())):
+        end_iso = domain.month_last_day(ym).isoformat()
+        me_by_date[end_iso] = ym
+        by_date.setdefault(end_iso, {})
     for d, gs in by_date.items():
         events.append((d, 1, 0, 0, "gauge", gs))
     events.sort(key=lambda e: e[:4])
@@ -76,8 +81,16 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         if kind == "gauge":
             for t, g in obj.items():
                 running[t] = g["gauged_bbl"]
-            row = [domain.parse_date(day), "", "", "", "MONTH END GAUGE", "", "", "", "", "BOSTCO", "", ""]
-            row += [None] * len(tank_ids) + [None] + [running[t] for t in tank_ids] + ["", ""]
+            ym = me_by_date.get(day) or (day[:7] if day == domain.month_last_day(day[:7]).isoformat() else None)
+            me = ds.month_ends.get(ym) if ym else None
+            me_docs = ds.month_end_docs.get(ym, []) if ym else []
+            stage_lbl = "Reconciled" if (me and me.get("reconciled")) else ("Gauged" if obj else "Open")
+            desc = "MONTH END GAUGE — BOSTCO"
+            if me and me.get("notes"):
+                desc = f"{desc} · {me['notes'].splitlines()[0]}"
+            doc_note = f"{len(me_docs)} reconciliation doc{'s' if len(me_docs) != 1 else ''}" if me_docs else ""
+            row = [domain.parse_date(day), stage_lbl, "", "MONTH END", desc, "", "", "", "", "BOSTCO", "", ""]
+            row += [obj[t]["gauged_bbl"] if t in obj else None for t in tank_ids] + [None] + [running[t] for t in tank_ids] + [doc_note, f"ME-{ym}" if ym else ""]
             ws.append(row)
             for c in range(1, len(headers) + 1):
                 ws.cell(ws.max_row, c).fill = GAUGE_FILL
@@ -214,9 +227,21 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     # Documents
     ws = _sheet(wb, "Documents", ["Move Code", "Type", "Filename", "Path (relative to cloud root)", "Added"],
                 [13, 22, 40, 70, 18])
-    for d in sorted([*[x for v in ds.docs.values() for x in v], *ds.unassigned_docs], key=lambda x: x["added_at"]):
+    me_doc_month = {d["id"]: ym for ym, dl in ds.month_end_docs.items() for d in dl}
+    all_docs = [
+        *[x for v in ds.docs.values() for x in v],
+        *[x for v in ds.month_end_docs.values() for x in v],
+        *ds.unassigned_docs,
+    ]
+    for d in sorted(all_docs, key=lambda x: x["added_at"]):
         m = ds.movements.get(d["movement_id"]) if d["movement_id"] else None
-        ws.append([m["move_code"] if m else "(unassigned)", d["doc_type"], d["filename"], d["rel_path"], d["added_at"]])
+        if m:
+            owner = m["move_code"]
+        elif d["id"] in me_doc_month:
+            owner = f"MONTH-END {me_doc_month[d['id']]}"
+        else:
+            owner = "(unassigned)"
+        ws.append([owner, d["doc_type"], d["filename"], d["rel_path"], d["added_at"]])
 
     info = wb.create_sheet("About", 0)
     info["A1"] = "HELM (Hub for Logistics, Execution, and Movements) — read-only snapshot"
