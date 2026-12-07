@@ -1,6 +1,6 @@
-// Sharing HELM with a second PC: sign-in for the other PC, who else is online,
+// Sharing Scylla with a second PC: sign-in for the other PC, who else is online,
 // picking up the other person's changes within a few seconds, and "you both changed this" dialogs.
-// HELM itself (and its database) stays on the host PC; the other PC is only a window onto it.
+// Scylla itself (and its database) stays on the host PC; the other PC is only a window onto it.
 
 import { get, post, del, download, CLIENT } from './api.js';
 import { state, emit, refreshBoard, loadMeta } from './state.js';
@@ -14,8 +14,8 @@ const POLL_HIDDEN_MS = 10000;
 
 function gate(...children) {
   document.querySelector('.gate')?.remove();
-  const el = h('div', { class: 'gate' }, h('div', { class: 'gate-card' }, h('div', { class: 'gate-brand' }, 'HELM'),
-    h('div', { class: 'small muted', style: { marginBottom: '12px' } }, 'Hub for Logistics, Execution, and Movements'), children));
+  const el = h('div', { class: 'gate' }, h('div', { class: 'gate-card' }, h('div', { class: 'gate-brand' }, 'SCYLLA'),
+    h('div', { class: 'small muted', style: { marginBottom: '12px' } }, 'Fuel Oil Operations Tracker'), children));
   document.body.append(el);
   return el;
 }
@@ -34,8 +34,8 @@ function signInScreen(s) {
       ? 'Sign in to continue'
       : `Shared from ${s.host_pc}${s.host_user ? ` by ${s.host_user}` : ''}`;
     const passHint = s.server_mode
-      ? (s.admin_passcode_set ? 'Team passcode (or admin passcode for Settings)' : 'Enter the HELM team passcode')
-      : `Ask ${s.host_user || 'the person who shares HELM'} for it`;
+      ? (s.admin_passcode_set ? 'Team passcode (or admin passcode for Settings)' : 'Enter the Scylla team passcode')
+      : `Ask ${s.host_user || 'the person who shares Scylla'} for it`;
     const form = h('form', {
       onsubmit: async (e) => {
         e.preventDefault();
@@ -78,7 +78,7 @@ function setupRequiredScreen() {
       h('div', { class: 'gate-sub' }, 'Server passcode not set yet'),
       h('div', { class: 'gate-text' },
         'Set the ', h('code', {}, 'FOT_PASSCODE'), ' environment variable on the server (or run ',
-        h('code', {}, 'python run_server.py --set-passcode ...'), ') and restart HELM.'),
+        h('code', {}, 'python run_server.py --set-passcode ...'), ') and restart Scylla.'),
       btn);
   });
 }
@@ -94,7 +94,7 @@ function sharingOffScreen(s) {
     }, 'Try again');
     const el = gate(
       h('div', { class: 'gate-sub' }, `Sharing is switched off on ${s.host_pc || 'the host PC'}`),
-      h('div', { class: 'gate-text' }, `Ask ${s.host_user || 'the person who shares HELM'} to switch it on (Settings → Share with another PC) and restart HELM.`),
+      h('div', { class: 'gate-text' }, `Ask ${s.host_user || 'the person who shares Scylla'} to switch it on (Settings → Share with another PC) and restart Scylla.`),
       btn);
   });
 }
@@ -106,8 +106,8 @@ export function applySessionState(s) {
   document.body.classList.toggle('sharing', !!state.session.sharing);
   document.body.classList.toggle('server-mode', !!state.session.server_mode);
   if (!state.session.is_host) { // opened in a browser tab (server or second PC): give the tab a name and icon
-    document.title = state.session.server_mode ? 'HELM' : `HELM — ${state.session.host_pc}`;
-    for (const l of document.querySelectorAll('link[rel~=icon]')) l.href = l.href.replace('/blank', '/helm');
+    document.title = state.session.server_mode ? 'Scylla' : `Scylla — ${state.session.host_pc}`;
+    for (const l of document.querySelectorAll('link[rel~=icon]')) l.href = l.href.replace('/blank', '/scylla');
   }
 }
 
@@ -117,7 +117,7 @@ export async function startSession() {
   try {
     s = await get('/session');
   } catch (err) {
-    if (err.status === 404) return state.session; // HELM has not been restarted since sharing was added
+    if (err.status === 404) return state.session; // Scylla has not been restarted since sharing was added
     throw err;
   }
   while (!s.is_host && !(s.sharing && s.signed_in)) {
@@ -128,7 +128,7 @@ export async function startSession() {
   return state.session;
 }
 
-/** True when this window is on another PC than HELM (files must travel to it as downloads). */
+/** True when this window is on another PC than Scylla (files must travel to it as downloads). */
 export const isRemote = () => !state.session.is_host;
 
 // ---------------------------------------------------------------- files, from another PC
@@ -163,8 +163,8 @@ function renderPill(others) {
   }
   pill.textContent = s.is_host ? (here ? `Shared · ${here}` : 'Shared') : [`${s.name}`, here].filter(Boolean).join(' · ');
   pill.title = s.is_host
-    ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nHELM keeps running when this window is closed (Settings → Quit HELM stops it).`
-    : `Signed in as ${s.name} on HELM shared from ${s.host_pc}. Click to sign out.`;
+    ? `Sharing is on (${here || 'no one else online'}). The other PC opens http://${s.host_pc}:${location.port}/ and signs in with the passcode.\nScylla keeps running when this window is closed (Settings → Quit Scylla stops it).`
+    : `Signed in as ${s.name} on Scylla shared from ${s.host_pc}. Click to sign out.`;
 }
 
 async function signOut() {
@@ -212,10 +212,10 @@ function setOnline(ok) {
   if (ok) { banner?.remove(); banner = null; return; }
   if (banner) return;
   const detail = state.session.is_host
-    ? 'HELM on this PC is not answering — changes are not being saved. Retrying…'
+    ? 'Scylla on this PC is not answering — changes are not being saved. Retrying…'
     : state.session.server_mode
-      ? 'Cannot reach the HELM server — changes are not being saved. Retrying…'
-      : `Cannot reach HELM on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`;
+      ? 'Cannot reach the Scylla server — changes are not being saved. Retrying…'
+      : `Cannot reach Scylla on ${state.session.host_pc} (is that PC on, awake and on the network / VPN?). Changes are not being saved — retrying…`;
   banner = h('div', { class: 'offline-banner' }, h('b', {}, 'Connection lost. '), detail);
   document.body.append(banner);
 }
@@ -293,7 +293,7 @@ async function tick() {
     renderPill(r.others || []);
     if (pendingReload && !document.querySelector('.cell-editing') && !document.querySelector('.modal-backdrop')) {
       pendingReload = false;
-      toast('HELM was updated — refreshing…', { timeout: 2500 });
+      toast('Scylla was updated — refreshing…', { timeout: 2500 });
       setTimeout(() => location.reload(), 600);
       return;
     }
@@ -320,7 +320,7 @@ async function tick() {
   setTimeout(tick, document.hidden ? POLL_HIDDEN_MS : POLL_MS);
 }
 
-/** Start following the other person's changes. Does nothing unless HELM is being shared. */
+/** Start following the other person's changes. Does nothing unless Scylla is being shared. */
 export function startLive() {
   const s = state.session;
   if (s.legacy || !s.sharing) return;

@@ -271,7 +271,7 @@ class ToDoTest(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM todo_done").fetchone()[0], 0)
             self.assertEqual(mine(c.get("/api/todo").json()) + mine(c.get("/api/todo").json(), "done"), [])
 
-        # A database from before lines could be ticked off still loads; starting HELM adds the empty table.
+        # A database from before lines could be ticked off still loads; starting Scylla adds the empty table.
         with db.session() as conn:
             conn.execute("DROP TABLE todo_done")
             self.assertEqual(domain.load(conn).done, {})

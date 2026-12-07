@@ -155,6 +155,86 @@ class CompatibilityUnitTests(unittest.TestCase):
         self.assertEqual(res2["compatibility"]["level"], "watch")
         self.assertGreater(res2["compatibility"]["roles"]["stabilizer_vol_pct"], 20.0)
 
+    def test_rmg_coa_and_extended_lab_composition_estimator(self):
+        # 1. Pure RMG COAs (no name hints!) across all 4 core archetypes
+        rmg_streams = [
+            # Paraffinic / Waxy: dens 925, visc 120 -> CCAI ~812, pour 75°F, MCR 3.5%
+            {"label": "Stream 1", "volume_bbl": 10000, "specs": [
+                _spec("density", 925, "kg/m³"), _spec("visc50", 120, "cSt"),
+                _spec("pour", 75, "°F"), _spec("carbon", 3.5, "wt%"),
+            ]},
+            # Naphthenic / Balanced: dens 968, visc 180 -> CCAI ~847, pour 10°F, MCR 7.5%
+            {"label": "Stream 2", "volume_bbl": 10000, "specs": [
+                _spec("density", 968, "kg/m³"), _spec("visc50", 180, "cSt"),
+                _spec("pour", 10, "°F"), _spec("carbon", 7.5, "wt%"),
+            ]},
+            # Asphaltenic / Cracked Resid: dens 1005, visc 380 -> CCAI ~871, MCR 16%, V 140, Ni 50
+            {"label": "Stream 3", "volume_bbl": 10000, "specs": [
+                _spec("density", 1005, "kg/m³"), _spec("visc50", 380, "cSt"),
+                _spec("pour", 35, "°F"), _spec("carbon", 16.0, "wt%"),
+                _spec("vanadium", 140, "mg/kg"), _spec("nickel", 50, "mg/kg"),
+            ]},
+            # Aromatic Stabilizer (FCC Slurry): dens 1040, visc 95 -> CCAI ~931, Al+Si 85, MCR 8%
+            {"label": "Stream 4", "volume_bbl": 10000, "specs": [
+                _spec("density", 1040, "kg/m³"), _spec("visc50", 95, "cSt"),
+                _spec("pour", 20, "°F"), _spec("alsi", 85, "mg/kg"), _spec("carbon", 8.0, "wt%"),
+            ]},
+        ]
+        res = blending.predict_blend(rmg_streams)
+        ests = [c["composition_estimate"] for c in res["components"]]
+        self.assertEqual([e["archetype"] for e in ests], [
+            "paraffinic", "naphthenic", "asphaltenic", "aromatic_stabilizer",
+        ])
+        self.assertEqual([c["solvency_role_effective"] for c in res["components"]], [
+            "paraffinic", "neutral", "asphaltenic", "stabilizer",
+        ])
+        # MCR-implied C7 asphaltene estimate on Asphaltenic stream (16 * 0.35..0.55 = 5.6..8.8)
+        self.assertEqual(ests[2]["est_c7_asphaltenes_range"], [5.6, 8.8])
+        self.assertEqual(ests[0]["basis"], "rmg_coa")
+
+        # 2. Combo / Pre-blended contradiction detection + aged sediment jump
+        combo_streams = [
+            # Paraffinic base + FCC slurry combo (high pour + Al+Si 65 + high CCAI)
+            {"label": "VLSFO Combo", "volume_bbl": 20000, "specs": [
+                _spec("density", 985, "kg/m³"), _spec("visc50", 110, "cSt"),
+                _spec("pour", 72, "°F"), _spec("alsi", 65, "mg/kg"), _spec("carbon", 5.0, "wt%"),
+            ]},
+            # Asphaltenic + Paraffinic combo (high MCR 13% + high pour 68°F + TSE->TSP jump)
+            {"label": "Unstable Combo", "volume_bbl": 20000, "specs": [
+                _spec("density", 965, "kg/m³"), _spec("visc50", 65, "cSt"),
+                _spec("pour", 68, "°F"), _spec("carbon", 13.0, "wt%"),
+                _spec("tse", 0.02, "wt%"), _spec("tsp", 0.14, "wt%"),
+            ]},
+        ]
+        res_combo = blending.predict_blend(combo_streams)
+        self.assertEqual(res_combo["components"][0]["composition_estimate"]["archetype"], "combo_paraffinic_aromatic")
+        self.assertEqual(res_combo["components"][1]["composition_estimate"]["archetype"], "combo_asphaltenic_paraffinic")
+        self.assertTrue(len(res_combo["components"][1]["composition_estimate"]["warnings"]) >= 2)
+        self.assertIn(res_combo["compatibility"]["level"], ("watch", "high"))
+
+        # 3. Detailed lab analysis: BMCI, Watson K, SARA saturates split with Pour, and C5-C7 gap
+        lab_txt = "BMCI 78\nWatson K 10.9\n"
+        parsed = {r["key"]: r["value"] for r in coa.read_specs(lab_txt)}
+        self.assertEqual(parsed["bmci"], "78")
+        self.assertEqual(parsed["watson_k"], "10.9")
+
+        lab_streams = [
+            # High saturates + LOW pour -> Naphthenic (high confidence)
+            {"label": "Lab Naphthenic", "volume_bbl": 25000, "specs": [
+                _spec("saturates", 64, "wt%"), _spec("pour", 15, "°F"), _spec("aniline", 150, "°F"),
+            ]},
+            # Narrow C5-C7 gap on cracked asphaltenic resid
+            {"label": "Lab Cracked", "volume_bbl": 25000, "specs": [
+                _spec("asphaltenes_c5", 8.0, "wt%"), _spec("asphaltenes_c7", 7.2, "wt%"),
+                _spec("resins", 6.0, "wt%"), _spec("bmci", 45),
+            ]},
+        ]
+        res_lab = blending.predict_blend(lab_streams)
+        self.assertEqual(res_lab["components"][0]["composition_estimate"]["archetype"], "naphthenic")
+        self.assertEqual(res_lab["components"][0]["composition_estimate"]["confidence"], "high")
+        self.assertTrue(any("C5−C7" in w for w in res_lab["components"][1]["composition_estimate"]["warnings"]))
+        self.assertTrue(any("Resin/Asphaltene" in w for w in res_lab["components"][1]["composition_estimate"]["warnings"]))
+
 
 class CompatibilityApiAndStorageTests(unittest.TestCase):
     def setUp(self):

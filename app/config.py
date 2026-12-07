@@ -183,9 +183,9 @@ def save_settings(updates: dict) -> dict:
         merged["admin_passcode_hash"] = str(merged.get("admin_passcode_hash") or "")
         if merged["host_enabled"]:
             if not merged["host_user_name"]:
-                raise ValueError("Enter your name before sharing HELM")
+                raise ValueError("Enter your name before sharing Scylla")
             if not merged["host_passcode_hash"]:
-                raise ValueError("Set a passcode before sharing HELM")
+                raise ValueError("Set a passcode before sharing Scylla")
             if not merged["host_secret"]:
                 merged["host_secret"] = secrets.token_hex(32)
         elif (merged["host_passcode_hash"] or merged["admin_passcode_hash"]) and not merged["host_secret"]:

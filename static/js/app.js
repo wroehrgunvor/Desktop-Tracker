@@ -9,7 +9,6 @@ import { initMonthEnd, openMonthEndDrawer, monthEndDraft } from './monthend.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
 import { closeTank, openTank, openTankId, openTankContext } from './tankdetail.js';
-import { initTodo, showTodo } from './todo.js';
 import { initTerms, showTerms, focusTerm, termsContext, restoreTerms } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker, coaContext, restoreCoas } from './coas.js';
 import { initAdjust, openAdjustModal } from './adjust.js';
@@ -21,8 +20,8 @@ import {
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
-const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'charybdis', 'terminal'];
-const names = { board: 'Operations Board', tanks: 'Tank Projection', todo: 'To Do', terms: 'Term Contracts', coas: 'COAs', charybdis: 'Charybdis', terminal: 'Terminal' };
+const VIEWS = ['board', 'tanks', 'terms', 'coas', 'charybdis', 'terminal'];
+const names = { board: 'Operations Board', tanks: 'Tank Projection', terms: 'Term Contracts', coas: 'COAs', charybdis: 'Charybdis', terminal: 'Terminal' };
 const trail = [];
 let routeRevision = 0;
 function updateBack() {
@@ -99,7 +98,6 @@ function setView(view, nested = false, skipLoad = false) {
   }
   if (skipLoad) return;
   if (view === 'tanks') showProjection();
-  if (view === 'todo') showTodo();
   if (view === 'terms') showTerms();
   if (view === 'coas') showCoas();
   if (view === 'charybdis') showCharybdis();
@@ -221,7 +219,7 @@ async function readFiles(files) {
       const waiting = r.results.some((x) => x.status === 'added');
       toast(reviewed
         ? `${rest} other file${rest > 1 ? 's' : ''}: ${summarizeUpload(r.results)}`
-        : `${summarizeUpload(r.results)} — nothing to read into the schedule${waiting ? '; it is on the To Do tab, under Documents with no movement' : ''}`,
+        : `${summarizeUpload(r.results)} — nothing to read into the schedule${waiting ? '; saved as an unassigned document' : ''}`,
       { kind: reviewed ? '' : 'warn', timeout: 7000 });
     }
   } catch (err) {
@@ -258,11 +256,10 @@ function onKey(e) {
   if (isCharybdisPopout() || isTerminalPopout()) return;
   if (e.key === '1') return setView('board');
   if (e.key === '2') return setView('tanks');
-  if (e.key === '3') return setView('todo');
-  if (e.key === '4') return setView('terms');
-  if (e.key === '5') return setView('coas');
-  if (e.key === '6') return setView('charybdis');
-  if (e.key === '7') return setView('terminal');
+  if (e.key === '3') return setView('terms');
+  if (e.key === '4') return setView('coas');
+  if (e.key === '5') return setView('charybdis');
+  if (e.key === '6') return setView('terminal');
   if (e.key === 'n' || e.key === 'N') { e.preventDefault(); newRow(); return; }
   if (state.view === 'board') {
     if (e.key === '/') { e.preventDefault(); focusSearch(); return; }
@@ -277,7 +274,7 @@ async function boot() {
     await startSession(); // on another PC this waits at the sign-in screen
     await loadMeta();
   } catch (err) {
-    document.body.innerHTML = `<div class="empty">Cannot reach the HELM server: ${err.message}</div>`;
+    document.body.innerHTML = `<div class="empty">Cannot reach the Scylla server: ${err.message}</div>`;
     return;
   }
   const chyPop = isCharybdisPopout();
@@ -291,7 +288,6 @@ async function boot() {
   initDrawer();
   initMonthEnd();
   initProjection();
-  initTodo();
   initTerms();
   initCoas();
   initAdjust();
@@ -363,8 +359,6 @@ async function boot() {
   window.addEventListener('drop', (e) => e.preventDefault());
 
   on('board', (b) => {
-    const c = document.getElementById('unassigned-count');
-    c.textContent = b.unassigned_docs ? String(b.unassigned_docs) : '';
     const tc = document.getElementById('terminal-alert-count');
     if (tc) {
       const alertCnt = typeof b.terminal_alerts_count === 'number'
@@ -395,7 +389,7 @@ async function boot() {
   else if (deep === 'help') helpModal();
   refreshBackup();
   setInterval(refreshBackup, 5000);
-  startLive(); // while HELM is shared: the other person's changes, and who is online
+  startLive(); // while Scylla is shared: the other person's changes, and who is online
   if (!isRemote()) {
     // Tells the launcher this PC's window is still open (and whether a detached pop-out is live).
     const hbPath = popout ? '/heartbeat?popout=1' : '/heartbeat';

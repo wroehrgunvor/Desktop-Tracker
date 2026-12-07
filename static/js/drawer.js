@@ -11,7 +11,7 @@ import { unitCoaDialog, specChips } from './coas.js';
 const drawerEl = () => document.getElementById('drawer');
 let current = null;
 let loadSeq = 0;
-let saving = 0;      // saves on their way to HELM
+let saving = 0;      // saves on their way to Scylla
 let saveCount = 0;   // saves sent so far; a reload that started before one of them is out of date
 let staleBy = null;  // who changed this movement while the user was typing in it
 let checklistOpen = false;
@@ -25,7 +25,7 @@ const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.mess
 
 export function initDrawer() {
   on('restored', () => { if (state.drawerId) openDrawer(state.drawerId); });
-  // The other person changed something (share.js follows HELM's change feed).
+  // The other person changed something (share.js follows Scylla's change feed).
   on('remote-change', ({ ids, deleted, by }) => {
     if (!current || !ids.has(current.id)) return;
     if (deleted.has(current.id)) {
@@ -136,7 +136,7 @@ export function isDrawerOpen() {
   return !!(state.drawerId || state.drawerMonth);
 }
 
-/** The record a PUT edits, as this window last saw it (sent along so HELM can spot a clash). */
+/** The record a PUT edits, as this window last saw it (sent along so Scylla can spot a clash). */
 function editedRecord(path) {
   const [, kind, id] = /^\/(movements|deals|tank-legs|delivery-units)\/(\d+)$/.exec(path) || [];
   if (!kind || !current) return null;
@@ -331,7 +331,7 @@ function renderHead() {
       h('button', { class: 'btn xs', title: 'Copy as a New Deal movement (trade numbers cleared)', onclick: duplicate }, 'Duplicate'),
       h('button', { class: 'btn xs danger', onclick: remove }, 'Delete'),
       h('button', { class: 'btn xs close', title: 'Return to the underlying view (Esc)', onclick: closeDrawer },
-        ({ todo: '← To Do', terms: '← Terms', tanks: '← Tank Projection', terminal: '← Terminal', coas: '← COAs', charybdis: '← Charybdis' })[state.view] || '✕ Close')),
+        ({ terms: '← Terms', tanks: '← Tank Projection', terminal: '← Terminal', coas: '← COAs', charybdis: '← Charybdis' })[state.view] || '✕ Close')),
     h('div', { class: 'meta-line' },
       h('span', { class: 'code' }, m.move_code),
       h('span', {}, `${fmtDay(m.move_date)} ${year}`),
@@ -355,7 +355,7 @@ async function duplicate() {
 }
 
 async function remove() {
-  const ok = await confirmDialog(`Delete ${current.move_code}? Its deal and tank legs are removed; linked documents wait on the To Do tab to be linked again.`, { okLabel: 'Delete', danger: true });
+  const ok = await confirmDialog(`Delete ${current.move_code}? Its deal and tank legs are removed; linked documents remain unlinked in the document vault.`, { okLabel: 'Delete', danger: true });
   if (!ok) return;
   const id = current.id;
   await del(`/movements/${id}`);
@@ -1515,7 +1515,7 @@ function renderDocuments() {
     h('button', { class: 'btn xs', title: `Copy ${d.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(d.id, d.filename) }, 'Copy'),
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
-      class: 'btn xs', title: 'Take it off this movement; it then waits on the To Do tab to be linked',
+      class: 'btn xs', title: 'Take it off this movement; it stays unlinked in the document vault',
       onclick: async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;

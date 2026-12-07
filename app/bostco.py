@@ -2,7 +2,7 @@
 Kinder Morgan Portal Line Segment CSV reconciler, and cross-terminal delay intelligence.
 
 Operational milestones (nominated, cleared, tendered/NOR, berthed, commenced, completed,
-line cleared, mid-op pauses) and structured delay attribution work across every HELM
+line cleared, mid-op pauses) and structured delay attribution work across every Scylla
 location (BOSTCO, HOFTI, MT AIRY, FREEPORT, ROCKY POINT, ...). Piping corridors,
 Line Segment CSV reconciliation, 1x nominal shell Prepaid Throughput, and Contract 24-0019
 TSA clauses activate specifically when location == 'BOSTCO'.
@@ -1644,7 +1644,7 @@ def _corridor_matches_mtype(
 
 
 def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list[dict[str, Any]]:
-    """Rank candidate HELM BOSTCO movements for a portal ORDER_NBR closeout."""
+    """Rank candidate Scylla BOSTCO movements for a portal ORDER_NBR closeout."""
     close_dt = parse_dt(order_row["closeout_iso"])
     close_day = close_dt.date() if close_dt else None
     corridor_id = order_row["corridor_id"]

@@ -1,5 +1,5 @@
 """BOSTCO Historical Dock Scheduler copy-paste parser, idempotent SQLite store,
-fuzzy HELM movement matcher, milestone/corridor backfiller, and empirical berth/tank analytics.
+fuzzy Scylla movement matcher, milestone/corridor backfiller, and empirical berth/tank analytics.
 
 Kinder Morgan's BOSTCO portal exposes its "Historical Dock Scheduler" as an HTML table per berth
 with no CSV export button. Operators highlight and copy the portal page text directly. This module:
@@ -8,13 +8,13 @@ with no CSV export button. Operators highlight and copy the portal page text dir
 2. Maps BOSTCO section headers + dock codes + tank grades/volumes to physical `corridor_id`s
    (`BD1A`, `BD1B`, `BD2A`, `BD3A`, `BD3B`, `SD1B_MAIN`, `SD12_SEG`, `SD2A_MAIN`).
 3. Persists rows idempotently in `bostco_dock_logs` via deterministic `row_hash` upserts.
-4. Auto-matches rows to HELM `movements` (`location='BOSTCO'`) across barge abbreviations
+4. Auto-matches rows to Scylla `movements` (`location='BOSTCO'`) across barge abbreviations
    (`K 28750` <-> `Kirby 28750`), multi-barge shorthand (`CBC 339 / CBC 7037` <-> `CBC 339 & 7037`),
    tug prefixes, hull suffixes (`29701B`), spacing/typos (`ECO FUTURE`, `DAIQIRI`, `MMPLP`),
    `±7` day windows, tank overlap, direction, and parcel volume proximity.
 5. Syncs ground-truth `corridor_id`, `multi_grade`, canonical `inspector`, and sub-day operational
    milestones (`tendered_at`, `terminal_cleared_at`, `berthed_at`, `commenced_at`, `completed_at`,
-   `hose_off_at`) onto matched HELM movements, and computes empirical `by_dock` & `tank_dock_matrix`
+   `hose_off_at`) onto matched Scylla movements, and computes empirical `by_dock` & `tank_dock_matrix`
    rollups via `dock_logs_rollup(conn)`.
 """
 from __future__ import annotations
@@ -254,7 +254,7 @@ def is_multi_grade_tanks(tank_ids: list[str]) -> bool:
 
 
 def canonical_inspector(raw_inspector: str | None) -> str | None:
-    """Map Kinder Morgan portal inspection company strings to HELM's canonical INSPECTORS values."""
+    """Map Kinder Morgan portal inspection company strings to Scylla's canonical INSPECTORS values."""
     if not raw_inspector:
         return None
     u = raw_inspector.strip().upper()
@@ -805,7 +805,7 @@ def score_movement_candidates(
     max_days: int = 7,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
-    """Score BOSTCO HELM movements against a parsed Dock Scheduler entry."""
+    """Score BOSTCO Scylla movements against a parsed Dock Scheduler entry."""
     moves = [
         dict(r)
         for r in conn.execute(
@@ -1029,7 +1029,7 @@ def import_dock_scheduler_text(
     auto_link: bool = True,
     apply_to_movements: bool = True,
 ) -> dict[str, Any]:
-    """Idempotently parse & persist BOSTCO Historical Dock Scheduler text, auto-match HELM movements,
+    """Idempotently parse & persist BOSTCO Historical Dock Scheduler text, auto-match Scylla movements,
     and optionally backfill/sync berth corridors, multi-grade flags, inspectors, and operational milestones."""
     ensure_dock_log_table(conn)
     parsed = parse_bostco_dock_scheduler(raw_text)
@@ -1225,7 +1225,7 @@ def link_dock_log(
     movement_id: int | None,
     apply_to_movement: bool = True,
 ) -> dict[str, Any]:
-    """Manually link (or unlink when `movement_id=None`) a `bostco_dock_logs` row to a HELM movement."""
+    """Manually link (or unlink when `movement_id=None`) a `bostco_dock_logs` row to a Scylla movement."""
     ensure_dock_log_table(conn)
     row = conn.execute("SELECT * FROM bostco_dock_logs WHERE id = ?", (dock_log_id,)).fetchone()
     if not row:

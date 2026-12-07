@@ -1,4 +1,4 @@
-// HELM Terminal Workbench (Tab 8 + ?popout=terminal)
+// Scylla Terminal Workbench (Tab 8 + ?popout=terminal)
 // Modular controller for BOSTCO Oil-Flow Schematic, Berth Swimlanes, Contextual Inspector,
 // Cross-Terminal Delay Ledger, Kinder Morgan Historical Dock Scheduler Log & SCADA CSV Audit.
 import { api, get, post, put, del, download } from './api.js';
@@ -125,8 +125,8 @@ function openDockPasteModal() {
     wide: true,
     body: h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
       h('div', { class: 'small muted' },
-        'Reads the Kinder Morgan Dock Scheduler tables for every dock, skips visits already imported, matches each visit to its HELM movement, and fills in the actual berth and pump times and the dock used. Tip: you can also press ',
-        h('b', {}, 'Ctrl+V'), ' anywhere on HELM when not typing in a field.'),
+        'Reads the Kinder Morgan Dock Scheduler tables for every dock, skips visits already imported, matches each visit to its Scylla movement, and fills in the actual berth and pump times and the dock used. Tip: you can also press ',
+        h('b', {}, 'Ctrl+V'), ' anywhere on Scylla when not typing in a field.'),
       ta),
     actions: [
       { label: 'Cancel' },
@@ -215,7 +215,7 @@ export async function exportTerminalXlsx() {
   const m = selectedMonth || (state.meta?.today || '').slice(0, 7);
   const q = m ? `?month=${encodeURIComponent(m)}` : '';
   const todayStr = state.meta?.today || new Date().toISOString().slice(0, 10);
-  await download(`/terminal/export.xlsx${q}`, `HELM_Terminal_Delay_Evidence_${todayStr}.xlsx`);
+  await download(`/terminal/export.xlsx${q}`, `Scylla_Terminal_Delay_Evidence_${todayStr}.xlsx`);
   toast('Downloaded Delay, Dock Log & Berth Evidence .xlsx');
 }
 
@@ -320,10 +320,10 @@ function renderToolbar() {
     !pop
       ? h('button', {
           class: 'btn xs',
-          title: 'Open Terminal site map & schedule in a second-monitor window synced live with HELM',
-          onclick: () => window.open('/?popout=terminal', 'helm-terminal-studio', 'width=1560,height=920,resizable=yes,scrollbars=yes'),
+          title: 'Open Terminal site map & schedule in a second-monitor window synced live with Scylla',
+          onclick: () => window.open('/?popout=terminal', 'scylla-terminal-studio', 'width=1560,height=920,resizable=yes,scrollbars=yes'),
         }, 'Pop out ↗')
-      : h('span', { class: 'pill ok', title: 'Synced live with main HELM window' }, '● Live Sync'));
+      : h('span', { class: 'pill ok', title: 'Synced live with main Scylla window' }, '● Live Sync'));
 }
 
 // ================================================================
@@ -1012,7 +1012,7 @@ function renderPortalSubview() {
                 h('th', { class: 'num' }, 'Pre-Pump Hold'),
                 h('th', { class: 'num' }, 'Rate bbl/h'),
                 h('th', {}, 'Inspector'),
-                h('th', {}, 'Linked HELM Move'))),
+                h('th', {}, 'Linked Scylla Move'))),
               h('tbody', {}, filteredEntries.map((e) => {
                 const linkSel = h('select', { style: { maxWidth: '175px', fontSize: '11px', padding: '1px 4px' } },
                   options(bostcoMoveChoices, e.movement_id ? String(e.movement_id) : ''));
@@ -1152,7 +1152,7 @@ function renderScadaAndShellElements() {
               h('thead', {}, h('tr', {},
                 h('th', {}, 'Order #'), h('th', {}, 'Closeout'), h('th', { title: 'Worked out from the SCADA segment names and their line-fill volumes' }, 'Line'),
                 h('th', { class: 'num' }, 'Line BBL'),
-                h('th', {}, 'Physical Pipe Chain'), h('th', {}, 'HELM Movement'))),
+                h('th', {}, 'Physical Pipe Chain'), h('th', {}, 'Scylla Movement'))),
               h('tbody', {}, [...filteredOrders].reverse().map((o) => {
                 const linkSel = h('select', { style: { maxWidth: '210px', fontSize: '11.5px', padding: '2px 5px' } },
                   options(bostcoMoveChoices, o.movement_id ? String(o.movement_id) : ''));
@@ -1182,6 +1182,6 @@ function renderScadaAndShellElements() {
                   h('td', { class: 'mono small desc', title: o.route_chain }, o.route_chain),
                   h('td', {}, linkSel, ' ', h('button', { class: 'btn xs', onclick: () => reviewSource('line', o.order_nbr) }, 'Review')));
               })))
-          : h('div', { class: 'empty' }, 'Drop Kinder Morgan Line Segment.csv above to link SCADA orders and closeout timestamps to HELM movements.'))),
+          : h('div', { class: 'empty' }, 'Drop Kinder Morgan Line Segment.csv above to link SCADA orders and closeout timestamps to Scylla movements.'))),
   ];
 }

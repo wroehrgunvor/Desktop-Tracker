@@ -463,7 +463,7 @@ function renderDocumentsSection() {
     h('button', { class: 'btn xs', title: `Copy ${d.filename} to clipboard — press Ctrl+V in Outlook to attach`, onclick: () => copyDoc(d.id, d.filename) }, 'Copy'),
     h('button', { class: 'btn xs host-only', title: 'Show in Explorer', onclick: () => post(`/documents/${d.id}/reveal`).catch((e) => toast(e.message, { kind: 'error' })) }, 'Folder'),
     h('button', {
-      class: 'btn xs', title: 'Remove from this month-end; file waits on the To Do tab',
+      class: 'btn xs', title: 'Remove from this month-end; file stays unlinked in the document vault',
       onclick: async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;

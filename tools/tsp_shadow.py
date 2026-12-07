@@ -1,4 +1,4 @@
-"""Offline binary blend trial. No imports from HELM and no write access to its database.
+"""Offline binary blend trial. No imports from Scylla and no write access to its database.
 
 freeze: lock predictions using retained-stock results already available.
 score: compare that file with later lab reports without fitting anything to them.

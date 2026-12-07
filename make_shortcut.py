@@ -1,4 +1,4 @@
-"""Make the "HELM" shortcut (Atlas holding up the Centalion shield) on the Desktop and in the Start menu.
+"""Make the "Scylla" shortcut on the Desktop and in the Start menu.
 
 Run it again if the project folder is moved:   .venv\\Scripts\\python.exe make_shortcut.py
 
@@ -18,10 +18,10 @@ from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-NAME = "HELM"
-FULL_NAME = "HELM - Hub for Logistics, Execution, and Movements"
-EARLIER_NAMES = ("Fuel Oil Ops Tracker",)
-ICON = ROOT / "static" / "img" / "helm.ico"
+NAME = "Scylla"
+FULL_NAME = "Scylla - Fuel Oil Operations Tracker"
+EARLIER_NAMES = ("HELM", "Fuel Oil Ops Tracker")
+ICON = ROOT / "static" / "img" / "scylla.ico"
 # Edge names an --app window after the page address without its port ("127.0.0.1_/") and the profile
 # folder it runs in ("EdgeProfile", see run_tracker.pyw). Measured on Edge, on two different ports.
 APP_ID = "MSEdge.127.0.0.1_/.EdgeProfile.Default"

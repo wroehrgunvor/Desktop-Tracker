@@ -64,6 +64,8 @@ SPECS = {
     "s_value": ("S-value (ASTM D7157)", "", (0.5, 10)),
     "p_value": ("P-value (Shell stability)", "", (0.5, 10)),
     "spot_test": ("Spot test (ASTM D4740)", "rating", (1, 5)),
+    "bmci": ("BMCI (aromaticity index)", "", (0, 200)),
+    "watson_k": ("Watson K factor", "", (8, 15)),
     "vanadium": ("Vanadium", "mg/kg", (0, 3000)),
     "sodium": ("Sodium", "mg/kg", (0, 3000)),
     "alsi": ("Aluminium + silicon", "mg/kg", (0, 3000)),
@@ -150,6 +152,12 @@ _ALIASES = {
     "spot test": "spot_test",
     "spot rating": "spot_test",
     "d4740": "spot_test",
+    "bmci": "bmci",
+    "bureau of mines correlation index": "bmci",
+    "watson k": "watson_k",
+    "watson factor": "watson_k",
+    "uop k": "watson_k",
+    "kw": "watson_k",
     "v": "vanadium",
     "na": "sodium",
     "al+si": "alsi",
@@ -199,6 +207,8 @@ _ASSAY_NAMES = [
     ("s_value", r"\bS[\s-]+value\b"),
     ("p_value", r"\bP[\s-]+value\b|\bpeptization\s+value\b|\bSMS[\s-]*1600\b"),
     ("spot_test", r"\bspot\s*(?:test|rating|compatibility|number|no\.?)\b|\bASTM\s*D[\s-]*4740\b"),
+    ("bmci", r"\bBMCI\b|bureau\s+of\s+mines\s+correlation\s+index"),
+    ("watson_k", r"\b(?:watson|uop)\s*k(?:\s+factor)?\b|\bK_?W\b"),
     ("sediment", rf"\b{_SED}(?:\s+by\s+extraction)?\b"),
     ("asphaltenes", r"\basphaltenes?\b"),
 ]
@@ -1028,7 +1038,7 @@ def find_unit_info(filename: str, text: str, known_units: list[str] | tuple[str,
             unit_names = [f"MT {unit_names[0].upper()}"]
             unit_type = "VESSEL"
 
-    # 2. Known unit names (from the open movement or HELM's history) in filename or text
+    # 2. Known unit names (from the open movement or Scylla's history) in filename or text
     if not unit_names and known_units:
         for where in (filename, head):
             up = where.upper()

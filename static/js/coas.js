@@ -36,7 +36,7 @@ export const SPEC_PRIORITY = [
   'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
   'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc', 'potassium', 'copper',
   'chlorides', 'nitrogen', 'flash', 'pour', 'cloud', 'aniline', 'water', 'bsw', 'tsp', 'tsa', 'tse', 'sediment',
-  'spot_test', 'sbn', 'in_num', 's_value', 'p_value',
+  'spot_test', 'sbn', 'in_num', 's_value', 'p_value', 'bmci', 'watson_k',
   'ash', 'asphaltenes', 'asphaltenes_c5', 'asphaltenes_c7', 'saturates', 'n_paraffins', 'aromatics', 'resins',
   'density', 'h2s', 'h2s_vapor', 'tan', 'ccai',
   // legacy aliases
@@ -53,7 +53,7 @@ const SPEC_SHORT = {
   chlorides: 'Cl', nitrogen: 'N',
   flash: 'Flash', pour: 'Pour', cloud: 'Cloud', aniline: 'Aniline',
   water: 'Water', bsw: 'BS&W', tsp: 'TSP', tsa: 'TSA', tse: 'TSE', sediment: 'Sed (unspec.)',
-  spot_test: 'Spot', sbn: 'SBN', in_num: 'IN', s_value: 'S-val', p_value: 'P-val',
+  spot_test: 'Spot', sbn: 'SBN', in_num: 'IN', s_value: 'S-val', p_value: 'P-val', bmci: 'BMCI', watson_k: 'Watson K',
   asphaltenes_c5: 'C5 Asph', asphaltenes_c7: 'C7 Asph', saturates: 'Saturates', n_paraffins: 'n-Paraffins',
   aromatics: 'Aromatics', resins: 'Resins',
   ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', h2s_vapor: 'H2S vap', tan: 'TAN', ccai: 'CCAI',
@@ -229,7 +229,7 @@ function renderModeBar() {
     waitCount
       ? h('button', {
           class: 'pill warn coa-wait-pill',
-          title: 'COA / COQ files in HELM not yet filed against a shore tank or cargo / parcel',
+          title: 'COA / COQ files in Scylla not yet filed against a shore tank or cargo / parcel',
           onclick: () => setMode('tanks'),
         }, `${waitCount} unfiled COA${waitCount > 1 ? 's' : ''}`)
       : null,
@@ -318,14 +318,14 @@ function renderTanks() {
       keys.length ? null : h('div', { class: 'empty' }, 'No tank certificates filed yet. Drop the first one above.')));
 }
 
-/** COA / COQ files that are in HELM (often on a movement) but whose specs have not been filed yet. */
+/** COA / COQ files that are in Scylla (often on a movement) but whose specs have not been filed yet. */
 function renderWaiting() {
   const docs = data.waiting;
   els.waiting.classList.toggle('hidden', !docs.length);
   if (!docs.length) return;
   const moveOpts = (data.movements || []).map((m) => [String(m.id), movementOptionLabel(m)]);
   els.waiting.replaceChildren(
-    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in HELM whose specs have not been filed against a shore tank or cargo / parcel')),
+    h('h3', {}, `Not yet filed (${docs.length})`, h('span', { class: 'small muted' }, 'COA / COQ files in Scylla whose specs have not been filed against a shore tank or cargo / parcel')),
     h('div', { class: 'coa-waiting' }, docs.map((d) => {
       const moveSel = h('select', {
         class: 'wait-move-sel',
@@ -926,7 +926,7 @@ async function dropped(files) {
   await refreshBoard().catch(() => {});
   for (const x of results) {
     if (x.status === 'duplicate') {
-      toast(`${x.filename} is already in HELM${x.linked_to ? ` (on ${x.linked_to})` : ''} — showing it`, { kind: 'warn', timeout: 7000 });
+      toast(`${x.filename} is already in Scylla${x.linked_to ? ` (on ${x.linked_to})` : ''} — showing it`, { kind: 'warn', timeout: 7000 });
     }
     if (activeMode === 'units') {
       const saved = await unitCoaDialog({ documentId: x.document_id });

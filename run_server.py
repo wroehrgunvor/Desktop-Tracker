@@ -1,4 +1,4 @@
-"""Headless server launcher for HELM (Linux, Docker, or Windows Server).
+"""Headless server launcher for Scylla (Linux, Docker, or Windows Server).
 
 Runs FastAPI/Uvicorn as a single-worker multi-user web service (`FOT_SERVER_MODE=1`) without
 opening a local browser window or relying on desktop OS helpers. Local desktop mode
@@ -47,7 +47,7 @@ def setup_logging() -> RotatingFileHandler:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run HELM in headless multi-user server mode.")
+    parser = argparse.ArgumentParser(description="Run Scylla in headless multi-user server mode.")
     parser.add_argument(
         "--host",
         default=os.environ.get("FOT_HOST", "0.0.0.0"),
@@ -145,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         app.state.port = args.port
 
         log.info(
-            "Starting HELM server (version %s) on %s:%s | db=%s | storage=%s | tz=%s",
+            "Starting Scylla server (version %s) on %s:%s | db=%s | storage=%s | tz=%s",
             sharing.APP_VERSION,
             args.host,
             args.port,

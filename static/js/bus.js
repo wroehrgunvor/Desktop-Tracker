@@ -1,7 +1,7 @@
-// Instant (<5 ms) same-PC cross-window messaging between the main HELM window and a detached Charybdis window.
+// Instant (<5 ms) same-PC cross-window messaging between the main Scylla window and a detached Charybdis window.
 // Uses BroadcastChannel when available, so two windows on the same PC stay in lockstep even when network sharing is off.
 
-const CHANNEL_NAME = 'helm-charybdis-sync-v1';
+const CHANNEL_NAME = 'scylla-charybdis-sync-v1';
 let chan = null;
 const handlers = new Map();
 const peerWindows = new Map(); // clientId -> { role: 'main' | 'charybdis', ts }

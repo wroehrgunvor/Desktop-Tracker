@@ -1,5 +1,5 @@
 // Calculator modal: unit conversion by API gravity, density ↔ API, and API / viscosity price adjustments.
-// Stateful in memory until HELM is closed; opens over any view or movement without losing your place.
+// Stateful in memory until Scylla is closed; opens over any view or movement without losing your place.
 import { h, setChildren, parseNumber, options } from './util.js';
 import { openModal } from './modals.js';
 import {
@@ -484,7 +484,7 @@ function ensureCalcDom() {
     bannerEl,
     h('div', { class: 'adj-layout' }, h('div', { class: 'adj-col' }, cPanel, dPanel), aPanel, vPanel),
     h('div', { class: 'adj-foot small muted', style: { marginTop: '8px' } },
-      'Scratchpad calculator: values stay here while HELM is open and are not saved to the database. Tick ',
+      'Scratchpad calculator: values stay here while Scylla is open and are not saved to the database. Tick ',
       h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'),
       ' on a deal leg to flag a contract price adjustment.'));
   return calcDom;

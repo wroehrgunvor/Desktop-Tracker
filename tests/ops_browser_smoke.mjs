@@ -170,7 +170,7 @@ await isolatedSmoke(async ({base, api, main, pop, close, fixtureFile, errors}) =
     const amount = css('input.chy-qty-inp');
     assert.equal(await p.evaluate(`${amount}.value`),'2900');
     await setText(p,amount,'1750');
-    await p.click(contains('button','Push to HELM Schedule'));
+    await p.click(contains('button','Push to Scylla Schedule'));
     await p.expect(`$('.modal .term-modal-preview')?.innerText.includes(${q(f.blend.move_code)}) &&
       $$('.modal .pv-row').some(e=>e.innerText.includes('30-1') && /[-−]2,900\\s*→\\s*[-−]1,750/.test(e.innerText))`,
       'correct movement and signed before/after draw');

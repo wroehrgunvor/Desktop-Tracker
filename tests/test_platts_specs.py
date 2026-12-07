@@ -204,7 +204,7 @@ class PlattsSpecsTest(unittest.TestCase):
             }).json()
 
             # Add 2 barges: Barge A has 0.54% S (OFF-SPEC), Barge B has 0.42% S -> composite is 0.48% S (within 0.50%),
-            # yet HELM must still flag Barge A's individual 0.54% S breach!
+            # yet Scylla must still flag Barge A's individual 0.54% S breach!
             c.post(f"/api/movements/{m['id']}/units", json={
                 "unit_type": "BARGE", "name": "KIRBY 28101", "volume_bbl": 25000, "sample_date": "2026-11-24",
                 "specs": [

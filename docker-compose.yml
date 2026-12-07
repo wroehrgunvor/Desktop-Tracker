@@ -1,7 +1,7 @@
 services:
-  helm:
+  scylla:
     build: .
-    container_name: helm-tracker
+    container_name: scylla-tracker
     restart: unless-stopped
     ports:
       - "${FOT_BIND_IP:-127.0.0.1}:${FOT_PORT:-8765}:8765"

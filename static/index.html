@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <!-- Blank title and transparent icon so Edge's --app window bar (with minimize/close) stays empty;
        an empty <title> makes Edge show the localhost address instead, and no <link rel="icon"> shows a generic globe.
-       The HELM mark and name sit in .topbar below, and the shortcut made by make_shortcut.py carries helm.ico. -->
+       The Scylla mark and name sit in .topbar below, and the shortcut made by make_shortcut.py carries scylla.ico. -->
   <title>&#8203;</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" type="image/png" sizes="32x32" href="/static/img/blank-32.png">
@@ -25,35 +25,33 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand" title="Hub for Logistics, Execution, and Movements"><span class="brand-dot"></span>HELM</div>
-    <div class="charybdis-pop-brand" title="Charybdis — HELM Blending Workbench"><span class="charybdis-whirl">◎</span>CHARYBDIS <span class="small muted" style="font-weight:500">· HELM Blending</span></div>
-    <div class="terminal-pop-brand" title="BOSTCO Terminal — Physical Site Map, Berth Schedule & Delay Ledger"><span class="terminal-whirl">⛓</span>BOSTCO TERMINAL <span class="small muted" style="font-weight:500">· HELM Execution</span></div>
+    <div class="brand" title="Scylla — Fuel Oil Operations Tracker"><span class="brand-dot"></span>SCYLLA</div>
+    <div class="charybdis-pop-brand" title="Charybdis — Scylla Blending Workbench"><span class="charybdis-whirl">◎</span>CHARYBDIS <span class="small muted" style="font-weight:500">· Scylla Blending</span></div>
+    <div class="terminal-pop-brand" title="BOSTCO Terminal — Physical Site Map, Berth Schedule & Delay Ledger"><span class="terminal-whirl">⛓</span>BOSTCO TERMINAL <span class="small muted" style="font-weight:500">· Scylla Execution</span></div>
     <nav class="tabs" id="tabs">
       <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
-      <button data-view="todo" title="Every open action in the order it is needed, and unlinked documents (press 3)">To Do <span class="count" id="unassigned-count" title="Documents waiting to be linked to a movement"></span></button>
-      <button data-view="terms" title="Manage term contracts, monthly targets, volume shifts between deals, and scheduled liftings (press 4)">Term Contracts</button>
-      <button data-view="coas" title="Shore tank certificates & Cargo & Parcel Quality tracker (vessel, barge, rail, truck & transfer COAs) + Excel export (press 5)">COAs</button>
-      <button data-view="charybdis" title="Charybdis blending workbench, Refutas/OMS recipe optimizer, and Potential Blends library (press 6)">Charybdis</button>
-      <button data-view="terminal" title="BOSTCO physical terminal map, berth/line schedule, Portal CSV reconciler & delay ledger (press 7)">Terminal <span class="count" id="terminal-alert-count" title="Active berth/line or TSA schedule alerts"></span></button>
+      <button data-view="terms" title="Manage term contracts, monthly targets, volume shifts between deals, and scheduled liftings (press 3)">Term Contracts</button>
+      <button data-view="coas" title="Shore tank certificates & Cargo & Parcel Quality tracker (vessel, barge, rail, truck & transfer COAs) + Excel export (press 4)">COAs</button>
+      <button data-view="charybdis" title="Charybdis blending workbench, Refutas/OMS recipe optimizer, and Potential Blends library (press 5)">Charybdis</button>
+      <button data-view="terminal" title="BOSTCO physical terminal map, berth/line schedule, Portal CSV reconciler & delay ledger (press 6)">Terminal <span class="count" id="terminal-alert-count" title="Active berth/line or TSA schedule alerts"></span></button>
     </nav>
     <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
     <button id="btn-backup" class="sync-btn" title="Back up to OneDrive now (Ctrl+S)"><span id="backup-pill">Backup…</span></button>
     <button id="btn-calc" class="btn" title="Convert bbl ↔ mt by API/SG and work out API or viscosity price sliders (C)">Calculator</button>
-    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination, inspector report, or BOSTCO Line Segment CSV — drop files anywhere on HELM.">Read email / PDF…</button>
+    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination, inspector report, or BOSTCO Line Segment CSV — drop files anywhere on Scylla.">Read email / PDF…</button>
     <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt,.tsv,.csv">
     <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
     <button id="btn-new" class="btn primary" title="Add a row to the schedule (N)">+ New Movement</button>
     <button id="btn-settings" class="btn ghost icon" title="Settings, tanks and restore">⚙</button>
-    <button id="btn-help" class="btn ghost icon" title="How to read HELM, and keyboard shortcuts (?)">?</button>
+    <button id="btn-help" class="btn ghost icon" title="How to read Scylla, and keyboard shortcuts (?)">?</button>
   </header>
 
   <div id="route-bar" class="hidden"><button class="linkbtn" id="route-back" type="button"></button></div>
   <main>
     <section id="view-board" class="view active"></section>
     <section id="view-tanks" class="view"></section>
-    <section id="view-todo" class="view"></section>
     <section id="view-terms" class="view"></section>
     <section id="view-coas" class="view"></section>
     <section id="view-charybdis" class="view"></section>

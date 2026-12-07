@@ -902,9 +902,9 @@ TODO_TEXT = {
 PAPERWORK_KEYS = {"Linkage": "linkage", "Actual bbl": "actuals", FINAL_REPORT: "report"}
 # Deal legs ticked as having a price adjustment: the box on the leg, the To Do key, what the line calls it, and its hint.
 ADJUSTMENT_HINT = ("Open Calculator with this deal leg and the final inspection figures. "
-                   "HELM keeps no prices, so tick this line off once it is settled.")
+                   "Scylla keeps no prices, so tick this line off once it is settled.")
 FLASH_ADJUSTMENT_HINT = ("Work it out from the final inspection figures. "
-                         "HELM keeps no prices, so tick this line off once it is settled.")
+                         "Scylla keeps no prices, so tick this line off once it is settled.")
 ADJUSTMENTS = (
     ("api_slider", "api_adj", "API", ADJUSTMENT_HINT),
     ("visc_slider", "visc_adj", "viscosity", ADJUSTMENT_HINT),

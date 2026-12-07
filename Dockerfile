@@ -15,21 +15,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 helm \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/sh helm \
+    && groupadd --gid 1000 scylla \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/sh scylla \
     && mkdir -p /app /data/home /data/db /data/storage \
-    && chown -R helm:helm /app /data
+    && chown -R scylla:scylla /app /data
 
 WORKDIR /app
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt
 
-COPY --chown=helm:helm app ./app
-COPY --chown=helm:helm static ./static
-COPY --chown=helm:helm run_server.py importer.py ./
+COPY --chown=scylla:scylla app ./app
+COPY --chown=scylla:scylla static ./static
+COPY --chown=scylla:scylla run_server.py importer.py ./
 
-USER helm
+USER scylla
 
 EXPOSE 8765
 

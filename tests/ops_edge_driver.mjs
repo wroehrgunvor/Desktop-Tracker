@@ -97,7 +97,7 @@ class Page {
     await this.send('Page.navigate', { url: 'about:blank' });
     await this.expect(`location.href==='about:blank'`, 'reset page');
     await this.send('Page.navigate', { url });
-    await this.expect(`location.href===${JSON.stringify(url)} && $('.month-end-row') && $('.sync-btn')`, 'boot HELM');
+    await this.expect(`location.href===${JSON.stringify(url)} && $('.month-end-row') && $('.sync-btn')`, 'boot Scylla');
   }
   async describe() {
     return this.evaluate(`({url:location.href, view:$('.view.active')?.id, focus:document.activeElement?.outerHTML.slice(0,200),
@@ -121,7 +121,7 @@ function stop(child) {
 export async function isolatedSmoke(run) {
   assert.equal(process.platform, 'win32', 'This runner uses the local Windows project .venv and Edge');
   assert(edge && existsSync(python) && typeof WebSocket === 'function', 'Requires Edge, .venv, and Node 22+');
-  const tmp = await mkdtemp(path.join(tmpdir(), 'helm-ops-smoke-'));
+  const tmp = await mkdtemp(path.join(tmpdir(), 'scylla-ops-smoke-'));
   const home = path.join(tmp, 'home'), cloud = path.join(tmp, 'cloud'), db = path.join(home, 'smoke.db');
   const profile = path.join(tmp, 'edge');
   const children = [];
@@ -149,7 +149,7 @@ export async function isolatedSmoke(run) {
     function live(child) {
       if (child.exitCode !== null) throw Error(`Child exited ${child.exitCode}: ${child.log}`);
     }
-    // Uvicorn owns the port from allocation onwards; never probe a well-known/user HELM port.
+    // Uvicorn owns the port from allocation onwards; never probe a well-known/user Scylla port.
     const base = await until('isolated uvicorn startup', () => {
       live(server); return server.log.match(/Uvicorn running on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     }, 35000);
@@ -161,7 +161,7 @@ export async function isolatedSmoke(run) {
     };
     const settings = await api('/settings');
     assert.deepEqual([settings.app_home, settings.active_db_path, settings.cloud_root].map(v=>path.resolve(v)),
-      [home, db, cloud], 'refusing to seed a different HELM installation');
+      [home, db, cloud], 'refusing to seed a different Scylla installation');
     assert.equal((await api('/board')).movements.length, 0, 'expected a new, empty operational database');
     const browser = launch(edge, ['--headless=new', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
       `--user-data-dir=${profile}`, '--window-size=1600,1000', '--no-first-run', '--disable-extensions',

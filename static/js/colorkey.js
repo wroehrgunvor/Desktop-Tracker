@@ -92,7 +92,7 @@ export function colorKeyBody() {
           h('span', { class: 'ind-tag adj-tag', title: 'API gravity price slider' }, 'A'),
           h('span', { class: 'ind-tag adj-tag', title: 'Viscosity price slider' }, 'V'),
           h('span', { class: 'ind-tag adj-tag', title: 'Flash point price slider' }, 'F'))),
-      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are HELM\'s own. ',
+      h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are Scylla\'s own. ',
         Object.values(state.meta.added || {}).some((list) => list.length) ? 'Entries added in Settings are slate grey.' : null)));
 }
 

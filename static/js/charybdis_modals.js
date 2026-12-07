@@ -1,5 +1,5 @@
 // Charybdis Modal Dialogs — Cargo / Parcel Picker, Spot COA Intake, Stream COA Editor,
-// Custom Spec Limits, Push to HELM Schedule, Duplicate / Scale, Side-by-Side Compare & Post-Blend Lab Backcast.
+// Custom Spec Limits, Push to Scylla Schedule, Duplicate / Scale, Side-by-Side Compare & Post-Blend Lab Backcast.
 
 import { get, post, put } from './api.js';
 import { h, setChildren, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
@@ -595,7 +595,7 @@ export function openPushToScheduleModal({ ctx, draft, onPushed, onViewMove } = {
   syncPushForm();
 
   openModal({
-    title: 'Push Blend from Charybdis to HELM Schedule',
+    title: 'Push Blend from Charybdis to Scylla Schedule',
     wide: true,
     body: h('div', {},
       h('div', { class: 'chy-f' }, h('label', {}, 'Push Action'), modeSel),
@@ -603,7 +603,7 @@ export function openPushToScheduleModal({ ctx, draft, onPushed, onViewMove } = {
     actions: [
       { label: 'Cancel' },
       {
-        label: 'Push to HELM',
+        label: 'Push to Scylla',
         primary: true,
         run: async () => {
           if (targetsExisting() && (!preview || preview.conflicts.length)) throw new Error('Review the allocation preview before applying these draws.');
@@ -696,7 +696,7 @@ export async function openBackcastModal(b, { ctx, onUpdated } = {}) {
   const forecasts = b.forecast_versions || [];
   const typeNames = { unknown: 'Unknown', hand_blend: 'Hand blend', level_sample: 'Level sample', final_composite: 'Final composite' };
   const timingNames = {
-    before_coa_filing: 'Saved before this report and its source file were filed in HELM; external timing not verified',
+    before_coa_filing: 'Saved before this report and its source file were filed in Scylla; external timing not verified',
     before_link_only: 'Saved before linking; external report timing not verified',
     coa_already_filed: 'Retrospective or uncertain: certificate or source document was already on file',
     historical_unknown: 'Historical: pre-result timing and model version unknown',

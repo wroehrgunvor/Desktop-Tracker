@@ -1,6 +1,6 @@
 # Local TSP shadow trial: 200-7 × 100-16
 
-This trial asks whether a curve drawn through **measured thermal TSP** results predicts a blind ratio better than the mass-weighted neat-stock baseline. It is not a new Studio model or evidence that the final cargo meets a contract. The scripts read local files; they do not read or update HELM, place lab orders, or change recipes.
+This trial asks whether a curve drawn through **measured thermal TSP** results predicts a blind ratio better than the mass-weighted neat-stock baseline. It is not a new Studio model or evidence that the final cargo meets a contract. The scripts read local files; they do not read or update Scylla, place lab orders, or change recipes.
 
 ## What to collect
 1. Identify the two **retained stock lots**, their source COAs, and the actual preparation basis. For a volume trial record measured stock densities (kg/m³) at the same reference temperature as the volumes. A change of tank contents is a new lot, even with the same tank number.

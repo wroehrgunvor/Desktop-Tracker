@@ -74,7 +74,7 @@ async def lifespan(app: FastAPI):
 
 
 # No interactive API pages: once the tracker is shared they would be open to anyone on the network.
-app = FastAPI(title="HELM", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="Scylla", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 # The launcher sets these for a real run; on their own they describe a tracker only this PC can reach.
 app.state.hosting = False
 app.state.port = None
@@ -170,7 +170,7 @@ async def gatekeeper(request: Request, call_next):
                         who.is_admin = _resolve_server_admin(settings, who.name, token_admin)
                     if path != "/api/session":
                         if who.name is None:
-                            return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
+                            return _refuse(401, "Sign in with the Scylla passcode", sign_in=True)
                         if _desktop_only(path):
                             return _refuse(403, "This desktop-only action is disabled on the server; use browser open or download instead")
                         if _admin_only(path) and not who.is_admin:
@@ -186,7 +186,7 @@ async def gatekeeper(request: Request, call_next):
                 who.name = sharing.read_token(request.cookies.get(sharing.COOKIE), settings)
                 if path != "/api/session":
                     if who.name is None:
-                        return _refuse(401, "Sign in with the HELM passcode", sign_in=True)
+                        return _refuse(401, "Sign in with the Scylla passcode", sign_in=True)
                     if _host_only(path):
                         return _refuse(403, "That can only be done on the host PC")
         # A web page somewhere else must not be able to post to the tracker through this browser.
@@ -199,7 +199,7 @@ async def gatekeeper(request: Request, call_next):
                 if fwd_host:
                     allowed_hosts.add(fwd_host)
             if origin_host not in allowed_hosts:
-                return _refuse(403, "Request refused: it did not come from the HELM window")
+                return _refuse(403, "Request refused: it did not come from the Scylla window")
 
     token = sharing.enter(who)
     try:
@@ -3794,6 +3794,10 @@ _SHORTHAND_ALIASES = {
     "spottest": ("spot_test", "Spot test (ASTM D4740)", "rating"),
     "spotrating": ("spot_test", "Spot test (ASTM D4740)", "rating"),
     "d4740": ("spot_test", "Spot test (ASTM D4740)", "rating"),
+    "bmci": ("bmci", "BMCI (aromaticity index)", ""),
+    "watsonk": ("watson_k", "Watson K factor", ""),
+    "uopk": ("watson_k", "Watson K factor", ""),
+    "kw": ("watson_k", "Watson K factor", ""),
     "c5": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
     "asphaltenesc5": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
     "c5asphaltenes": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
@@ -6061,7 +6065,7 @@ def charybdis_allocation_preview(payload: dict = Body(...)):
 
 @app.post("/api/charybdis/push")
 def charybdis_push_to_schedule(payload: dict = Body(...)):
-    """Save the blend (if needed) and push its physical tank legs / movement to HELM's main schedule.
+    """Save the blend (if needed) and push its physical tank legs / movement to Scylla's main schedule.
 
     Modes:
       - 'potential_transfer' / 'firm_transfer': Creates a TANK TRANSFER movement (source tanks -, receiving tank +)
@@ -6903,7 +6907,7 @@ def export_terminal_delays_xlsx(month: str | None = None):
     t = today()
     with db.session() as conn:
         xlsx_bytes = export_xlsx.build_delay_workbook_bytes(conn, today=t, month=month)
-    fname = f"HELM_Terminal_Delay_Evidence_{t.isoformat()}.xlsx"
+    fname = f"Scylla_Terminal_Delay_Evidence_{t.isoformat()}.xlsx"
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

@@ -102,13 +102,13 @@ class ServerModeTest(unittest.TestCase):
                 self.assertEqual((r.status_code, r.json().get("sign_in")), (401, True), protected)
 
             # Verify X-Forwarded-Proto: https sets the Secure cookie attribute behind a TLS-terminating proxy.
-            with self.client(LOOPBACK_PROXY, "https-win", base_url="https://helm.centalion.internal") as tls_client:
+            with self.client(LOOPBACK_PROXY, "https-win", base_url="https://scylla.centalion.internal") as tls_client:
                 r_tls = tls_client.post(
                     "/api/session",
                     json={"name": "Sarah", "passcode": TEAM_PASS},
                     headers={"Host": "127.0.0.1:8765", "X-Forwarded-Proto": "https",
-                             "X-Forwarded-Host": "helm.centalion.internal",
-                             "Origin": "https://helm.centalion.internal"},
+                             "X-Forwarded-Host": "scylla.centalion.internal",
+                             "Origin": "https://scylla.centalion.internal"},
                 )
                 self.assertEqual(r_tls.status_code, 200, r_tls.text)
                 self.assertIn("secure", r_tls.headers["set-cookie"].lower())
@@ -118,8 +118,8 @@ class ServerModeTest(unittest.TestCase):
             r_login = op.post(
                 "/api/session",
                 json={"name": "Mark", "passcode": TEAM_PASS},
-                headers={"X-Forwarded-Host": "helm.centalion.internal",
-                         "Origin": "http://helm.centalion.internal"},
+                headers={"X-Forwarded-Host": "scylla.centalion.internal",
+                         "Origin": "http://scylla.centalion.internal"},
             )
             self.assertEqual(r_login.status_code, 200, r_login.text)
             self.assertEqual((r_login.json()["signed_in"], r_login.json()["is_admin"]), (True, False))
@@ -128,7 +128,7 @@ class ServerModeTest(unittest.TestCase):
             r_mv = op.post(
                 "/api/movements",
                 json={"move_date": "2026-11-20", "movement_type": "BARGE", "transport": "KIRBY 28100"},
-                headers={"X-Forwarded-Host": "helm.centalion.internal", "Origin": "http://helm.centalion.internal"},
+                headers={"X-Forwarded-Host": "scylla.centalion.internal", "Origin": "http://scylla.centalion.internal"},
             )
             self.assertEqual(r_mv.status_code, 200, r_mv.text)
             self.assertEqual(r_mv.json()["updated_by"], "Mark")
@@ -136,7 +136,7 @@ class ServerModeTest(unittest.TestCase):
             r_evil = op.post(
                 "/api/movements",
                 json={"move_date": "2026-11-20", "movement_type": "BARGE"},
-                headers={"X-Forwarded-Host": "helm.centalion.internal", "Origin": "https://evil.example"},
+                headers={"X-Forwarded-Host": "scylla.centalion.internal", "Origin": "https://evil.example"},
             )
             self.assertEqual(r_evil.status_code, 403)
 

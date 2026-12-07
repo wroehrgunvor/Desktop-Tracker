@@ -5,7 +5,7 @@ Implements:
     equivalent to OMS omsQLibs Fuel Oil Viscosity Index, plus ASTM D341 Walther cross-temperature translation.
   - OMS Scaled Rankine Flash Point Blending Index (Ethyl x=-0.06, Texaco x=-0.07, or conservative min).
   - OMS Scaled Rankine Pour / Cloud Point Blending Index (Ethyl x=0.08, Generic ASTM D5949, or conservative max).
-  - Volumetric vs. gravimetric mass-balance weighting across HELM's 37-spec COA catalog.
+  - Volumetric vs. gravimetric mass-balance weighting across Scylla's 37-spec COA catalog.
   - Derived ISO 8217 CCAI and Asphaltene / Paraffinic compatibility screening.
   - Expanded Platts Americas specification profiles + custom contract target limits.
   - 2-component closed-form algebraic target inversion, 21-point mixing-ratio sensitivity sweep,
@@ -245,7 +245,7 @@ COUNTERPARTY_OVERLAYS: list[dict] = [
 ]
 
 def _profile_envelope(p: dict) -> dict:
-    """Numeric limit envelope for plotting spec windows & bullet gauges in HELM and Charybdis."""
+    """Numeric limit envelope for plotting spec windows & bullet gauges in Scylla and Charybdis."""
     env: dict[str, float | None] = {
         "sulfur_max": None,
         "sulfur_guard_max": None,
@@ -871,41 +871,309 @@ def clean_solvency_role(val: Any) -> str:
     return s if s in SOLVENCY_ROLES else ""
 
 
-def _resolve_solvency_role(comp: dict, props: dict, censored_mode: str) -> tuple[str, str]:
+COMPOSITION_ARCHETYPES = {
+    "aromatic_stabilizer": ("Aromatic / Stabilizer", "stabilizer"),
+    "asphaltenic": ("Asphaltenic / Cracked", "asphaltenic"),
+    "paraffinic": ("Paraffinic / Waxy", "paraffinic"),
+    "naphthenic": ("Naphthenic / Balanced", "neutral"),
+    "combo_paraffinic_aromatic": ("Combo (Paraffinic + Aromatic)", "neutral"),
+    "combo_asphaltenic_paraffinic": ("Combo (Asphaltenic + Paraffinic)", "asphaltenic"),
+    "mixed": ("Mixed / Intermediate", "neutral"),
+    "insufficient": ("Insufficient COA Data", ""),
+}
+
+
+def estimate_stream_composition(comp: dict, props: dict, censored_mode: str = "at_limit") -> dict:
+    """Estimate stream chemical character (asphaltenic, paraffinic, naphthenic, aromatic stabilizer, combo)
+    from either extended lab chemistry (SARA, D7157 SBN/IN, P-value, Aniline, C5/C7, BMCI, Watson K)
+    or a standard ISO 8217 RMG COA slate (CCAI, Pour, MCR, V+Ni, Al+Si, TSE/TSP gap).
+
+    Always labeled as an estimate when derived from bulk RMG properties; never presented as measured SARA.
+    """
+    norm = props["norm"]
+    has_density = any(norm.get(k) is not None for k in ("_dens_kgm3", "_sg_val", "_api_val"))
+    dens15 = float(props["dens15"]) if has_density else None
+    api = float(props["api"]) if has_density else None
+    visc50 = float(props["visc50"]) if props.get("visc50") is not None else None
+    stream_ccai = round(calc_ccai(dens15, visc50), 1) if (dens15 is not None and visc50 is not None and visc50 > 0.2) else None
+
+    pour_f = props.get("pour_f")
+    an_f = props.get("aniline_f")
+    mcr = _reading_num(norm, "carbon", censored_mode)
+    v_ppm = _reading_num(norm, "vanadium", censored_mode)
+    ni_ppm = _reading_num(norm, "nickel", censored_mode)
+    v_ni = ((v_ppm or 0.0) + (ni_ppm or 0.0)) if (v_ppm is not None or ni_ppm is not None) else None
+    alsi = _reading_num(norm, "alsi", censored_mode)
+    tse = _reading_num(norm, "tse", censored_mode)
+    tsp = _reading_num(norm, "tsp", censored_mode)
+    tsa = _reading_num(norm, "tsa", censored_mode)
+
+    # Extended lab properties
+    sbn = _reading_num(norm, "sbn", censored_mode)
+    in_num = _reading_num(norm, "in_num", censored_mode)
+    p_val = _reading_num(norm, "p_value", censored_mode)
+    sat = _reading_num(norm, "saturates", censored_mode)
+    npar = _reading_num(norm, "n_paraffins", censored_mode)
+    arom = _reading_num(norm, "aromatics", censored_mode)
+    resins = _reading_num(norm, "resins", censored_mode)
+    asph_c7 = _reading_num(norm, "asphaltenes_c7", censored_mode)
+    asph_c5 = _reading_num(norm, "asphaltenes_c5", censored_mode)
+    asph_unspec = _reading_num(norm, "asphaltenes", censored_mode)
+    asph_best = asph_c7 if asph_c7 is not None else (asph_unspec if asph_unspec is not None else asph_c5)
+    bmci = _reading_num(norm, "bmci", censored_mode)
+    watson_k = _reading_num(norm, "watson_k", censored_mode)
+
+    scores = {"paraffinic": 0.0, "naphthenic": 0.0, "asphaltenic": 0.0, "aromatic_stabilizer": 0.0}
+    lab_clues: list[str] = []
+    rmg_clues: list[str] = []
+    warnings: list[str] = []
+
+    # --- Tier 1: Detailed Lab Analysis ---
+    if sbn is not None:
+        if sbn >= 90.0 and (in_num is None or in_num <= 35.0):
+            scores["aromatic_stabilizer"] += 3.5
+            lab_clues.append(f"SBN {sbn:g} (high aromatic solvency)")
+        elif sbn <= 45.0:
+            scores["paraffinic"] += 3.0
+            lab_clues.append(f"SBN {sbn:g} (low paraffinic solvency)")
+        else:
+            scores["naphthenic"] += 1.0
+            lab_clues.append(f"SBN {sbn:g} (moderate solvency)")
+
+    if in_num is not None:
+        if in_num >= 45.0:
+            scores["asphaltenic"] += 3.5
+            lab_clues.append(f"IN {in_num:g} (high asphaltene insolubility)")
+        elif in_num >= 30.0:
+            scores["asphaltenic"] += 2.0
+            lab_clues.append(f"IN {in_num:g} (moderate asphaltene demand)")
+
+    if an_f is not None:
+        if an_f <= 125.0:
+            scores["aromatic_stabilizer"] += 3.0
+            lab_clues.append(f"Aniline {an_f:g}°F (aromatic)")
+        elif 135.0 <= an_f <= 165.0:
+            scores["naphthenic"] += 2.5
+            lab_clues.append(f"Aniline {an_f:g}°F (naphthenic/intermediate)")
+        elif an_f >= 175.0:
+            scores["paraffinic"] += 3.0
+            lab_clues.append(f"Aniline {an_f:g}°F (strongly paraffinic)")
+
+    if asph_best is not None:
+        asph_tag = "C7 asphaltenes" if asph_c7 is not None else ("Asphaltenes" if asph_unspec is not None else "C5 asphaltenes")
+        if asph_best >= 5.0:
+            scores["asphaltenic"] += 3.5
+            lab_clues.append(f"{asph_tag} {asph_best:g} wt% (high)")
+        elif asph_best >= 3.0:
+            scores["asphaltenic"] += 1.8
+            lab_clues.append(f"{asph_tag} {asph_best:g} wt%")
+
+    if asph_c5 is not None and asph_c7 is not None and asph_c7 >= 4.0:
+        c5_c7_gap = round(asph_c5 - asph_c7, 2)
+        if c5_c7_gap <= 1.5:
+            warnings.append(f"Narrow C5−C7 asphaltene gap ({c5_c7_gap:g} wt%) suggests thin resin cushion on cracked asphaltenes")
+
+    if arom is not None:
+        if arom >= 50.0:
+            scores["aromatic_stabilizer"] += 3.0
+            lab_clues.append(f"Aromatics {arom:g} wt%")
+        elif arom >= 35.0:
+            scores["aromatic_stabilizer"] += 1.2
+            lab_clues.append(f"Aromatics {arom:g} wt%")
+
+    if npar is not None and npar >= 18.0:
+        scores["paraffinic"] += 3.0
+        lab_clues.append(f"n-Paraffins {npar:g} wt% (high wax)")
+
+    if sat is not None and sat >= 55.0:
+        if (npar is not None and npar >= 15.0) or (pour_f is not None and pour_f >= 50.0):
+            scores["paraffinic"] += 2.6
+            lab_clues.append(f"Saturates {sat:g} wt% + high wax/pour → paraffinic")
+        elif pour_f is not None and pour_f <= 35.0:
+            scores["naphthenic"] += 2.8
+            lab_clues.append(f"Saturates {sat:g} wt% + low pour → naphthenic")
+        else:
+            scores["paraffinic"] += 1.3
+            scores["naphthenic"] += 1.3
+            lab_clues.append(f"Saturates {sat:g} wt% (paraffins + naphthenes)")
+
+    if resins is not None and asph_best is not None and asph_best > 0:
+        ra = resins / asph_best
+        if ra < 1.5:
+            warnings.append(f"Low Resin/Asphaltene ratio ({ra:.2f} < 1.5) — weak internal peptization")
+
+    if bmci is not None:
+        if bmci >= 60.0:
+            scores["aromatic_stabilizer"] += 2.8
+            lab_clues.append(f"BMCI {bmci:g} (aromatic)")
+        elif 30.0 <= bmci <= 50.0:
+            scores["naphthenic"] += 2.2
+            lab_clues.append(f"BMCI {bmci:g} (naphthenic)")
+        elif bmci < 30.0:
+            scores["paraffinic"] += 2.5
+            lab_clues.append(f"BMCI {bmci:g} (paraffinic)")
+
+    if watson_k is not None:
+        if watson_k >= 12.0:
+            scores["paraffinic"] += 2.5
+            lab_clues.append(f"Watson K {watson_k:g} (paraffinic)")
+        elif 11.4 <= watson_k <= 11.9:
+            scores["naphthenic"] += 2.0
+            lab_clues.append(f"Watson K {watson_k:g} (naphthenic)")
+        elif watson_k < 11.2:
+            scores["aromatic_stabilizer"] += 2.5
+            lab_clues.append(f"Watson K {watson_k:g} (aromatic)")
+
+    if p_val is not None and p_val <= 1.25:
+        scores["asphaltenic"] += 2.0
+        lab_clues.append(f"P-value {p_val:g} (tight peptization)")
+        if p_val <= 1.1:
+            warnings.append(f"P-value {p_val:g} ≤ 1.10 indicates at-limit asphaltene stability")
+
+    # --- Tier 2: Standard ISO 8217 RMG COA Multi-Clue Fingerprint ---
+    if has_density and visc50 is not None and visc50 < 10.0:
+        if dens15 >= 920.0:
+            scores["aromatic_stabilizer"] += 2.6
+            rmg_clues.append(f"Light visc ({visc50:g} cSt) + high density ({dens15:g} kg/m³) → aromatic cutter/LCO")
+        elif dens15 <= 870.0:
+            scores["paraffinic"] += 2.2
+            rmg_clues.append(f"Low-density cutter ({dens15:g} kg/m³, {api:g} °API) → paraffinic diluent")
+        else:
+            scores["naphthenic"] += 1.4
+            rmg_clues.append(f"Mid-density cutter ({dens15:g} kg/m³)")
+    elif stream_ccai is not None:
+        if stream_ccai < 830.0:
+            scores["paraffinic"] += 2.5
+            rmg_clues.append(f"CCAI {stream_ccai:.0f} (<830 paraffinic)")
+        elif stream_ccai < 855.0:
+            scores["naphthenic"] += 1.8
+            rmg_clues.append(f"CCAI {stream_ccai:.0f} (830–855 naphthenic/balanced)")
+        elif stream_ccai < 878.0:
+            scores["asphaltenic"] += 1.5
+            scores["aromatic_stabilizer"] += 0.8
+            rmg_clues.append(f"CCAI {stream_ccai:.0f} (855–878 aromatic/cracked)")
+        else:
+            scores["aromatic_stabilizer"] += 2.2
+            scores["asphaltenic"] += 1.0
+            rmg_clues.append(f"CCAI {stream_ccai:.0f} (≥878 strongly aromatic/cracked)")
+
+    if pour_f is not None:
+        if pour_f >= 60.0:
+            scores["paraffinic"] += 2.4
+            rmg_clues.append(f"High pour {pour_f:g}°F (waxy / paraffinic)")
+        elif pour_f >= 45.0:
+            scores["paraffinic"] += 0.9
+            rmg_clues.append(f"Moderate pour {pour_f:g}°F")
+        elif pour_f <= 32.0 and (visc50 is None or visc50 >= 40.0):
+            scores["naphthenic"] += 1.8
+            rmg_clues.append(f"Low pour {pour_f:g}°F (low wax / naphthenic-aromatic)")
+
+    est_c7_range = None
+    if mcr is not None:
+        if asph_best is None and mcr >= 2.0:
+            est_c7_range = [round(mcr * 0.35, 1), round(mcr * 0.55, 1)]
+        if mcr >= 12.0:
+            scores["asphaltenic"] += 2.8
+            rmg_clues.append(f"High MCR {mcr:g} wt% (asphaltenic resid)")
+        elif mcr >= 8.0:
+            scores["asphaltenic"] += 1.4
+            rmg_clues.append(f"Elevated MCR {mcr:g} wt%")
+        elif mcr <= 5.5 and (stream_ccai is None or stream_ccai < 840.0):
+            scores["paraffinic"] += 1.0
+            rmg_clues.append(f"Low MCR {mcr:g} wt%")
+
+    if v_ni is not None:
+        if v_ni >= 120.0:
+            scores["asphaltenic"] += 1.8
+            rmg_clues.append(f"High V+Ni {v_ni:g} ppm (heavy resid/asphaltenes)")
+        elif v_ni <= 35.0 and (mcr is not None and mcr <= 6.0):
+            scores["paraffinic"] += 0.6
+
+    if alsi is not None and alsi >= 30.0:
+        if has_density and dens15 >= 990.0 and (mcr is None or mcr <= 12.0):
+            scores["aromatic_stabilizer"] += 2.8
+            rmg_clues.append(f"Al+Si {alsi:g} ppm + density {dens15:g} kg/m³ (FCC slurry/CSO fingerprint)")
+        else:
+            scores["aromatic_stabilizer"] += 1.6
+            rmg_clues.append(f"Al+Si {alsi:g} ppm (FCC slurry component present)")
+
+    if tse is not None and (tsp is not None or tsa is not None):
+        aged = max(x for x in (tsp, tsa) if x is not None)
+        if tse <= 0.03 and aged >= 0.08 and (aged - tse) >= 0.05:
+            scores["asphaltenic"] += 1.4
+            warnings.append(f"Aged vs existent sediment jump (TSE {tse:g}% → aged {aged:g}%) signals fragile peptization")
+
+    # --- Combo / Pre-blended Contradiction Detection ---
+    has_strong_para = (pour_f is not None and pour_f >= 60.0) or scores["paraffinic"] >= 2.5
+    has_strong_asph = (mcr is not None and mcr >= 10.0) or (asph_best is not None and asph_best >= 4.5) or (in_num is not None and in_num >= 40.0) or scores["asphaltenic"] >= 3.0
+    has_strong_fcc_arom = (alsi is not None and alsi >= 30.0) or (stream_ccai is not None and stream_ccai >= 868.0) or scores["aromatic_stabilizer"] >= 2.8
+    low_visc_high_mcr = (mcr is not None and mcr >= 10.0 and visc50 is not None and visc50 < 80.0 and has_density and dens15 < 970.0)
+
+    total_score = sum(scores.values())
+    archetype = "insufficient"
+    if has_strong_asph and (has_strong_para or low_visc_high_mcr):
+        archetype = "combo_asphaltenic_paraffinic"
+        warnings.append("Pre-blended combo hazard: heavy asphaltenic resid mixed with waxy/paraffinic cutter — high TSP spike risk on further paraffinic dilution")
+    elif has_strong_para and has_strong_fcc_arom and not has_strong_asph:
+        archetype = "combo_paraffinic_aromatic"
+        warnings.append("Pre-blended combo fingerprint: waxy/paraffinic base already propped up with aromatic/FCC slurry — adding more paraffinics can tip stability")
+    elif total_score >= 1.2:
+        ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+        top_k, top_v = ranked[0]
+        sec_k, sec_v = ranked[1]
+        if top_v < 1.2:
+            archetype = "insufficient"
+        elif sec_v >= top_v * 0.85 and top_v < 3.0:
+            archetype = "mixed"
+        else:
+            archetype = top_k
+
+    # Fallback when COA lacks RMG/lab clues: check explicit feedstock_family/name hints at low confidence
+    basis = "lab" if (lab_clues and not rmg_clues) else ("mixed" if (lab_clues and rmg_clues) else ("rmg_coa" if rmg_clues else "insufficient"))
+    if archetype == "insufficient":
+        fam = str(comp.get("feedstock_family") or "").upper()
+        txt = f"{comp.get('label') or ''} {comp.get('grade') or ''}".upper()
+        if any(tok in txt for tok in ("LCO", "HCO", "CLARIFIED", "DECANT", "CSO", "AROMATIC")) or fam == "SLURRY":
+            archetype, basis = "aromatic_stabilizer", "name_hint"
+            rmg_clues.append("Inferred from stream name/family (no chemistry on COA)")
+        elif any(tok in txt for tok in ("PITCH", "VTB", "VISBROKEN", "CRACKED")) or fam == "PITCH":
+            archetype, basis = "asphaltenic", "name_hint"
+            rmg_clues.append("Inferred from stream name/family (no chemistry on COA)")
+        elif fam in ("ATB", "LSSR") or any(tok in txt for tok in ("WAXY", "PARAFFIN", "ULSD", "MGO", "DIESEL", "VGO")):
+            archetype, basis = "paraffinic", "name_hint"
+            rmg_clues.append("Inferred from stream name/family (no chemistry on COA)")
+
+    label, suggested_role = COMPOSITION_ARCHETYPES[archetype]
+    top_score = max(scores.values()) if scores else 0.0
+    if basis == "lab" or (len(lab_clues) >= 2) or (len(lab_clues) >= 1 and top_score >= 3.5):
+        confidence = "high"
+    elif basis in ("rmg_coa", "mixed") and (len(rmg_clues) + len(lab_clues)) >= 2 and top_score >= 2.8:
+        confidence = "medium"
+    else:
+        confidence = "low"
+
+    return {
+        "archetype": archetype,
+        "label": label,
+        "suggested_role": suggested_role,
+        "confidence": confidence,
+        "basis": basis,
+        "ccai": stream_ccai,
+        "est_c7_asphaltenes_range": est_c7_range,
+        "clues": (lab_clues + rmg_clues)[:5],
+        "warnings": warnings,
+    }
+
+
+def _resolve_solvency_role(comp: dict, props: dict, censored_mode: str, comp_est: dict | None = None) -> tuple[str, str]:
     """Return `(effective_role, source)` where source is 'stated', 'inferred', or 'unspecified'."""
     stated = clean_solvency_role(comp.get("solvency_role"))
     if stated:
         return stated, "stated"
-    norm = props["norm"]
-    sbn = _reading_num(norm, "sbn", censored_mode)
-    in_num = _reading_num(norm, "in_num", censored_mode)
-    arom = _reading_num(norm, "aromatics", censored_mode)
-    sat = _reading_num(norm, "saturates", censored_mode)
-    npar = _reading_num(norm, "n_paraffins", censored_mode)
-    an_f = props.get("aniline_f")
-    asph_vals = [
-        v for k in ("asphaltenes_c7", "asphaltenes", "asphaltenes_c5")
-        if (v := _reading_num(norm, k, censored_mode)) is not None
-    ]
-    asph_max = max(asph_vals) if asph_vals else None
-
-    if sbn is not None and sbn >= 85.0 and (in_num is None or in_num <= 35.0):
-        return "stabilizer", "inferred"
-    if (arom is not None and arom >= 50.0) or (an_f is not None and an_f <= 125.0):
-        return "stabilizer", "inferred"
-    if (in_num is not None and in_num >= 45.0) or (asph_max is not None and asph_max >= 5.0):
-        return "asphaltenic", "inferred"
-    if (an_f is not None and an_f >= 175.0) or (sat is not None and sat >= 65.0) or (npar is not None and npar >= 20.0):
-        return "paraffinic", "inferred"
-
-    fam = str(comp.get("feedstock_family") or "").upper()
-    txt = f"{comp.get('label') or ''} {comp.get('grade') or ''}".upper()
-    if any(tok in txt for tok in ("LCO", "HCO", "CLARIFIED", "DECANT", "CSO", "AROMATIC")) or fam == "SLURRY":
-        return "stabilizer", "inferred"
-    if any(tok in txt for tok in ("PITCH", "VTB", "VISBROKEN", "CRACKED")) or fam == "PITCH":
-        return "asphaltenic", "inferred"
-    if fam in ("ATB", "LSSR") or any(tok in txt for tok in ("WAXY", "PARAFFIN", "ULSD", "MGO", "DIESEL", "VGO")):
-        return "paraffinic", "inferred"
+    est = comp_est or estimate_stream_composition(comp, props, censored_mode)
+    suggested = est.get("suggested_role") or ""
+    if suggested:
+        return suggested, "inferred"
     return "", "unspecified"
 
 
@@ -1128,6 +1396,7 @@ def _compute_compatibility(active: list[dict], gross_vol: float, total_mass: flo
             "role": eff_r,
             "source": c.get("solvency_role_source") or "unspecified",
             "vol_pct": c["vol_pct"],
+            "composition": c.get("composition_estimate"),
         })
     stab_pct = round(100.0 * role_vol["stabilizer"] / gross_vol, 1)
     asph_pct = round(100.0 * role_vol["asphaltenic"] / gross_vol, 1)
@@ -1216,6 +1485,11 @@ def _compute_compatibility(active: list[dict], gross_vol: float, total_mass: flo
         watch_drivers.append(
             f"Wide aniline point spread ({aniline_summary['min_f']:g}–{aniline_summary['max_f']:g}°F, Δ{aniline_summary['spread_f']:g}°F)"
         )
+
+    for c in active:
+        est = c.get("composition_estimate") or {}
+        for w in (est.get("warnings") or []):
+            watch_drivers.append(f"{c['label']}: {w}")
 
     has_measured = bool(sbn_in or (sara and sara["cii"] is not None) or p_summary or s_summary or spot_summary)
     if high_drivers:
@@ -1327,7 +1601,8 @@ def predict_blend(
         scav_flag = bool(comp.get("h2s_scavenger_treated")) or ("SCAVENGER" in lbl_str.upper())
         family = _infer_feedstock_family(comp, props, cfg["censored_mode"])
         comp_for_role = {**comp, "feedstock_family": family, "label": lbl_str}
-        eff_role, role_src = _resolve_solvency_role(comp_for_role, props, cfg["censored_mode"])
+        comp_est = estimate_stream_composition(comp_for_role, props, cfg["censored_mode"])
+        eff_role, role_src = _resolve_solvency_role(comp_for_role, props, cfg["censored_mode"], comp_est=comp_est)
         stated_role = clean_solvency_role(comp.get("solvency_role"))
         enriched.append({
             "index": idx,
@@ -1349,6 +1624,7 @@ def predict_blend(
             "solvency_role": stated_role,
             "solvency_role_effective": eff_role,
             "solvency_role_source": role_src,
+            "composition_estimate": comp_est,
             "cost_per_bbl": cost_rate,
             "cost_total": round(vol * cost_rate, 2) if cost_rate is not None else None,
             "mass_mt": round(mt, 2),

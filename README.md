@@ -1,43 +1,42 @@
-# HELM — Hub for Logistics, Execution, and Movements
+# Scylla — Fuel Oil Operations Tracker
 
-HELM is the fuel oil desk's operations tracker. It replaces the `Fuel Oil Schedule` spreadsheet: one schedule of
+Scylla is the fuel oil desk's operations tracker. It replaces the `Fuel Oil Schedule` spreadsheet: one schedule of
 movements with the tank balances beside it, the deal legs and documents behind each row, and flags for what still
 needs doing.
 
 It runs entirely on your PC. The database stays on local disk, backups and documents go to OneDrive, and a second
 operator can work in it from their own PC.
 
-- [Using HELM](#using-helm)
+- [Using Scylla](#using-scylla)
 - [How it works](#how-it-works)
 - [Maintenance](#maintenance)
 
 ---
 
-## Using HELM
+## Using Scylla
 
 ### Starting and stopping
 
 | To | Do this |
 |---|---|
-| Start | Click the **HELM** shortcut (Desktop, Start menu, or pinned to the taskbar), or run `run_tracker.bat`. |
+| Start | Click the **Scylla** shortcut (Desktop, Start menu, or pinned to the taskbar), or run `run_tracker.bat`. |
 | Stop | Close the window. A backup is written on the way out. |
-| Stop while sharing is on | **Settings → Quit HELM**. Closing the window alone leaves HELM running so the other PC stays connected. |
+| Stop while sharing is on | **Settings → Quit Scylla**. Closing the window alone leaves Scylla running so the other PC stays connected. |
 | Pick up a new version | Quit as above, then start it again. Changes to the screens show on a refresh; changes to the rules or the database need the restart. |
 
 The first run of `run_tracker.bat` creates `.venv` and installs the packages. If the project folder moves, run
 `.venv\Scripts\python.exe make_shortcut.py` to remake the shortcuts.
 
-### The seven views (plus Calculator)
+### The six views (plus Calculator)
 
 | View | Key | What it is for |
 |---|---|---|
 | **Operations Board** | `1` | The schedule: one row per movement, grouped by day, with a column per tank and the closing balance of each day. |
 | **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
-| **To Do** | `3` | Every open action in the order it is needed, plus documents not yet linked to a movement. |
-| **Term Contracts** | `4` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
-| **COAs** | `5` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
-| **Charybdis** | `6` | Blending workbench: multi-stream sensitivity previews, Refutas/ASTM D7152 viscosity and OMS flash/pour models, recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
-| **Terminal** | `7` | BOSTCO physical **Site map** and **Pipe lanes** schematic, berth/line schedule, pre-arrival readiness gates, cross-terminal Delay Ledger, and Kinder Morgan Portal & Dock Log reconciliation (can also pop out to its own window). |
+| **Term Contracts** | `3` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
+| **COAs** | `4` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
+| **Charybdis** | `5` | Blending workbench: multi-stream sensitivity previews, Refutas/ASTM D7152 viscosity and OMS flash/pour models, recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
+| **Terminal** | `6` | BOSTCO physical **Site map** and **Pipe lanes** schematic, berth/line schedule, pre-arrival readiness gates, cross-terminal Delay Ledger, and Kinder Morgan Portal & Dock Log reconciliation (can also pop out to its own window). |
 | **Calculator** *(top bar)* | `C` | Pop-over scratchpad over any view or open movement: convert units by API gravity, density ↔ API, and work out API or viscosity price sliders. Nothing typed there is saved. |
 
 **Checking blend quality.** Charybdis keeps potential (TSP), accelerated (TSA), existent (TSE), and unspecified sediment separate. A calculated sediment value covers only the indicated fraction of blend mass; even 100% input coverage is not a tested blend. In a saved blend's lab comparison, record the sample type, actual recipe and COA revision against the frozen forecast. A saved blend used as a new input carries its prediction and coverage, not a new lab measurement. See the [offline 200-7 × 100-16 TSP trial](docs/tsp-pilot/README.md) for what to collect and how to score a nonlinear curve without changing live predictions.
@@ -119,7 +118,7 @@ or type your own bbl/mt, which clears the API. Legs entered before the table was
 **Deal indicators, Platts spec check & price sliders.** Every deal leg has a **Platts** box plus three slider boxes
 (**API slider**, **Viscosity slider** and **Flash slider**). Ticking any of them displays compact indicators pinned to
 the far right side of the **Movement** column (`Platts` in teal and `A`, `V`, `F` or combinations up to `A+V+F` in
-purple), keeping the Deal column uncluttered. On an outbound **Platts** `SELL` leg, HELM automatically checks both the
+purple), keeping the Deal column uncluttered. On an outbound **Platts** `SELL` leg, Scylla automatically checks both the
 pre-load outbound shore tank COA(s) (including Refutas-blended multi-tank draws, Platts's May 2022 0.5%S Marine Fuel
 hand-blend rule, mandatory TSP, and whether fresh oil entered the tank after its COA sample date) and any loaded
 vessel/barge COAs against the Platts Americas specification (`LSFO`/`VLSFO` → USGC Marine Fuel 0.5%, `HSFO` → USGC HSFO
@@ -160,7 +159,7 @@ badge colour and hover summary. Both the movement checklist and the **To Do** ta
 | **In Progress** | Shore actuals entered on every tank leg |
 | **Actualized** | Linkage confirmed and the inspector's final report on file |
 
-You set the stage yourself. When a row has everything the next stage needs, HELM offers the step. The panel shows
+You set the stage yourself. When a row has everything the next stage needs, Scylla offers the step. The panel shows
 exactly what is still missing.
 
 ### Colours and flags
@@ -201,7 +200,7 @@ Overdue, Today, Tomorrow, This week, Later, and To close out.
 - **Us** means it is ours to do; **Waiting** means the counterparty has to act. That comes from the incoterm on the
   deal leg, so set one. The buttons at the top show only one or the other.
 - Click an action to open its field, tank, parcel or deal leg over the list. Closing the movement returns to the same filter. The movement header prioritizes unresolved flags, then the earliest due action, and shows who owns it.
-- For what HELM cannot see, such as a COA you have sent, click the **✓** at the start of the line to tick it off.
+- For what Scylla cannot see, such as a COA you have sent, click the **✓** at the start of the line to tick it off.
   It leaves the list and the counts; **Undo** on the message puts it straight back.
 - **Done** at the top shows the ticked-off lines with who ticked each and when; click a ✓ there to put its line
   back. A ticked-off line stays off for that movement until it is put back, for both operators.
@@ -230,7 +229,7 @@ The **Term Contracts** tab (`4`) manages term purchases and sales by **Counterpa
 ### Emails and PDFs
 
 Save the email from Outlook (drag it to the desktop) or take the PDF/CSV itself, then drop it on the board or use
-**Read email / PDF…**. HELM shows what it read and what it would change. Nothing changes until you confirm.
+**Read email / PDF…**. Scylla shows what it read and what it would change. Nothing changes until you confirm.
 
 | Document | What it offers |
 |---|---|
@@ -340,12 +339,12 @@ tank-reach explorer, and contextual inspector, paired with berth/line swimlanes:
 
 #### Delay Ledger & Portal / Dock Log Reconciliation
 
-- **Delay Ledger** — logs structured operational holds and delays across every HELM location (with TSA Contract
+- **Delay Ledger** — logs structured operational holds and delays across every Scylla location (with TSA Contract
   24-0019 / Amendment No. 9 guardrails and 1× shell throughput tracking at BOSTCO) and exports an unlocked `.xlsx`
   delay, milestone, and portal-audit workbook via **Export Delay .xlsx**.
 - **Portal & Dock Log** (`app/bostco_dock_log.py`, `app/bostco.py`) — keeps portal berth position (such as `BARGE DOCK
   1A`) distinct from the physical pipe line used:
-  - **Historical Dock Scheduler** — paste raw portal table text to store rows idempotently, auto-match to HELM
+  - **Historical Dock Scheduler** — paste raw portal table text to store rows idempotently, auto-match to Scylla
     movements, backfill sub-day milestones and inspectors, and feed size-matched observed pumping rates back into
     planning.
   - **SCADA Line Segment CSV** — import Kinder Morgan Line Segment CSV exports (`Line Segment`, `ALT Product`,
@@ -361,14 +360,14 @@ tank-reach explorer, and contextual inspector, paired with berth/line swimlanes:
   Stages, buy/sell/internal and units are fixed.
 - **Share with another PC** — see below.
 - **Restore** — bring back a cloud backup. The current database is copied to `Backups\PreRestore` first.
-- **Quit HELM** — stops HELM while sharing is on.
+- **Quit Scylla** — stops Scylla while sharing is on.
 
 A new movement type behaves like a vessel or barge (needs a transport name and a final report). A new location needs
 no T4 # or tank; those rules belong to BOSTCO. A new grade counts as low sulphur.
 
 ### Two operators
 
-**Settings → Share with another PC** lets a second operator open HELM in a browser on their own PC, at the address
+**Settings → Share with another PC** lets a second operator open Scylla in a browser on their own PC, at the address
 shown there, with their name and a passcode.
 
 - Their changes appear within a few seconds and the row flashes blue. An open movement shows who changed it last.
@@ -378,10 +377,10 @@ shown there, with their name and a passcode.
 
 ### Backups and the Excel snapshot
 
-- A copy of the database goes to OneDrive about a minute after your last edit, and when HELM stops. The status in the
+- A copy of the database goes to OneDrive about a minute after your last edit, and when Scylla stops. The status in the
   top bar shows the last backup; click it (or **Ctrl S**) to back up now.
 - One copy per day is kept for 30 days.
-- After each backup, and on **Export .xlsx**, HELM writes `Fuel Oil Schedule - Latest.xlsx` for the team (including
+- After each backup, and on **Export .xlsx**, Scylla writes `Fuel Oil Schedule - Latest.xlsx` for the team (including
   the schedule, tank projection, term contracts, and `Vessel & Barge COAs` sheets). That team snapshot is protected
   read-only so changes are not made there by mistake; for ad-hoc charting and analysis, export unlocked `.xlsx`
   workbooks directly from **COAs → Vessels & Barges Quality** or **Term Contracts**.
@@ -393,7 +392,7 @@ shown there, with their name and a passcode.
 ### Shape
 
 ```text
-HELM shortcut ─► run_tracker.pyw ─► local web server (FastAPI) ─► SQLite database on local disk
+Scylla shortcut ─► run_tracker.pyw ─► local web server (FastAPI) ─► SQLite database on local disk
                         │                    ▲
                         └─► Edge app window ─┘        backups, documents, Excel snapshot ─► OneDrive
 ```
@@ -402,7 +401,7 @@ HELM shortcut ─► run_tracker.pyw ─► local web server (FastAPI) ─► SQ
   and Microsoft Edge opened as a window without browser controls.
 - **Local first.** The server listens only on this PC (`127.0.0.1`, a free port chosen at start). With sharing on it
   listens on the company network on a fixed port (8765 by default) and other PCs must sign in.
-- **One copy running.** Starting HELM again while it is running just opens another window onto it.
+- **One copy running.** Starting Scylla again while it is running just opens another window onto it.
 
 ### Where things live
 
@@ -452,7 +451,7 @@ loads, which is fast because the data is small.
 
 ### Upgrades
 
-The database carries a schema number (currently 17). At start, and after a restore, HELM compares the database with
+The database carries a schema number (currently 17). At start, and after a restore, Scylla compares the database with
 what the code expects, takes a copy into `PreUpgrade` when rebuilding tables, and applies the missing steps in one
 transaction: all of them or none.
 
@@ -462,7 +461,7 @@ transaction: all of them or none.
 |---|---|
 | `run_tracker.bat`, `run_tracker.pyw` | Desktop launcher: starts the local server, opens the Edge app window, stops on close |
 | `run_server.py`, `Dockerfile`, `docker-compose.yml` | Headless multi-user server launcher (`FOT_SERVER_MODE=1`) and container deployment |
-| `make_shortcut.py` | Makes the HELM shortcuts with the icon and taskbar identity |
+| `make_shortcut.py` | Makes the Scylla shortcuts with the icon and taskbar identity |
 | `importer.py` | One-time import of the Terminal sheet of the old workbook (opened read-only) |
 | `app/api.py` | Every request the screens make |
 | `app/domain.py` | Tank projection, flags, stage checklist, balance check, the To Do list, term contracts |
@@ -503,7 +502,7 @@ temporary folders, as the unit tests do, and work on a copy taken through the ba
 
 ## Running on a Company Server
 
-HELM can run on a Linux Docker host, a Linux VM, or a Windows Server VM (`FOT_SERVER_MODE=1`) while keeping local
+Scylla can run on a Linux Docker host, a Linux VM, or a Windows Server VM (`FOT_SERVER_MODE=1`) while keeping local
 desktop mode (`run_tracker.bat`) intact.
 
 ### Quick start (Docker Compose)

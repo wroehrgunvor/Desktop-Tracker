@@ -4,7 +4,7 @@
 - Physical BOSTCO `corridor_id` & `multi_grade` mapping (`BD1A`..`BD3B`, `SD1B_MAIN` vs `SD12_SEG`, `SD2A_MAIN`)
 - Idempotent `row_hash` persistence, overlapping filter-window re-paste, and `DOCKED -> DEPARTED` status upsert
 - Fuzzy barge/ship matching (`K 28750` <-> `Kirby 28750`, `CBC 339 / CBC 7037` <-> `CBC 339 & 7037`, tug prefixes, typos)
-- Milestone, `departed_at`, `corridor_id`, `multi_grade`, and blank `inspector` sync onto HELM movements
+- Milestone, `departed_at`, `corridor_id`, `multi_grade`, and blank `inspector` sync onto Scylla movements
 - Empirical `dock_logs_rollup` (`entries`, `by_dock`, `tank_dock_matrix`)
 - Read-only dry-run copy verification against `C:\\Users\\wroehr\\AppData\\Local\\FuelOilOpsTracker\\tracker.db` (when present).
 """

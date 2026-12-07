@@ -65,7 +65,7 @@ export function helpModal() {
   const key = (k, text) => h('div', { class: 'help-row' }, h('span', { class: 'keys' }, k.split(' ').map((x) => h('kbd', {}, x))), h('span', {}, text));
   const swatch = (cls, text) => h('div', { class: 'help-row' }, h('span', { class: `help-sw ${cls}` }), h('span', {}, text));
   openModal({
-    title: 'How to use HELM — Hub for Logistics, Execution, and Movements',
+    title: 'How to use Scylla — Fuel Oil Operations Tracker',
     wide: true,
     body: h('div', { class: 'help-grid' },
       h('div', {},
@@ -105,16 +105,8 @@ export function helpModal() {
           h('b', {}, 'In Progress'), ' shore actuals entered → ', h('b', {}, 'Actualized'), ' linkage confirmed and the inspector\'s final report on file. ',
           'You set the stage yourself. A complete commercial checklist is not terminal clearance. ',
           'The movement header shows the next action, its owner and due date.'),
-        h('h4', {}, 'To Do'),
-        h('div', { class: 'help-text' }, 'The ', h('b', {}, 'To Do'), ' tab lists every open action in the order it is needed: before a move the transport, T4 #, inspector, tank, COA, cargo insurance and import duties, ',
-          'with the Incoterm 2020 rule on the leg (', h('b', {}, 'FOB'), ', ', h('b', {}, 'FAS'), ', ', h('b', {}, 'FCA'), ', ', h('b', {}, 'EXW'), '; ',
-          h('b', {}, 'CFR'), ', ', h('b', {}, 'CIF'), ', ', h('b', {}, 'CPT'), ', ', h('b', {}, 'CIP'), '; ',
-          h('b', {}, 'DAP'), ', ', h('b', {}, 'DPU'), ', ', h('b', {}, 'DDP'),
-          ') deciding whether each action is ours or we are waiting on the counterparty; after it the actuals, final report and linkage. ',
-          'Select an action to open its field or deal leg, then close the movement to return to the same list. A delayed BOSTCO move stays in execution until there is evidence it moved. ',
-          'A line goes by itself when its data is in. For what HELM cannot see, such as a COA you have sent, click the ', h('b', {}, '✓'),
-          ' at the start of the line to tick it off; ', h('b', {}, 'Done'), ' at the top shows the ticked-off lines, and clicking a ✓ there puts its line back. ',
-          'Unlinked documents also wait here until linked to a movement. Open the ', h('b', {}, 'Term Contracts'),
+        h('h4', {}, 'Term Contracts'),
+        h('div', { class: 'help-text' }, 'Open the ', h('b', {}, 'Term Contracts'),
           ' tab to manage monthly contract targets, shift volume between deals, split a barge across two deals, or schedule the next lifting.'),
         h('h4', {}, 'Emails and PDFs'),
         h('div', { class: 'help-text' }, 'Save the email from Outlook (drag it to the desktop), or take the PDF itself, and drop it on the board — or use ', h('b', {}, 'Read email / PDF…'), '. ',
@@ -130,7 +122,7 @@ export function helpModal() {
           'Drop a COA PDF/email or enter API, viscosity, sulfur, MCR and metals manually without a file. ',
           'Filter by counterparty (e.g. Marathon), grade, carrier type or dates and click ', h('b', {}, 'Export Quality Sheet (.xlsx)'), ' for an analyst-ready tracking workbook.'),
         h('h4', {}, 'Calculator & price sliders'),
-        h('div', { class: 'help-text' }, 'Click ', h('b', {}, 'Calculator'), ' in the top bar (or press ', h('b', {}, 'C'), ') from anywhere in HELM to convert between barrels and metric tons at any API gravity, or work out an API adjustment ',
+        h('div', { class: 'help-text' }, 'Click ', h('b', {}, 'Calculator'), ' in the top bar (or press ', h('b', {}, 'C'), ') from anywhere in Scylla to convert between barrels and metric tons at any API gravity, or work out an API adjustment ',
           '(price × actual SG ÷ contract SG) or viscosity adjustment (a slider in $/bbl per cSt on average + premium). Nothing typed there is saved. ',
           'Tick ', h('b', {}, 'Platts'), ', ', h('b', {}, 'API slider'), ', ', h('b', {}, 'Viscosity slider'), ' or ', h('b', {}, 'Flash slider'), ' on a deal leg to show an indicator on the right side of the Movement column; clicking ', h('b', {}, 'Work out slider →'), ' opens the calculator right over the open movement.')),
       h('div', {},
@@ -151,14 +143,14 @@ export function helpModal() {
         key('T', 'Jump to today'),
         key('A', 'Show only movements that need action'),
         key('C', 'Open unit & price-slider Calculator'),
-        key('1 2 3 4 5 6 7', 'Switch between the seven views (6 = Charybdis, 7 = Terminal)'),
+        key('1 2 3 4 5 6', 'Switch between the six views (5 = Charybdis, 6 = Terminal)'),
         key('?', 'This help'),
         key('Ctrl S', 'Back up to OneDrive now (always)'),
         h('h4', {}, 'Backups'),
         h('div', { class: 'help-text' }, 'The database lives on this PC. A copy goes to OneDrive about a minute after your last edit and when you close the window; ',
           'the status in the top bar shows the last successful backup, and clicking it backs up straight away.'),
         h('h4', {}, 'Two operators'),
-        h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open HELM from their own PC with a passcode. ',
+        h('div', { class: 'help-text' }, 'Settings → ', h('b', {}, 'Share with another PC'), ' lets a second operator open Scylla from their own PC with a passcode. ',
           'Their changes appear here within a few seconds and the row flashes blue; an open movement shows who changed it last. ',
           'If you both change the same field, the second save shows both values and asks which to keep. ',
           'Restore and Settings stay on the PC that holds the database.'))),
@@ -204,22 +196,22 @@ export async function restoreModal() {
 
 // ---------------------------------------------------------------- settings
 
-/** How to restart, which differs while sharing: closing the window alone leaves HELM running. */
+/** How to restart, which differs while sharing: closing the window alone leaves Scylla running. */
 function restartHow(s) {
   return s.sharing_now
-    ? 'use "Quit HELM" below, then open HELM again'
-    : 'close this window and open HELM again';
+    ? 'use "Quit Scylla" below, then open Scylla again'
+    : 'close this window and open Scylla again';
 }
 
 async function quitTracker() {
   const ok = await confirmDialog(
-    'Quit HELM on this PC? The other PC is disconnected until you open HELM again. A backup is written to OneDrive on the way out.',
-    { okLabel: 'Quit HELM', danger: true });
+    'Quit Scylla on this PC? The other PC is disconnected until you open Scylla again. A backup is written to OneDrive on the way out.',
+    { okLabel: 'Quit Scylla', danger: true });
   if (!ok) return;
   await post('/host/stop');
   document.body.replaceChildren(h('div', { class: 'empty' },
-    h('div', { style: { fontSize: '17px', fontWeight: '700', marginBottom: '6px' } }, 'HELM has stopped'),
-    'You can close this window. Open HELM again from its shortcut when you need it.'));
+    h('div', { style: { fontSize: '17px', fontWeight: '700', marginBottom: '6px' } }, 'Scylla has stopped'),
+    'You can close this window. Open Scylla again from its shortcut when you need it.'));
 }
 
 /** Settings → "Share with another PC". Only the host PC ever sees this. */
@@ -250,16 +242,16 @@ function sharingSection(s) {
             ? h('div', { class: 'small', style: { marginTop: '4px' } }, 'If the name is not found (for example over VPN), try ', s.host_addresses.by_ip.join(' or '))
             : null)
       : s.host_enabled
-        ? h('div', { class: 'note' }, 'Once HELM has been restarted, the other PC opens ',
+        ? h('div', { class: 'note' }, 'Once Scylla has been restarted, the other PC opens ',
             h('span', { class: 'mono', style: { fontWeight: '700' } }, address), ' in Edge or Chrome and signs in with the passcode.')
         : null;
   const el = h('div', { class: 'share-box' },
     h('h4', {}, 'Share with another PC'),
     h('div', { class: 'lead' },
-      'Lets a second operator open HELM from their own PC and edit at the same time. The database stays on this PC; ',
+      'Lets a second operator open Scylla from their own PC and edit at the same time. The database stays on this PC; ',
       'their PC only shows it. This PC has to be on, awake and on the company network (or VPN) for them to connect. ',
-      'While sharing is on, HELM keeps running after you close the window, so they stay connected.'),
-    h('label', { class: 'check-label' }, f.host_enabled, 'Share HELM on the company network'),
+      'While sharing is on, Scylla keeps running after you close the window, so they stay connected.'),
+    h('label', { class: 'check-label' }, f.host_enabled, 'Share Scylla on the company network'),
     h('div', { class: 'form-grid' },
       h('div', { class: 'f' }, h('label', {}, 'Your name'), f.host_user_name),
       h('div', { class: 'f span2' }, h('label', {}, 'Passcode for the other PC'), f.host_passcode),
@@ -270,8 +262,8 @@ function sharingSection(s) {
     status,
     s.sharing_now
       ? h('div', { class: 'quit-row' },
-          h('button', { class: 'btn danger', onclick: () => quitTracker().catch((e) => toast(e.message, { kind: 'error' })) }, 'Quit HELM'),
-          h('span', { class: 'small muted' }, 'Stops HELM on this PC and disconnects the other PC. Closing the window does not.'))
+          h('button', { class: 'btn danger', onclick: () => quitTracker().catch((e) => toast(e.message, { kind: 'error' })) }, 'Quit Scylla'),
+          h('span', { class: 'small muted' }, 'Stops Scylla on this PC and disconnects the other PC. Closing the window does not.'))
       : null);
   const values = () => {
     const out = {
@@ -321,7 +313,7 @@ function serverAccessSection(s) {
 }
 
 const TANK_FIELDS = [
-  ['gross_safe_fill', 'Gross safe fill', 'The limit HELM warns against (red when a balance goes over it)'],
+  ['gross_safe_fill', 'Gross safe fill', 'The limit Scylla warns against (red when a balance goes over it)'],
   ['net_safe_fill', 'Net safe fill', 'Working fill ceiling (IFR / <10 API); BOSTCO guardrails warn above this'],
   ['nominal_shell_bbl', 'Shell (1× turn)', 'Nominal contract shell capacity (bbl) for BOSTCO 1× monthly prepaid throughput before $0.24/bbl excess'],
   ['min_circ', 'Min circulation', 'Amber when a balance drops below it'],
@@ -417,7 +409,7 @@ function listsSection() {
         'A new grade counts as low sulphur. Tanks and T4 numbers stay with BOSTCO.'),
       state.meta.added
         ? h('table', { class: 'list-settings' }, h('tbody', {}, LISTS.map(row)))
-        : h('div', { class: 'note warn' }, 'Restart HELM once to be able to add to the lists.'));
+        : h('div', { class: 'note warn' }, 'Restart Scylla once to be able to add to the lists.'));
     if (focus) el.querySelector(`input[data-list="${focus}"]`)?.focus();
   }
   draw();

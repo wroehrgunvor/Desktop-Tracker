@@ -1,5 +1,5 @@
-// Charybdis — Dual-Surface HELM Blending Architecture:
-//   Surface 1 (!isCharybdisPopout): At-a-Glance Info & Spec Tracker Hub inside HELM's Charybdis tab.
+// Charybdis — Dual-Surface Scylla Blending Architecture:
+//   Surface 1 (!isCharybdisPopout): At-a-Glance Info & Spec Tracker Hub inside Scylla's Charybdis tab.
 //   Surface 2 (isCharybdisPopout):  Detached Visual & GUI Blending Studio (?popout=charybdis).
 
 import { api, get, post, put, del, CLIENT } from './api.js';
@@ -920,7 +920,7 @@ export function initCharybdis() {
   } else {
     els = {
       filePicker,
-      hubWrap: h('div', { class: 'chy-helm-wrap' }),
+      hubWrap: h('div', { class: 'chy-scylla-wrap' }),
     };
     root().append(filePicker, els.hubWrap);
   }
@@ -938,7 +938,7 @@ export function initCharybdis() {
 
   for (const ev of ['hello', 'here', 'bye']) {
     onBus(ev, () => {
-      if (!popout && state.view === 'charybdis' && ctx) renderHelmHub();
+      if (!popout && state.view === 'charybdis' && ctx) renderScyllaHub();
     });
   }
   onBus('mutated', ({ path }) => {
@@ -1052,7 +1052,7 @@ export async function showCharybdis() {
     if (!draft.target_date) draft.target_date = ctx.target_date;
 
     if (!popout) {
-      renderHelmHub();
+      renderScyllaHub();
       return;
     }
 
@@ -1097,7 +1097,7 @@ async function refreshContextQuietly() {
     ]);
     blendsList = libRes.blends || [];
     if (!popout) {
-      renderHelmHub();
+      renderScyllaHub();
     } else if (editingQuantity()) {
       quietRefreshPending = true;
     } else {
@@ -1118,7 +1118,7 @@ async function loadBlendsLibrary() {
   const libRes = await get('/blends');
   blendsList = libRes.blends || [];
   if (!isCharybdisPopout()) {
-    renderHelmHub();
+    renderScyllaHub();
   } else {
     renderStudioTopBar();
     if (subMode === 'library') renderStudioLibrary();
@@ -1156,7 +1156,7 @@ function popoutCharybdis({ handoffDraft = null, handoffDetail = null } = {}) {
       localStorage.setItem('charybdis_handoff_detail', JSON.stringify(handoffDetail));
     }
   } catch { /* ignore */ }
-  const win = window.open('/?popout=charybdis#charybdis', 'helm-charybdis', 'popup,width=1540,height=950');
+  const win = window.open('/?popout=charybdis#charybdis', 'scylla-charybdis', 'popup,width=1540,height=950');
   if (!win) {
     toast('Pop-up blocked by browser — allow pop-ups for localhost to launch Charybdis Studio', { kind: 'warn' });
     return false;
@@ -1223,10 +1223,10 @@ function routeToMainAdjust(payload) {
 }
 
 // ================================================================
-// SURFACE 1: HELM AT-A-GLANCE INFO & SPEC TRACKER HUB (!isCharybdisPopout)
+// SURFACE 1: Scylla AT-A-GLANCE INFO & SPEC TRACKER HUB (!isCharybdisPopout)
 // ================================================================
 
-function renderHelmHub() {
+function renderScyllaHub() {
   if (!els?.hubWrap) return;
   const tanks = ctx?.tanks || [];
   const profiles = ctx?.profiles || [];
@@ -1236,7 +1236,7 @@ function renderHelmHub() {
 
   // 1. Top Launch & Filter Header
   const lensSel = h('select', {
-    onchange: (e) => { hubState.lensProfile = e.target.value; renderHelmHub(); },
+    onchange: (e) => { hubState.lensProfile = e.target.value; renderScyllaHub(); },
   }, options(profiles.map((p) => [p.code, `${p.short_name} (${p.symbols})`]), hubState.lensProfile));
 
   const todayIso = ctx?.today || state.meta?.today || '';
@@ -1247,7 +1247,7 @@ function renderHelmHub() {
       hubState.snapshotDate = e.target.value;
       try {
         await fetchContext(hubState.snapshotDate, null);
-        renderHelmHub();
+        renderScyllaHub();
       } catch (err) {
         toast(err.message, { kind: 'error' });
       }
@@ -1260,13 +1260,13 @@ function renderHelmHub() {
         onclick: async () => {
           hubState.snapshotDate = todayIso;
           await fetchContext(todayIso, null);
-          renderHelmHub();
+          renderScyllaHub();
         },
       }, 'Today')
     : null;
 
-  const header = h('div', { class: 'panel chy-helm-header' },
-    h('div', { class: 'chy-helm-title-blk' },
+  const header = h('div', { class: 'panel chy-scylla-header' },
+    h('div', { class: 'chy-scylla-title-blk' },
       h('h2', {},
         h('span', { class: 'charybdis-whirl' }, '◎'),
         'Charybdis Blend & Spec Tracker',
@@ -1329,7 +1329,7 @@ function renderHelmHub() {
   const avgV = meanAbsDelta('visc50', 1);
   const avgApi = meanAbsDelta('api', 2);
 
-  const kpiStrip = h('div', { class: 'chy-helm-kpis' },
+  const kpiStrip = h('div', { class: 'chy-scylla-kpis' },
     h('div', { class: 'chy-hkpi' },
       h('div', { class: 'chy-hkpi-top' },
         h('span', {}, 'Active & Saved Blends'),
@@ -1394,7 +1394,7 @@ function renderHelmHub() {
           : 'Link post-blend shore tank COAs on cards below')));
 
   // 3. 2-Column Visual Row: Shore Tank Pool Silos + SVG Spec Envelope Map
-  const visualRow = h('div', { class: 'chy-helm-visual-grid' },
+  const visualRow = h('div', { class: 'chy-scylla-visual-grid' },
     h('div', { class: 'panel' },
       h('h3', {},
         `Shore Tank Blend Pool (${tanks.length})`,
@@ -1427,7 +1427,7 @@ function renderHelmHub() {
 }
 
 // ================================================================
-// SHARED VISUAL BLEND CARDS BOARD (Used in HELM Hub & Studio Library)
+// SHARED VISUAL BLEND CARDS BOARD (Used in Scylla Hub & Studio Library)
 // ================================================================
 
 function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
@@ -1446,7 +1446,7 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
     return true;
   });
 
-  const rerenderBoard = () => (inStudio ? renderStudioLibrary() : renderHelmHub());
+  const rerenderBoard = () => (inStudio ? renderStudioLibrary() : renderScyllaHub());
   const selCount = libFilter.selected.size;
 
   const toolbar = h('div', { class: 'chy-lib-toolbar', style: { borderBottom: '1px solid var(--line-soft)' } },
@@ -4426,7 +4426,7 @@ function renderStudioTopBar() {
     }, '+ New Study'),
     h('button', {
       class: 'btn',
-      title: 'Save or update this study as a tracked Potential Blend in HELM',
+      title: 'Save or update this study as a tracked Potential Blend in Scylla',
       onclick: () => saveCurrentBlend('potential'),
     }, 'Save Potential'),
     h('button', {
@@ -4436,7 +4436,7 @@ function renderStudioTopBar() {
     }, 'Save % Template'),
     h('button', {
       class: 'btn',
-      title: 'Send blended API, SG, Viscosity & volume to HELM Adjustments calculator',
+      title: 'Send blended API, SG, Viscosity & volume to Scylla Adjustments calculator',
       onclick: () => routeToMainAdjust({
         api: hl.api,
         sg: hl.sg,
@@ -4447,7 +4447,7 @@ function renderStudioTopBar() {
     }, 'Adjustments →'),
     h('button', {
       class: 'btn primary',
-      title: 'Push as a Tank Transfer, Outbound Cargo/Parcel, or Shore Tank Allocation on HELM',
+      title: 'Push as a Tank Transfer, Outbound Cargo/Parcel, or Shore Tank Allocation on Scylla',
       onclick: () => openPushToScheduleModal({
         ctx,
         draft: draftPayload(),
@@ -4461,10 +4461,10 @@ function renderStudioTopBar() {
         },
         onViewMove: openAllocation,
       }),
-    }, 'Push to HELM Schedule…'),
+    }, 'Push to Scylla Schedule…'),
     h('span', {
       class: 'pill ok',
-      title: 'Synced live with HELM via BroadcastChannel & SQLite WAL',
+      title: 'Synced live with Scylla via BroadcastChannel & SQLite WAL',
     }, '● Live Sync Active'));
 }
 
@@ -6123,7 +6123,7 @@ function renderStudioRight() {
   const sensitivity = result.sensitivity;
   const fresh = () => evalRes === result && evaluatedRecipe === recipe && draft === recipe && seq === evalSeq;
   const sweepPanel = renderSensitivitySweepPanel({
-    sensitivity: sensitivity || { reason: 'Restart HELM to load full-recipe sensitivity.' },
+    sensitivity: sensitivity || { reason: 'Restart Scylla to load full-recipe sensitivity.' },
     viscBasis: cfg.visc_basis,
     pendingSediment: Object.keys(cl).some(isSedimentAssay),
     components: draft.components,
@@ -6298,6 +6298,49 @@ function renderCompatibilityPanel(result) {
       : h('div', { class: 'small muted' },
           'Record hand-blend Spot Tests (ASTM D4740) or lab TSP/TSA COAs in Lab Backcast on saved blends to build your desk compatibility playbook.'));
 
+  const basisNames = {
+    lab: 'Lab chemistry',
+    mixed: 'Lab + RMG COA',
+    rmg_coa: 'RMG COA est.',
+    name_hint: 'Name hint',
+    insufficient: 'Insufficient COA',
+  };
+  const archPillCls = (arch) => {
+    if (arch === 'combo_asphaltenic_paraffinic') return 'is-high';
+    if (arch === 'combo_paraffinic_aromatic' || arch === 'asphaltenic') return 'is-watch';
+    if (arch === 'aromatic_stabilizer') return 'is-low';
+    if (arch === 'paraffinic') return 'is-para';
+    return '';
+  };
+  const streamCompRows = (roles.streams || []).filter((st) => st.composition);
+  const compBreakdownBlock = streamCompRows.length
+    ? h('div', { class: 'chy-comp-est-box' },
+        h('div', { class: 'chy-similar-head' },
+          h('span', {}, 'Estimated Stream Composition (COA Fingerprint)'),
+          h('span', { class: 'small muted' }, 'From RMG slate (CCAI, Pour, MCR, V/Ni, Al+Si) & extended lab tests')),
+        h('div', { class: 'chy-comp-est-list' },
+          streamCompRows.map((st) => {
+            const ce = st.composition;
+            const roleNote = st.role ? `${st.role}${st.source === 'stated' ? ' (stated)' : ' (auto)'}` : 'unspecified';
+            return h('div', { class: 'chy-comp-est-row' },
+              h('div', { class: 'chy-comp-est-top' },
+                h('b', {}, `${st.label}`),
+                h('span', { class: 'small muted' }, `${st.vol_pct}% vol`),
+                h('span', { class: `chy-compat-pill ${archPillCls(ce.archetype)}` }, ce.label || 'Unknown'),
+                h('span', { class: 'chy-compat-pill' }, `${basisNames[ce.basis] || ce.basis} · ${ce.confidence || 'low'}`),
+                ce.ccai != null ? h('span', { class: 'small muted' }, `CCAI ${Math.round(ce.ccai)}`) : null,
+                h('span', { class: 'small muted', style: { marginLeft: 'auto' } }, `Role: ${roleNote}`)),
+              ce.clues?.length || ce.est_c7_asphaltenes_range
+                ? h('div', { class: 'chy-comp-est-clues small muted' },
+                    [
+                      ...(ce.clues || []),
+                      ce.est_c7_asphaltenes_range ? `MCR-implied C7 asph ~${ce.est_c7_asphaltenes_range[0]}–${ce.est_c7_asphaltenes_range[1]} wt%` : null,
+                    ].filter(Boolean).join(' · '))
+                : null,
+              (ce.warnings || []).map((w) => h('div', { class: 'chy-comp-est-warn' }, `⚠ ${w}`)));
+          })))
+    : null;
+
   return h('div', { class: 'panel chy-compat-panel' },
     h('div', { class: 'chy-compat-head' },
       h('h3', {}, 'Compatibility & Sediment Stability Screen'),
@@ -6322,7 +6365,8 @@ function renderCompatibilityPanel(result) {
     cards.length
       ? h('div', { class: 'chy-compat-grid' }, cards)
       : h('div', { class: 'small muted', style: { marginTop: '6px' } },
-          'No D7157 (SBN/IN), SARA, P-value, or Spot Test readings on current streams — enter them on a stream’s Full COA or tag desk solvency roles on each stream card.'),
+          'No D7157 (SBN/IN), SARA, P-value, or Spot Test readings on current streams — enter them on a stream’s Full COA or review the RMG COA fingerprints below.'),
+    compBreakdownBlock,
     (compat.drivers || []).length > 1
       ? h('ul', { class: 'chy-compat-drivers' }, compat.drivers.map((d) => h('li', {}, d)))
       : null,

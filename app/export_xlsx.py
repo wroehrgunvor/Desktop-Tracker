@@ -260,12 +260,12 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
         ws.append([owner, d["doc_type"], d["filename"], d["rel_path"], d["added_at"]])
 
     info = wb.create_sheet("About", 0)
-    info["A1"] = "HELM (Hub for Logistics, Execution, and Movements) — read-only snapshot"
+    info["A1"] = "Scylla (Fuel Oil Operations Tracker) — read-only snapshot"
     info["A1"].font = Font(bold=True, size=14)
     info["A3"] = "Generated"
     info["B3"] = config.now_local().strftime("%Y-%m-%d %H:%M")
     info["A4"] = "Source"
-    info["B4"] = "Edit data in HELM; changes made in this file are not imported back."
+    info["B4"] = "Edit data in Scylla; changes made in this file are not imported back."
     info["A5"] = "Colours"
     info["B5"] = "Yellow tank cell = planned (no actual yet). Red balance = over Gross Safe Fill. Amber = under Min Circ."
     info.column_dimensions["A"].width = 14
@@ -567,7 +567,7 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     vol_str = f"{summary.get('total_bbl', 0):,.0f} bbl" if summary.get("total_bbl") else "—"
     ws["A2"] = (
         f"Cargo / Parcels: {summary.get('count', len(records))}  |  With specs: {summary.get('with_specs', 0)}  |  "
-        f"Total volume: {vol_str}  |  Exported {datetime.now():%Y-%m-%d %H:%M} from HELM"
+        f"Total volume: {vol_str}  |  Exported {datetime.now():%Y-%m-%d %H:%M} from Scylla"
     )
     ws["A2"].font = Font(italic=True, size=10, color="334155")
     for c in range(1, min(len(headers) + 1, 18)):
@@ -1424,7 +1424,7 @@ def build_charybdis_blend_workbook(
 
 
 def build_delay_workbook_bytes(conn, today: date | None = None, month: str | None = None) -> bytes:
-    """Unlocked commercial delay & berth-sequence evidence workbook (.xlsx) across HELM terminals & BOSTCO."""
+    """Unlocked commercial delay & berth-sequence evidence workbook (.xlsx) across Scylla terminals & BOSTCO."""
     from . import bostco, bostco_dock_log
 
     today = today or config.today_local()
@@ -1541,7 +1541,7 @@ def build_delay_workbook_bytes(conn, today: date | None = None, month: str | Non
             "Order #", "Order Seq", "Closeout Timestamp", "Line", "Segments",
             "Static Linefill (BBL)", "Status Transition", "Container",
             "Idle Gap vs Prior (h)", ">=48h Idle Gap?", "Out of Sequence?",
-            "Jumped By (Orders)", "Linked HELM Move", "Piping Route Chain",
+            "Jumped By (Orders)", "Linked Scylla Move", "Piping Route Chain",
         ],
         [11, 13, 18, 15, 10, 16, 16, 12, 16, 13, 14, 14, 24, 58],
     )
@@ -1578,7 +1578,7 @@ def build_delay_workbook_bytes(conn, today: date | None = None, month: str | Non
             "Shore Tanks", "Multi-Grade?", "Parcel BBL", "Tender #", "Ready / NOR",
             "Call Dock", "Docked At", "Berth Wait (h)", "Hose On", "Start Pump",
             "Pre-Pump Hold (h)", "Finish Pump", "Active Pump (h)", "Achieved Rate (bbl/h)",
-            "Hose Off / Departed", "Dock Occupancy (h)", "Inspector", "Linked HELM Move",
+            "Hose Off / Departed", "Dock Occupancy (h)", "Inspector", "Linked Scylla Move",
         ],
         [16, 13, 12, 9, 24, 11, 16, 12, 13, 10, 17, 17, 17, 13, 17, 17, 15, 17, 14, 18, 17, 16, 13, 28],
     )
@@ -2143,7 +2143,7 @@ def build_tank_snapshot_workbook(snapshot: dict) -> bytes:
     ws["A2"] = (
         f"Tanks: {totals.get('total_tanks', len(tanks))} ({totals.get('tanks_with_coa', 0)} with COA on or before {as_of_iso})  |  "
         f"Total: {totals.get('total_bbl', 0):,.2f} bbl (LSFO: {totals.get('lsfo_bbl', 0):,.2f} · HSFO: {totals.get('hsfo_bbl', 0):,.2f})  |  "
-        f"Basis: {basis_note}  |  Exported {config.now_local():%Y-%m-%d %H:%M} from HELM"
+        f"Basis: {basis_note}  |  Exported {config.now_local():%Y-%m-%d %H:%M} from Scylla"
     )
     ws["A2"].font = Font(italic=True, size=10, color="334155")
     for ci in range(1, min(len(headers) + 1, 22)):

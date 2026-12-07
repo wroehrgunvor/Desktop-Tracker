@@ -52,7 +52,7 @@ const GROUPS = [
   ['closeout', 'To close out', 'actuals, documents and settlement'],
 ];
 
-/** Tick a line off by hand (HELM cannot know a COA was sent), or put a ticked-off line back. */
+/** Tick a line off by hand (Scylla cannot know a COA was sent), or put a ticked-off line back. */
 async function setDone(x, done) {
   try {
     ticks += 1;

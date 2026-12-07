@@ -288,7 +288,7 @@ class DeliveryCoaTest(unittest.TestCase):
             # Weighted average row (Row 4) has numeric MCR average 15.13
             self.assertAlmostEqual(ws.cell(4, col_of["MCR (wt%)"]).value, 15.13, places=2)
 
-            # Main HELM team snapshot workbook also carries the "Cargo & Parcel COAs" sheet with all 4 units
+            # Main Scylla team snapshot workbook also carries the "Cargo & Parcel COAs" sheet with all 4 units
             with db.session() as conn:
                 snap = export_xlsx.build_workbook(conn)
             self.assertIn("Cargo & Parcel COAs", snap.sheetnames)
