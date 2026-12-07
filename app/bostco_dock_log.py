@@ -14,7 +14,7 @@ with no CSV export button. Operators highlight and copy the portal page text dir
    `±7` day windows, tank overlap, direction, and parcel volume proximity.
 5. Syncs ground-truth `corridor_id`, `multi_grade`, canonical `inspector`, and sub-day operational
    milestones (`tendered_at`, `terminal_cleared_at`, `berthed_at`, `commenced_at`, `completed_at`,
-   `departed_at`) onto matched HELM movements, and computes empirical `by_dock` & `tank_dock_matrix`
+   `hose_off_at`) onto matched HELM movements, and computes empirical `by_dock` & `tank_dock_matrix`
    rollups via `dock_logs_rollup(conn)`.
 """
 from __future__ import annotations
@@ -29,6 +29,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 from . import bostco_topology as topo
+from . import import_review as ir
 from .constants import BOSTCO_CORRIDOR_IDS, contract_bbl
 
 HSFO_TANKS = frozenset({"200-7", "100-14"})
@@ -919,9 +920,10 @@ def score_movement_candidates(
 # --------------------------------------------------------------------------- SQLite Persistence, Movement Sync & Rollup
 
 def ensure_dock_log_table(conn: sqlite3.Connection) -> None:
-    """Idempotently create `bostco_dock_logs` and add the BOSTCO-only movement columns that came after Schema 17:
-    `departed_at` (hose-off) and the ship's length / beam used for the dock-fit check."""
-    conn.executescript(DOCK_LOG_TABLE_SQL)
+    """Create missing tables/columns without implicitly committing the enclosing import transaction."""
+    for sql in DOCK_LOG_TABLE_SQL.split(";"):
+        if sql.strip():
+            conn.execute(sql)
     has_movements = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'movements'"
     ).fetchone()
@@ -929,6 +931,7 @@ def ensure_dock_log_table(conn: sqlite3.Connection) -> None:
         mv_cols = {r[1] for r in conn.execute("PRAGMA table_info(movements)").fetchall()}
         for col, kind in (
             ("departed_at", "TEXT"),
+            ("hose_off_at", "TEXT"),
             ("vessel_loa_ft", "REAL"),
             ("vessel_beam_ft", "REAL"),
             ("vessel_rate_cap_bph", "REAL"),
@@ -937,57 +940,24 @@ def ensure_dock_log_table(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE movements ADD COLUMN {col} {kind}")
 
 
-def _apply_dock_entry_to_movement(conn: sqlite3.Connection, movement_id: int, entry: dict[str, Any]) -> dict[str, Any]:
-    """Sync the dock actually used, `multi_grade`, milestones, and blank `inspector` onto a movement.
+def dock_observations(entry, movement):
+    """The portal proves the berth, not the pipe, cast-off or shore clearance."""
+    dock, _ = topo.dock_and_berth(entry["section_dock"], entry["dock_code"])
+    line = entry["corridor_id"]
+    return {
+        "corridor_id": line if line in BOSTCO_CORRIDOR_IDS and not topo.line_serves_dock(
+            movement.get("corridor_id"), dock) else None,
+        "multi_grade": 1 if entry["multi_grade"] else None,
+        "inspector": entry["inspector"], "tendered_at": entry["ready_at"] or entry["nor_at"],
+        "terminal_cleared_at": entry["call_dock_at"], "berthed_at": entry["docked_at"],
+        "commenced_at": entry["start_at"], "completed_at": None if entry["finish_missing"] else entry["finish_at"],
+        "hose_off_at": entry["hose_off_at"],
+    }
 
-    The dock log proves the dock, not the pipe. A line already chosen on the movement is kept as long as it serves
-    the dock the log shows; it is only replaced when the movement has no line or its line goes to a different dock.
-    """
-    row = conn.execute("SELECT * FROM movements WHERE id = ?", (movement_id,)).fetchone()
-    if not row:
-        return {}
-    m = dict(row)
-    updates: dict[str, Any] = {}
 
-    cor_id = entry.get("corridor_id")
-    log_dock, _berth = topo.dock_and_berth(entry.get("section_dock"), entry.get("dock_code"))
-    cur_line = (m.get("corridor_id") or "").strip().upper()
-    if cor_id in BOSTCO_CORRIDOR_IDS and cur_line != cor_id and not topo.line_serves_dock(cur_line, log_dock):
-        updates["corridor_id"] = cor_id
-
-    if entry.get("multi_grade") and not int(m.get("multi_grade") or 0):
-        updates["multi_grade"] = 1
-
-    tendered_iso = entry.get("ready_at") or entry.get("nor_at")
-    if tendered_iso and m.get("tendered_at") != tendered_iso:
-        updates["tendered_at"] = tendered_iso
-
-    if entry.get("call_dock_at") and m.get("terminal_cleared_at") != entry["call_dock_at"]:
-        updates["terminal_cleared_at"] = entry["call_dock_at"]
-
-    if entry.get("docked_at") and m.get("berthed_at") != entry["docked_at"]:
-        updates["berthed_at"] = entry["docked_at"]
-
-    if entry.get("start_at") and m.get("commenced_at") != entry["start_at"]:
-        updates["commenced_at"] = entry["start_at"]
-
-    finish_iso = entry.get("finish_at")
-    start_iso = entry.get("start_at")
-    if finish_iso and (not start_iso or finish_iso > start_iso) and m.get("completed_at") != finish_iso:
-        updates["completed_at"] = finish_iso
-
-    if entry.get("hose_off_at") and "departed_at" in m and m.get("departed_at") != entry["hose_off_at"]:
-        updates["departed_at"] = entry["hose_off_at"]
-
-    cur_insp = (m.get("inspector") or "").strip()
-    if (not cur_insp or cur_insp.upper() == "N/A") and entry.get("inspector"):
-        updates["inspector"] = entry["inspector"]
-
-    if updates:
-        updates["updated_at"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        set_sql = ", ".join(f"{col} = ?" for col in updates)
-        conn.execute(f"UPDATE movements SET {set_sql} WHERE id = ?", (*updates.values(), movement_id))
-    return updates
+def dock_ref(dl_id, entry, m=None):
+    return ir.source("dock", dl_id, f"{entry['vessel_name']} · {entry['section_dock']} · "
+                     f"{entry['docked_at'] or entry['ready_at'] or 'date unknown'}", m)
 
 
 _PERSISTED_ENTRY_FIELDS = (
@@ -1108,11 +1078,13 @@ def import_dock_scheduler_text(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'movements'"
     ).fetchone() is not None
 
+    integration = ir.result()
     matches_out: list[dict[str, Any]] = []
     unmatched_out: list[dict[str, Any]] = []
     movements_updated = 0
 
-    if auto_link and has_movements and row_ids_and_entries:
+    new_ids = set()
+    if has_movements and row_ids_and_entries:
         # Respect already-linked movements in DB and greedily assign highest-confidence matches 1-to-1
         batch_dl_ids = {dl_id for dl_id, _ in row_ids_and_entries}
         used_mids: set[int] = {
@@ -1134,7 +1106,7 @@ def import_dock_scheduler_text(
         pending_proposals: list[tuple[float, int, dict[str, Any], dict[str, Any]]] = []
         pre_linked: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
 
-        for dl_id, entry in row_ids_and_entries:
+        for dl_id, entry in dict(row_ids_and_entries).items():
             ex_link = existing_links.get(dl_id) or {}
             cur_mid = ex_link.get("movement_id")
             if cur_mid is not None:
@@ -1155,10 +1127,11 @@ def import_dock_scheduler_text(
                     continue
 
             cands = score_movement_candidates(conn, entry, max_days=7, limit=5)
-            if cands:
+            if cands and auto_link and ex_link.get("match_confidence") != "manual-unlinked":
                 pending_proposals.append((cands[0]["score"], dl_id, entry, {"candidates": cands}))
             else:
                 unmatched_out.append({
+                    **dock_ref(dl_id, entry), "candidates": cands,
                     "dock_log_id": dl_id,
                     "vessel_name": entry["vessel_name"],
                     "dock_code": entry["dock_code"],
@@ -1167,9 +1140,13 @@ def import_dock_scheduler_text(
 
         pending_proposals.sort(key=lambda x: x[0], reverse=True)
         newly_linked: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-        for _, dl_id, entry, bundle in pending_proposals:
-            chosen = next((c for c in bundle["candidates"] if c["movement_id"] not in used_mids), None)
-            if chosen is not None:
+        for score, dl_id, entry, bundle in pending_proposals:
+            candidates = bundle["candidates"]
+            chosen = candidates[0]
+            close_rival = any(other_id != dl_id and other["candidates"][0]["movement_id"] == chosen["movement_id"]
+                              and other_score >= score - 8 for other_score, other_id, _, other in pending_proposals)
+            if (chosen["confidence"] == "high" and chosen["movement_id"] not in used_mids and not close_rival
+                    and (len(candidates) == 1 or score - candidates[1]["score"] > 8)):
                 used_mids.add(int(chosen["movement_id"]))
                 conn.execute(
                     """UPDATE bostco_dock_logs
@@ -1178,8 +1155,10 @@ def import_dock_scheduler_text(
                     (chosen["movement_id"], chosen["confidence"], chosen["score"], chosen["reason"], dl_id),
                 )
                 newly_linked.append((dl_id, entry, chosen))
+                new_ids.add(dl_id)
             else:
                 unmatched_out.append({
+                    **dock_ref(dl_id, entry), "candidates": candidates,
                     "dock_log_id": dl_id,
                     "vessel_name": entry["vessel_name"],
                     "dock_code": entry["dock_code"],
@@ -1188,8 +1167,14 @@ def import_dock_scheduler_text(
 
         for dl_id, entry, match_info in [*pre_linked, *newly_linked]:
             applied_fields: dict[str, Any] = {}
+            m = dict(conn.execute("SELECT * FROM movements WHERE id=?", (match_info["movement_id"],)).fetchone())
+            ref = dock_ref(dl_id, entry, m)
+            ir.linked(conn, integration, ref, dl_id in new_ids)
             if apply_to_movements:
-                applied_fields = _apply_dock_entry_to_movement(conn, int(match_info["movement_id"]), entry)
+                fills, conflicts = ir.reconcile(conn, ref, m, dock_observations(entry, m))
+                applied_fields = {i["field"]: i["incoming"] for i in fills}
+                integration["changed"].extend(fills)
+                integration["review"].extend(conflicts)
                 if applied_fields:
                     movements_updated += 1
             matches_out.append({
@@ -1214,14 +1199,16 @@ def import_dock_scheduler_text(
         if ts
     ]
 
+    integration["review"].extend(unmatched_out)
     return {
+        "integration": integration,
         "rows_parsed": len(parsed),
         "rows_processed": len(parsed),
         "rows_inserted": inserted,
         "rows_updated": updated,
         "rows_skipped": skipped,
         "matched_movements": len(matches_out),
-        "auto_linked": len(matches_out),
+        "auto_linked": len(new_ids),
         "movements_updated": movements_updated,
         "matches": matches_out,
         "unmatched": unmatched_out,
@@ -1251,15 +1238,20 @@ def link_dock_log(
            WHERE id = ?""",
         (
             movement_id,
-            "manual" if movement_id is not None else None,
+            "manual" if movement_id is not None else "manual-unlinked",
             "manually linked" if movement_id is not None else None,
             dock_log_id,
         ),
     )
-    applied: dict[str, Any] = {}
-    if movement_id is not None and apply_to_movement:
-        applied = _apply_dock_entry_to_movement(conn, movement_id, entry)
-    return {"dock_log_id": dock_log_id, "movement_id": movement_id, "applied_fields": applied}
+    out = ir.result()
+    if movement_id is not None:
+        m = dict(conn.execute("SELECT * FROM movements WHERE id=?", (movement_id,)).fetchone())
+        ref = dock_ref(dock_log_id, entry, m)
+        ir.linked(conn, out, ref, row["movement_id"] != movement_id)
+        if apply_to_movement:
+            out["changed"], out["review"] = ir.reconcile(conn, ref, m, dock_observations(entry, m))
+    return {"dock_log_id": dock_log_id, "movement_id": movement_id, "integration": out,
+            "applied_fields": {i["field"]: i["incoming"] for i in out["changed"]}}
 
 
 def _hydrate_dock_row(r: dict[str, Any]) -> dict[str, Any]:

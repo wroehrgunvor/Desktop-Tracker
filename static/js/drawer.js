@@ -1,7 +1,7 @@
 import { api, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
 import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList } from './util.js';
-import { confirmDialog } from './modals.js';
+import { confirmDialog, openModal } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass, incotermTip } from './colorkey.js';
 import { isConflict, resolveConflict, withWas, isRemote, openDocumentHere } from './share.js';
@@ -19,6 +19,7 @@ let milestonesOpen = false;
 let execOpen = null;        // null = auto-open when alerts/delays/timestamps exist
 let delayFormOpen = false;
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
+const expandedLegs = new Map();
 let linkageBlank = false;   // "+ Add linkage" was clicked: an empty box for the next number is showing
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
 
@@ -81,8 +82,22 @@ async function reloadQuietly() {
   }
 }
 
-export async function openDrawer(id) {
-  if (state.drawerId !== id) { linkageBlank = false; execOpen = null; delayFormOpen = false; }
+export function drawerContext() {
+  const body = drawerEl().querySelector('.drawer-body');
+  return { legs: [...expandedLegs], terms: [...termOpen], checklist: checklistOpen, milestones: milestonesOpen,
+    execution: execOpen, warnings: !!body?.querySelector('.warning-details[open]') };
+}
+export async function openDrawer(id, target = null, previous = null) {
+  if (state.drawerId !== id) {
+    linkageBlank = false; execOpen = null; delayFormOpen = false; milestonesOpen = false;
+    checklistOpen = false; termOpen.clear(); expandedLegs.clear(); current = null;
+    drawerEl().replaceChildren(h('div', { class: 'empty' }, 'Loading movement…'));
+  }
+  if (previous) {
+    previous.legs.forEach(([k,v]) => expandedLegs.set(k,v));
+    previous.terms.forEach(k => termOpen.add(k));
+    checklistOpen = previous.checklist; milestonesOpen = previous.milestones; execOpen = previous.execution;
+  }
   state.drawerMonth = null;
   state.drawerId = id;
   const el = drawerEl();
@@ -91,17 +106,22 @@ export async function openDrawer(id) {
   const mySeq = ++loadSeq;
   try {
     const detail = await api(`/movements/${id}`);
-    if (mySeq !== loadSeq) return;
+    if (mySeq !== loadSeq || state.drawerId !== id) return;
     current = detail;
     staleBy = null;
     render();
+    const warnings = previous?.warnings && el.querySelector('.warning-details');
+    if (warnings) warnings.open = true;
+    if (target) focusAction(target);
   } catch (err) {
+    if (mySeq !== loadSeq) return;
     toast(err.message, { kind: 'error' });
     closeDrawer();
   }
 }
 
 export function closeDrawer() {
+  loadSeq += 1;
   linkageBlank = false;
   state.drawerId = null;
   state.drawerMonth = null;
@@ -193,6 +213,56 @@ function areaInput(key, value, onSave, rows = 2) {
 
 const field = (label, input, cls = '') => h('div', { class: `f ${cls}` }, h('label', {}, label), input);
 
+function section(key, node) {
+  if (node) { node.dataset.section = key; node.tabIndex = -1; }
+  return node;
+}
+
+function focusAction(target) {
+  const { key, dealId, tankId, unitId, rule } = target;
+  const m = current;
+  if (!m) return;
+  const el = drawerEl();
+  const part = (name) => el.querySelector(`[data-section="${name}"]`);
+  const input = (name) => el.querySelector(`[data-key="${CSS.escape(name)}"]`);
+  const deal = m.deals.find(d => d.id === dealId);
+  const tank = m.tank_legs.find(l => tankId ? l.tank_id === tankId : key === 'actuals' && l.actual_bbl == null);
+  const fieldKey = { t4: 't4_number', transport: 'transport', inspector: 'inspector', linkage: 'linkage.0', schedule: 'move_date' }[key];
+  let node = fieldKey ? input(`m.${fieldKey}`) : null;
+  if (target.documentId) node = input(`doc.${Number(target.documentId)}.type`);
+  if (target.milestone) node = input(`m.${target.milestone}`);
+  if (key === 'api_adj' || key === 'visc_adj') {
+    if (deal) { settleLeg(m, deal); return; }
+  }
+  if (key === 'log_delay') {
+    execOpen = true; delayFormOpen = true; render(); node = el.querySelector('.term-delay-form select');
+  }
+  if (key === 'qty' && deal) node = input(`d.${deal.id}.contract_qty`);
+  if ((key === 'deal' || key === 'term') && deal) node = input(`d.${deal.id}.trade_number`);
+  if (key === 'actuals' || key === 'tank_limit' || key === 'tank' || key === 'unbalanced' || key === 'unallocated')
+    node = tank ? input(`t.${tank.id}.${key === 'actuals' ? 'actual_bbl' : 'planned_bbl'}`) : part('tanks');
+  if (key === 'coa' || key === 'quality' || /^TSA_H2S/.test(rule || ''))
+    node = (unitId && el.querySelector(`.unit-card[data-id="${Number(unitId)}"]`))
+      || (dealId && el.querySelector(`[data-coa-leg="${Number(dealId)}"]`)) || part('quality');
+  if (key === 'fit') node = input(m.vessel_loa_ft ? 'm.vessel_beam_ft' : 'm.vessel_loa_ft');
+  if (key === 'cargo_gate') node = el.querySelector('[data-gate="h2s"]') || part('quality');
+  if (!node && (key === 'bostco_lockout' || key === 'bostco_tsa' || key === 'terminal')) {
+    const field = { VESSEL_FIT: 'vessel_loa_ft', TSA_UNANSWERED_NOMINATION: 'terminal_cleared_at',
+      TSA_PROMPT_NOTICE_LAG: 'terminal_cleared_at', TSA_RAIL_STORAGE: 'tendered_at',
+      PREDECESSOR_OVERLAP: 'depends_on_id', LSFO_LINE_SEGREGATION: 'corridor_id', SD12_20_AREA1: 'corridor_id' }[rule];
+    node = (field && input(`m.${field}`)) || (rule && el.querySelector(`[data-rule="${CSS.escape(rule)}"]`)) || part('execution');
+  }
+  if (!node) node = part(({ platts_spec: 'spec', platts_verify: 'spec', report: 'docs', documents: 'docs', insurance: 'docs',
+    duties: 'docs', customs: 'docs', paperwork: 'docs', deal: 'deals', qty: 'deals',
+    flash_adj: 'deals', delays: 'execution' })[key] || 'checklist');
+  if (!node) return;
+  if (deal && key === 'flash_adj') node = input(`d.${deal.id}.flash_slider`) || node;
+  for (let p = node; p && p !== el; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
+  if (node.tabIndex < 0 && !node.hasAttribute('tabindex')) node.tabIndex = -1;
+  node.focus({ preventScroll: true });
+  node.scrollIntoView({ block: 'center', inline: 'nearest' });
+}
+
 // ---------------------------------------------------------------- render
 
 function render() {
@@ -205,13 +275,13 @@ function render() {
   el.replaceChildren(...[renderHead(), staleBy ? staleNote() : null, h('div', { class: 'drawer-body' },
     renderWarnings(),
     renderFields(),
-    renderDeals(),
-    renderTankLegs(),
-    renderDeliveryUnits(),
-    renderPlattsCheck(),
-    renderExecutionAndDelays(),
-    renderChecklist(),
-    renderDocuments())].filter(Boolean));
+    section('deals', renderDeals()),
+    section('tanks', renderTankLegs()),
+    section('quality', renderDeliveryUnits()),
+    section('spec', renderPlattsCheck()),
+    section('execution', renderExecutionAndDelays()),
+    section('checklist', renderChecklist()),
+    section('docs', renderDocuments()))].filter(Boolean));
 
   const body = el.querySelector('.drawer-body');
   body.scrollTop = scrollTop;
@@ -231,22 +301,14 @@ async function setStage(stage) {
 
 /** Plain-language "what is left / what comes next" under the stage stepper. */
 function nextStepHints(m) {
-  const idx = m.checklist.findIndex((s) => s.stage === m.stage);
-  const next = m.checklist[idx + 1];
-  const open = m.stage_gaps.map((g) => g.split(': ')[1]);
-  const out = [];
-  if (open.length) out.push(h('div', { class: 'hint gaps' }, h('b', {}, 'Still to do: '), open.join(' · ')));
-  if (next) {
-    const need = next.items.filter((i) => !i.ok).map((i) => i.label);
-    out.push(h('div', { class: `hint ${need.length ? 'next' : 'ready'}` },
-      need.length
-        ? h('span', {}, h('b', {}, `Next — ${stageName(next.stage)}: `), `needs ${need.join(' · ')}`)
-        : h('span', {}, h('b', {}, `Ready for ${stageName(next.stage)}`), ' — everything it needs is in place'),
-      h('button', { class: `btn xs ${need.length ? '' : 'primary'}`, onclick: () => setStage(next.stage) }, `Mark ${stageName(next.stage)} →`)));
-  } else if (!open.length) {
-    out.push(h('div', { class: 'hint ready' }, h('b', {}, '✓ Complete'), ' — actualised, with linkage and the inspector\'s final report on file'));
-  }
-  return out;
+  const a = m.next_action;
+  const others = (m.open_actions || []).filter(x => x.line !== a?.line);
+  const action = (x) => h('button', { class: 'action-link', title: x.detail || 'Open the relevant field',
+    onclick: () => focusAction(x.target) }, h('b', {}, x.by === 'them' ? 'Waiting · ' : 'Ours · '), x.text,
+    h('span', { class: 'small muted' }, ` · due ${fmtDate(x.due)}${x.done ? ' · acknowledged, still unresolved' : ''}`));
+  if (a) return h('div', { class: 'movement-next' }, action(a),
+    others.length ? h('details', {}, h('summary', {}, `${others.length} more`), others.map(action)) : null);
+  return null; // No open task is not a clearance. Stages remain under operator control.
 }
 
 function renderHead() {
@@ -268,7 +330,8 @@ function renderHead() {
       h('div', { class: 'headline' }, lines[0] || h('span', { class: 'muted' }, 'Untitled movement')),
       h('button', { class: 'btn xs', title: 'Copy as a New Deal movement (trade numbers cleared)', onclick: duplicate }, 'Duplicate'),
       h('button', { class: 'btn xs danger', onclick: remove }, 'Delete'),
-      h('button', { class: 'btn xs close', title: 'Close (Esc)', onclick: closeDrawer }, '✕ Close')),
+      h('button', { class: 'btn xs close', title: 'Return to the underlying view (Esc)', onclick: closeDrawer },
+        ({ todo: '← To Do', terms: '← Terms', tanks: '← Tank Projection', terminal: '← Terminal', coas: '← COAs', charybdis: '← Charybdis' })[state.view] || '✕ Close')),
     h('div', { class: 'meta-line' },
       h('span', { class: 'code' }, m.move_code),
       h('span', {}, `${fmtDay(m.move_date)} ${year}`),
@@ -305,7 +368,9 @@ function renderWarnings() {
   const ws = current.warnings;
   if (!ws.length) return null;
   const icon = { danger: '▲', warning: '!', info: 'i' };
-  return h('div', { class: 'warn-list' }, ws.map((w) => h('div', { class: `warn-item ${w.severity}` },
+  return h('details', { class: 'warning-details' },
+    h('summary', {}, `${ws.length} movement flag${ws.length === 1 ? '' : 's'} · details`),
+    h('div', { class: 'warn-list' }, ws.map((w) => h('div', { class: `warn-item ${w.severity}`, 'data-rule': w.rule },
     h('span', { class: 'ico' }, icon[w.severity] || '!'),
     h('div', { class: 'txt' }, h('div', { class: 't' }, w.code === 'unallocated' ? 'No tank assigned' : w.title), h('div', {}, w.detail)),
     w.action?.type === 'provisional_leg'
@@ -314,7 +379,7 @@ function renderWarnings() {
           title: 'Adds a planned tank leg from contract quantity × bbl per unit. You can change the tank or volume afterwards.',
           onclick: () => save(`/movements/${current.id}/provisional-leg`, { tank_id: w.action.tank_id }, 'POST'),
         }, `Assign ${fmtSigned(w.action.planned_bbl)} bbl to ${w.action.tank_id}`)
-      : null)));
+      : null))));
 }
 
 /** The movement's linkage numbers, a box each: as many as it needs (one per grade, one for product in transit).
@@ -386,16 +451,16 @@ function dealSentence(d) {
   return [verb, what, who, inco].filter(Boolean).join(' ');
 }
 
-function movementQtyBbl(m, deal = null) {
-  const actualLegs = (m.tank_legs || []).filter((l) => l.actual_bbl != null);
-  if (actualLegs.length) return Math.abs(actualLegs.reduce((s, l) => s + l.actual_bbl, 0));
-  if (deal?.bbl_equiv != null && deal.bbl_equiv > 0) return deal.bbl_equiv;
-  const effTotal = Math.abs((m.tank_legs || []).reduce((s, l) => s + l.effective_bbl, 0));
-  return effTotal > 0 ? effTotal : null;
-}
-
 function sendUnitToAdjust(m, source, deal = null) {
-  const qtyBbl = source.volume_bbl ?? source.total_bbl ?? movementQtyBbl(m, deal);
+  const split = deal && m.deals.length > 1;
+  const legs = m.tank_legs || [];
+  const allActual = legs.length && legs.every(l => l.actual_bbl != null)
+    && (legs.every(l => l.actual_bbl >= 0) || legs.every(l => l.actual_bbl <= 0));
+  const actual = allActual ? Math.abs(legs.reduce((s, l) => s + l.actual_bbl, 0)) : null;
+  const parcel = source.volume_bbl ?? source.total_bbl;
+  const qtyBbl = split ? deal.bbl_equiv : parcel ?? (m.delivery_units.length <= 1 ? actual : null) ?? deal?.bbl_equiv;
+  const basis = qtyBbl == null ? 'enter settlement quantity' : split || (parcel == null && (actual == null || m.delivery_units.length > 1))
+    ? 'nominated leg quantity — verify final bbl' : parcel != null ? 'parcel volume — verify final bbl' : 'shore actual bbl';
   document.dispatchEvent(new CustomEvent('open-adjust', {
     detail: {
       api: source.api,
@@ -404,9 +469,24 @@ function sendUnitToAdjust(m, source, deal = null) {
       qtyBbl,
       qty: deal?.contract_qty ?? null,
       unit: deal?.contract_unit ?? null,
-      label: `${m.move_code} · ${source.name || 'Composite'}`,
+      label: [m.move_code, deal && `${deal.side} ${deal.trade_number || `leg ${deal.id}`} ${deal.counterparty || ''}`,
+        source.name || 'Manual figures', basis, source.visc != null && ({
+          visc50: 'viscosity at 50°C', visc100: 'viscosity at 100°C', visc40: 'viscosity at 40°C',
+        }[source.visc_key] || 'check viscosity test temperature')].filter(Boolean).join(' · '),
     },
   }));
+}
+
+function settleLeg(m, deal) {
+  const parcels = (m.delivery_units || []).filter(u => !u.predicted && (u.api != null || u.visc != null));
+  if (parcels.length === 0 || (parcels.length === 1 && m.delivery_units.length === 1))
+    return sendUnitToAdjust(m, parcels[0] || {}, deal);
+  const picker = h('select', {}, h('option', { value: '' }, 'Enter final figures manually'),
+    parcels.map(u => h('option', { value: u.id }, `${u.name} · ${u.filename || 'entered specs'}`)));
+  openModal({ title: `Settlement evidence · ${deal.trade_number || `leg ${deal.id}`}`,
+    body: field('Which parcel applies to this deal leg?', picker),
+    actions: [{ label: 'Open Calculator', primary: true, run: () =>
+      sendUnitToAdjust(m, parcels.find(u => String(u.id) === picker.value) || {}, deal) }] });
 }
 
 async function uploadCoaForUnit(m, files, targetUnit = null) {
@@ -450,6 +530,7 @@ function renderDeliveryUnits() {
   const units = m.delivery_units || [];
   const cands = m.transport_unit_candidates || [];
   const isPhysical = m.movement_type !== 'BOOKOUT';
+  if (!isPhysical && !units.length) return null;
   const defaultCarrier = defaultCarrierForMove(m.movement_type);
   const addLabel = {
     VESSEL: '+ Add vessel',
@@ -493,14 +574,15 @@ function renderDeliveryUnits() {
         h('span', { class: `unit-badge unit-${u.unit_type.toLowerCase()}` }, u.unit_type),
         h('b', { class: 'unit-name' }, u.name),
         u.volume_bbl != null ? h('span', { class: 'unit-vol num' }, `${fmtNum(u.volume_bbl)} bbl`) : null,
-        u.sample_date ? h('span', { class: 'small muted' }, `sampled ${fmtDate(u.sample_date)}`) : null,
-        u.lab ? h('span', { class: 'small muted' }, `· ${u.lab}`) : null,
+        u.predicted ? h('span', { class: 'pill warn' }, 'Predicted · not a lab COA') :
+          u.sample_date ? h('span', { class: 'small muted' }, `sampled ${fmtDate(u.sample_date)}`) : null,
+        u.lab && !u.predicted ? h('span', { class: 'small muted' }, `· ${u.lab}`) : null,
         h('span', { class: 'spacer' }),
         h('button', {
           class: `btn xs ${hasSpecs ? '' : 'primary'}`,
           title: 'Enter or edit API, viscosity, sulfur, MCR, metals and other specs',
           onclick: () => openEditor(u),
-        }, hasSpecs ? 'Edit specs' : '+ Enter specs'),
+        }, u.predicted ? '+ Measured COA' : hasSpecs ? 'Edit specs' : '+ Enter specs'),
         u.document_id
           ? [
               h('button', {
@@ -519,11 +601,11 @@ function renderDeliveryUnits() {
               title: 'Attach & read a COA / COQ PDF or email onto this cargo / parcel',
               onclick: () => unitPicker.click(),
             }, 'Read PDF…'),
-        (u.api != null || u.visc != null)
+        !u.predicted && (u.api != null || u.visc != null)
           ? h('button', {
               class: 'btn xs',
               title: 'Send API / SG / Viscosity and volume to the Adjustments calculator',
-              onclick: () => sendUnitToAdjust(m, u, m.deals?.[0] || null),
+              onclick: () => sendUnitToAdjust(m, u),
             }, 'Adjust →')
           : null,
         h('button', {
@@ -536,8 +618,9 @@ function renderDeliveryUnits() {
           },
         }, '✕')),
       hasSpecs
-        ? h('div', { class: 'unit-specs', title: 'Click to view or edit full COA specs', onclick: () => openEditor(u) },
-            specChips(u.specs, 8),
+        ? h('div', { class: 'unit-specs', title: u.predicted ? 'Predicted blend properties; not a lab sample' : 'Click to view or edit full COA specs',
+            onclick: u.predicted ? null : () => openEditor(u) },
+            specChips(u.specs, 8, u),
             u.metals_total != null
               ? h('span', { class: 'spec-chip metals-sum', title: 'Sum of measured metals (V, Ni, Na, Fe, Al+Si, Ca, Zn, P) in mg/kg (ppm)' },
                   h('span', { class: 'k' }, 'Metals Σ'), ' ', h('b', {}, fmtNum(u.metals_total, 1)), ' ppm')
@@ -565,7 +648,7 @@ function renderDeliveryUnits() {
               class: 'btn xs',
               style: { marginLeft: 'auto' },
               title: 'Send composite API / SG / Viscosity and total volume to Adjustments',
-              onclick: () => sendUnitToAdjust(m, { ...comp, name: `Composite (${comp.with_specs})` }, m.deals?.[0] || null),
+              onclick: () => sendUnitToAdjust(m, { ...comp, name: `Composite (${comp.with_specs})` }),
             }, 'Adjust composite →')
           : null)
     : null;
@@ -583,8 +666,7 @@ function renderDeliveryUnits() {
 
   const sec = h('div', { class: 'section' },
     h('header', { style: !units.length ? { borderBottom: 'none' } : null },
-      `Cargo / Parcel COAs (${units.length})`,
-      units.length ? h('span', { class: 'small muted' }, 'vessel · barge · rail · truck · transfer specs') : null,
+      `${m.movement_type === 'TANK TRANSFER' ? 'Transfer quality' : m.movement_type === 'RAIL' ? 'Rail cut COAs' : 'Cargo / Parcel COAs'} (${units.length})`,
       h('div', { class: 'right' },
         cands.length
           ? h('button', {
@@ -607,7 +689,12 @@ function renderDeliveryUnits() {
           class: `btn xs ${!units.length && !cands.length && isPhysical ? 'primary' : ''}`,
           onclick: () => openEditor(null, { defaultType: defaultCarrier }),
         }, addLabel))),
-    content);
+    content,
+    m.movement_type === 'TANK TRANSFER' ? h('div', { class: 'content small' },
+      m.tank_legs.filter((l, i, ls) => ls.findIndex((r) => r.tank_id === l.tank_id) === i).map((l) =>
+        shoreEvidence(l.tank_id, m.tank_context[l.tank_id]?.shore_coa,
+          l.effective_bbl > 0 ? 'Receiving tank before transfer' : 'Source tank')),
+      units.some((u) => u.predicted) ? h('div', { class: 'muted' }, 'File a measured post-transfer COA to verify the blend.') : null) : null);
   if (!units.length && isPhysical) {
     wireDrop(sec, (files) => uploadCoaForUnit(m, files, null));
   }
@@ -625,28 +712,23 @@ function renderDeals() {
     const isMt = d.contract_unit === 'MT';
     const offers = m.coa_api || [];
     const unitOffers = m.unit_coa_api || [];
-    const adjSource = (m.unit_composite && (m.unit_composite.api != null || m.unit_composite.visc50 != null))
-      ? { ...m.unit_composite, name: `Composite (${m.unit_composite.with_specs})` }
-      : (m.delivery_units || []).find((u) => u.api != null || u.visc != null) || null;
     const sliderBox = (f, label, what, hasCalc = true) => h('label', {
       class: 'check-label',
-      title: `${what}. The board shows a tag on the leg, and once it has moved the To Do tab asks for the adjustment to be worked out${hasCalc ? ' (Adjustments tab)' : ''}.`,
+      title: `${what}. Adds a per-leg settlement task at closeout${hasCalc ? ' that opens Calculator' : ''}.`,
     },
       h('input', { type: 'checkbox', checked: !!d[f], dataset: { key: k(f) }, onchange: (e) => save(`/deals/${d.id}`, { [f]: e.target.checked }) }),
       label);
-    return h('div', { class: 'leg-card', dataset: { id: d.id } },
-      h('div', { class: 'leg-title' },
+    return h('details', { class: 'leg-card', dataset: { id: d.id },
+      open: expandedLegs.get(d.id) ?? (m.deals.length === 1 || d.contract_qty == null),
+      ontoggle: e => { if (e.currentTarget.isConnected) expandedLegs.set(d.id, e.currentTarget.open); },
+    },
+      h('summary', { class: 'leg-title', title: 'Expand or collapse this deal leg' },
         m.deals.length > 1 ? h('span', { class: 'leg-grip', title: 'Drag up or down to change the order of the legs' }, '⋮⋮') : null,
         h('span', { class: `side side-${d.side}` }, d.side === 'INTERNAL' ? 'INT' : d.side),
         h('span', { class: 'leg-summary' }, dealSentence(d)),
         d.bbl_equiv == null
           ? h('span', { class: 'leg-bbl missing' }, 'enter qty')
-          : h('span', { class: 'leg-bbl', title: 'Contract quantity × bbl per unit' }, `≈ ${fmtNum(d.bbl_equiv)} bbl`),
-        !isTerm ? h('button', { class: 'linkbtn small', title: 'Link to a term contract', onclick: () => { termOpen.add(d.id); render(); } }, '+ Term') : null,
-        h('button', {
-          class: 'btn xs danger', title: 'Remove this deal leg',
-          onclick: async () => { if (await confirmDialog(`Remove the ${d.side} ${d.trade_number || ''} leg?`, { okLabel: 'Remove', danger: true })) save(`/deals/${d.id}`, undefined, 'DELETE'); },
-        }, 'Remove')),
+          : h('span', { class: 'leg-bbl', title: 'Contract quantity × bbl per unit' }, `≈ ${fmtNum(d.bbl_equiv)} bbl`)),
       h('div', { class: 'leg-grid g1' },
         field('Side', selectInput(k('side'), meta.sides, d.side, saveDeal(d, 'side'))),
         field('Counterparty', (() => {
@@ -699,11 +781,11 @@ function renderDeals() {
             sliderBox('api_slider', 'API slider', 'This deal has an API (gravity) price adjustment'),
             sliderBox('visc_slider', 'Viscosity slider', 'This deal has a viscosity price adjustment'),
             sliderBox('flash_slider', 'Flash slider', 'This deal has a flash point price adjustment', false),
-            (d.api_slider || d.visc_slider) && adjSource
+            (d.api_slider || d.visc_slider)
               ? h('button', {
                   class: 'btn xs',
-                  title: `Open the Adjustments calculator pre-filled with ${adjSource.name}'s COA figures`,
-                  onclick: () => sendUnitToAdjust(m, adjSource, d),
+                  title: 'Open Calculator for this leg',
+                  onclick: () => settleLeg(m, d),
                 }, 'Work out slider →')
               : null)),
         isMt && unitOffers.length ? h('div', { class: 'f' },
@@ -764,7 +846,7 @@ function renderDeals() {
                 ? h('button', {
                     class: 'btn xs',
                     onclick: () => document.dispatchEvent(new CustomEvent('open-term', {
-                      detail: { month: d.term_month || m.move_date.slice(0, 7), stem: d.term_stem },
+                      detail: { month: d.term_month || m.move_date.slice(0, 7), stem: d.term_stem, dealId: d.id },
                     })),
                   }, 'Manage term →')
                 : h('button', {
@@ -780,7 +862,13 @@ function renderDeals() {
                     onclick: () => save(`/deals/${d.id}`, { term_stem: null, term_lifting_no: null, term_month: null }),
                   }, 'Detach')
                 : null))
-        : null);
+        : null,
+      h('div', { class: 'leg-tools' },
+        !isTerm ? h('button', { class: 'linkbtn small', onclick: () => { termOpen.add(d.id); render(); } }, '+ Link term contract') : null,
+        h('button', {
+          class: 'linkbtn small', title: 'Remove this deal leg',
+          onclick: async () => { if (await confirmDialog(`Remove the ${d.side} ${d.trade_number || ''} leg?`, { okLabel: 'Remove', danger: true })) save(`/deals/${d.id}`, undefined, 'DELETE'); },
+        }, 'Remove leg')));
   });
   const p = m.position;
   const summary = p.commercial
@@ -816,14 +904,28 @@ function renderDeals() {
     content);
 }
 
-function renderPlattsCheck() {
-  const pc = current?.platts_check;
+function shoreEvidence(tid, c, role = 'Shore') {
+  const f = c?.freshness;
+  return h('div', { class: 'small' }, `${role} ${tid}: `,
+    c?.document_id ? h('button', { class: 'linkbtn small', title: c.filename || `Open COA for tank ${tid}`, onclick: () => openDoc(c.document_id) },
+      `COA ${fmtDate(c.sample_date, true)}${c.lab ? ` · ${c.lab}` : ''}`) : 'no COA by movement date',
+    c?.missing && c?.document_id ? ` · ${c.missing}` : null,
+    f?.received_bbl ? ` · ${fmtNum(f.received_bbl)} bbl received since sample` : null,
+    f?.scheduled_bbl ? ` · ${fmtNum(f.scheduled_bbl)} bbl planned into tank since sample` : null,
+    f?.same_sample_day_bbl ? ' · receipt on sample date; verify sampling order' : null);
+}
+
+export function renderPlattsCheck(movement = current) {
+  const pc = movement?.platts_check;
   if (!pc || !pc.legs?.length) return null;
 
-  const badgeInfo = {
+  const unverified = [...new Set(pc.legs.flatMap((leg) => leg.rows.filter((r) =>
+    r.status === 'unverified').map((r) => r.short || r.label)))].join(', ');
+  const badgeInfo = pc.status !== 'fail' && unverified ? ['warn', `${unverified} unverified`] : {
     fail: ['danger', '✗ Off-spec'],
     warn: ['warn', '⚠ Check specs'],
-    ok: ['ok', '✓ Within Platts limits'],
+    ok: ['ok', 'Reported values within limits'],
+    unverified: ['warn', 'Unverified'],
     pending: ['', 'Waiting on COA'],
   }[pc.status] || ['', pc.status];
 
@@ -832,6 +934,27 @@ function renderPlattsCheck() {
     warn: 'Near limit',
     slider: 'Slider',
     fail: 'OFF-SPEC',
+    missing: 'Not reported',
+    unverified: 'Unverified',
+  };
+
+  const readingCell = (r, side) => {
+    const reading = r[`${side}_reading`];
+    if (!r[`${side}_status`] || !['tsp', 'tsa', 'tse', 'sediment'].includes(r.key)) return h('td', { class: 'val' }, reading ?? '—');
+    const primary = side === 'loaded' || !r.loaded_status;
+    const evidence = r[`${side}_evidence`] ?? (primary ? r.evidence : null);
+    const coverage = r[`${side}_coverage_mass_pct`] ?? (primary ? r.coverage_mass_pct : null);
+    const basis = { baseline: 'Planning baseline', reported_bound: 'Reported bound', missing: 'No matching assay',
+      ambiguous: 'Multiple readings', assumption: 'Study assumption', assumed: 'Study assumption',
+      inherited: 'Inherited reading', measured: 'Reported measurement' }[evidence];
+    const pct = (n) => n > 99.99 && n < 100 ? '>99.99' : n > 0 && n < 0.01 ? '<0.01' : fmtNum(n, 2).replace(/\.00$/, '');
+    const st = r[`${side}_status`];
+    const showCoverage = evidence === 'baseline' || st === 'unverified' && coverage < 100;
+    return h('td', { class: 'val', title: r[`${side}_note`] || null }, reading ?? '—',
+      h('div', { class: 'small' },
+        [basis, st === 'unverified' ? 'Unverified' : statusLabel[st],
+          showCoverage && Number.isFinite(coverage) ? `${pct(coverage)}% input mass covered · ${pct(100 - coverage)}% without matching assay` : null]
+          .filter(Boolean).join(' · ')));
   };
 
   const blocks = pc.legs.map((lc) => {
@@ -849,6 +972,16 @@ function renderPlattsCheck() {
           h('div', { class: 'platts-card-title' }, `${lc.profile_name} (${lc.profile_symbols})${cpTag}`),
           h('div', { class: 'platts-card-basis' }, srcText || lc.profile_basis)),
         lc.is_override ? h('span', { class: 'pill', title: 'Explicit Platts assessment selected on deal leg' }, 'Override') : null),
+      h('details', {}, h('summary', { class: 'small' }, 'COAs behind this check'),
+        lc.source_tanks.length ? lc.source_tanks.map((s) => shoreEvidence(s.tank_id, s)) :
+          h('div', { class: 'small' }, 'Shore: no outbound tank assigned'),
+        (movement.delivery_units || []).map((u) => h('div', { class: 'small' }, `${u.unit_type} ${u.name}: `,
+          u.predicted ? 'prediction only · not cargo evidence' :
+            u.document_id ? h('button', { class: 'linkbtn small', onclick: () => openDoc(u.document_id) }, u.filename || 'Open COA') :
+              'no COA file attached',
+          !u.predicted && u.sample_date ? ` · ${fmtDate(u.sample_date, true)}${u.sample_date > movement.move_date ? ' (after movement)' : ''}` : null,
+          !u.predicted && !u.specs?.length ? ' · no readings entered' : null)),
+        !(movement.delivery_units || []).length ? h('div', { class: 'small' }, 'Cargo: no parcel COA yet') : null),
       lc.alerts?.length
         ? h('div', { class: 'platts-alerts' }, lc.alerts.map((a) => h('div', { class: `platts-alert ${a.severity}` }, a.text)))
         : null,
@@ -859,15 +992,15 @@ function renderPlattsCheck() {
               h('th', {}, 'Platts limit'),
               hasShore ? h('th', { title: lc.shore_label || 'Outbound shore tank / blend COA' }, 'Shore / Blend') : null,
               hasLoaded ? h('th', { title: lc.loaded_label || 'Loaded cargo / parcel COA' }, 'Cargo / Parcel') : null,
-              h('th', {}, 'Status'))),
+              h('th', {}, 'Primary result'))),
             h('tbody', {}, lc.rows.map((r) => h('tr', {
-              class: r.status === 'fail' ? 'row-fail' : r.status === 'warn' ? 'row-warn' : '',
+              class: r.status === 'fail' ? 'row-fail' : ['warn', 'unverified'].includes(r.status) ? 'row-warn' : '',
               title: r.note || null,
             },
               h('td', {}, r.label),
               h('td', { class: 'muted' }, r.limit),
-              hasShore ? h('td', { class: 'val' }, r.shore_reading || '—') : null,
-              hasLoaded ? h('td', { class: 'val' }, r.loaded_reading || '—') : null,
+              hasShore ? readingCell(r, 'shore') : null,
+              hasLoaded ? readingCell(r, 'loaded') : null,
               h('td', {}, h('span', { class: `platts-st ${r.status}`, title: r.note || null }, statusLabel[r.status] || r.status))))))
         : (!lc.alerts?.length
             ? h('div', { class: 'muted small' }, 'Assign an outbound shore tank with a filed COA (or add a cargo / parcel COA) to verify Platts specs.')
@@ -899,12 +1032,12 @@ function renderTankLegs() {
       h('td', { class: 'computed num', title: 'Actual − Planned' }, l.delta_vs_planned == null ? '' : fmtSigned(l.delta_vs_planned)),
       h('td', { class: 'computed num', title: 'Outturn gain/loss vs BOL' },
         l.outturn_pct == null ? '' : h('span', { style: { color: l.outturn_pct < 0 ? 'var(--danger)' : 'var(--ok)' } }, `${l.outturn_pct > 0 ? '+' : ''}${l.outturn_pct.toFixed(2)}%`)),
-      h('td', {
-        class: `computed num bal ${ctx.state || ''}`,
-        title: ctx.state === 'danger' ? 'Over gross safe fill at the end of the movement date'
-          : ctx.state === 'warning' ? 'Below min circulation at the end of the movement date'
-          : 'Tank balance at the end of the movement date',
-      }, fmtNum(ctx.eod_bbl)),
+      h('td', { class: `computed num bal ${ctx.after_state || ''}` },
+        h('button', { class: 'linkbtn small', title: `Before → after this movement (all its legs for this tank). End of day: ${fmtNum(ctx.eod_bbl)} bbl. Open projection.`,
+          onclick: () => document.dispatchEvent(new CustomEvent('open-projection', {
+            detail: { tankId: l.tank_id, date: m.move_date, movementId: m.id },
+          })) }, `${fmtNum(ctx.before_bbl)} → ${fmtNum(ctx.after_bbl)}`),
+        h('div', { class: 'small muted' }, l.actual_bbl != null ? 'using actual' : l.planned_bbl != null ? 'using plan' : 'no volume')),
       h('td', { class: 'leg-actions' },
         l.actual_bbl == null && l.planned_bbl != null
           ? h('button', { class: 'btn xs', title: 'Copy the planned volume into Actual', onclick: () => save(`/tank-legs/${l.id}`, { actual_bbl: l.planned_bbl }) }, 'Actual = planned')
@@ -941,7 +1074,7 @@ function renderTankLegs() {
               h('th', { class: 'num', title: 'Measured specific gravity' }, 'SG'),
               h('th', { class: 'num', title: 'Actual − Planned' }, 'vs plan'),
               h('th', { class: 'num', title: 'Outturn gain / loss: Actual vs BOL' }, 'Outturn'),
-              h('th', { class: 'num', title: 'Tank balance at the end of the movement date' }, 'Tank EOD'),
+              h('th', { class: 'num', title: 'Intraday balance in schedule order, before and after this movement' }, 'Before → after'),
               h('th', {}))),
             h('tbody', {}, rows))
         : h('div', { class: 'muted' }, m.location !== 'BOSTCO' ? 'No tank impact — this movement is not at BOSTCO.'
@@ -1048,7 +1181,7 @@ function renderExecutionAndDelays() {
     kpiPills.push(h('span', {
       class: 'pill',
       title: 'A receiving tank settles 4 h after the line strip before close-out, unless BOSTCO waives it in writing. It cannot ship before then.',
-    }, `Tank ready ${ex.tank_ready.slice(5).replace('T', ' ')}`));
+    }, `Est. tank ready ${ex.tank_ready.slice(5).replace('T', ' ')}`));
   }
   if (ex.rail_dwell_days != null) {
     kpiPills.push(h('span', {
@@ -1070,11 +1203,11 @@ function renderExecutionAndDelays() {
   const alertRows = [
     ...lockouts
       .filter((lk) => !topWarnDetails.has(lk.detail) && !topWarnTitles.has(lk.title))
-      .map((lk) => h('div', { class: `term-drawer-alert ${lk.severity}` },
+      .map((lk) => h('div', { class: `term-drawer-alert ${lk.severity}`, 'data-rule': lk.rule },
         h('b', {}, `${lk.title}: `), lk.detail)),
     ...nonOkTsa
       .filter((ts) => !topWarnDetails.has(ts.detail) && !topWarnTitles.has(ts.title))
-      .map((ts) => h('div', { class: `term-drawer-alert ${ts.severity}` },
+      .map((ts) => h('div', { class: `term-drawer-alert ${ts.severity}`, 'data-rule': ts.rule },
         ts.clause ? h('span', { class: 'term-clause-chip' }, ts.clause) : null,
         h('b', {}, `${ts.title}: `), ts.detail)),
     ...(bc.advisories || []).map((a) => h('div', { class: 'term-drawer-alert note' },
@@ -1085,7 +1218,19 @@ function renderExecutionAndDelays() {
   const gateIcon = { ok: '✓', todo: '○', warn: '!', danger: '✕' };
   const gateRow = (bc.gates || []).length ? h('div', { class: 'tm-gates', style: { marginBottom: '7px' } },
     h('span', { class: 'muted' }, 'Before arrival:'),
-    bc.gates.map((g) => h('span', { class: `tm-gate ${g.status}`, title: g.detail }, `${gateIcon[g.status] || '·'} ${g.label}`))) : null;
+    bc.gates.map((g) => g.evidence?.length ? h('details', { 'data-gate': g.key },
+      h('summary', { class: `tm-gate ${g.status}`, title: g.detail }, `${gateIcon[g.status] || '·'} ${g.label} · evidence`),
+      g.evidence.map((e) => h('div', { class: 'small' }, h('b', {}, `${e.name}: `), e.reading || '',
+        e.document_id ? h('button', { class: 'linkbtn small', onclick: () => openDoc(e.document_id) },
+          `COA${e.sample_date ? ` ${fmtDate(e.sample_date, true)}` : ''}${e.lab ? ` · ${e.lab}` : ''}`) : null,
+        e.missing ? ` · ${e.missing}` : null)),
+      h('div', { class: 'small muted' }, g.detail)) :
+      h('span', { class: `tm-gate ${g.status}`, title: g.detail }, `${gateIcon[g.status] || '·'} ${g.label}`)),
+    ex.direction === 'load' && !m.platts_check ? h('details', {},
+      h('summary', { class: 'small' }, 'Shore COA evidence'),
+      m.tank_legs.some((l) => l.effective_bbl < 0)
+        ? [...new Set(m.tank_legs.filter((l) => l.effective_bbl < 0).map((l) => l.tank_id))].map((tid) => shoreEvidence(tid, m.tank_context[tid]?.shore_coa))
+        : h('div', { class: 'small' }, 'No outbound shore tank assigned.')) : null) : null;
 
   // Predecessor candidates: nearby movements within +/-28 days at same location
   const mDay = m.move_date;
@@ -1112,7 +1257,7 @@ function renderExecutionAndDelays() {
 
   const hasAnyTs = Boolean(
     m.nominated_at || m.terminal_cleared_at || m.tendered_at || m.berthed_at
-    || m.commenced_at || m.completed_at || m.departed_at || m.line_cleared_at || m.pause_hours
+    || m.commenced_at || m.completed_at || m.hose_off_at || m.departed_at || m.line_cleared_at || m.pause_hours
   );
   const hasAnyOverride = Boolean(
     m.depends_on_id || m.bostco_order_nbr || m.vessel_rate_cap_bph || m.backload_first || m.multi_grade
@@ -1165,8 +1310,11 @@ function renderExecutionAndDelays() {
         dtField('Berthed / spotted', 'berthed_at', 'All fast on dock or railcars spotted'),
         dtField('Commenced pump', 'commenced_at', 'Cargo transfer / pumping started'),
         dtField('Completed pump', 'completed_at', 'Cargo transfer / pumping finished'),
-        dtField('Vessel departed', 'departed_at', 'Cast off / departed dock'),
-        dtField('Line / gauge cleared', 'line_cleared_at', 'Shoreline strip completed & closing shore gauge taken'),
+        (['BARGE', 'VESSEL'].includes(m.movement_type) || m.hose_off_at || m.departed_at) ? [
+          dtField('Hose off', 'hose_off_at', 'Hose disconnected; this does not establish departure or shore-line clearance'),
+          dtField('Vessel departed', 'departed_at', 'Cast off / departed dock'),
+        ] : null,
+        dtField('Shore line cleared', 'line_cleared_at', 'Recorded completion of shore-line clearance'),
         field('Mid-op pause (hrs)', numInput('m.pause_hours', m.pause_hours, saveMove('pause_hours'), { dp: 1, placeholder: '0' }))),
       m.pause_hours ? h('div', { class: 'form-grid', style: { marginTop: '6px' } },
         field('Pause reason', textInput('m.pause_reason', m.pause_reason, saveMove('pause_reason'), { placeholder: 'e.g. tank-full stop, line verify' }), 'span4')) : null));
@@ -1326,9 +1474,12 @@ function renderChecklist() {
     h('h4', {}, `${r.incoterm} ${r.side === 'BUY' ? 'purchase' : 'sale'}${r.counterparty ? ` · ${r.counterparty}` : ''}`),
     r.summary ? h('div', { class: 'check-rule' }, `${r.name ? `${r.name} — ` : ''}${r.summary}`) : null,
     r.mode_note ? h('div', { class: 'check-mode-note' }, r.mode_note) : null,
-    r.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}` },
+    r.items.map((it) => h('div', { class: `check-item ${it.ok ? 'ok' : 'no'}`, 'data-coa-leg': it.key === 'coa' ? r.deal_id : null },
       h('span', { class: 'mark' }, it.ok ? '✓' : '○'), it.text,
-      it.due ? h('span', { class: `due ${!it.ok && it.due < today ? 'overdue' : ''}` }, `due ${fmtDate(it.due)}`) : null))));
+      it.due ? h('span', { class: `due ${!it.ok && it.due < today ? 'overdue' : ''}` }, `due ${fmtDate(it.due)}`) : null,
+      (it.evidence || []).map(src => src.document_id
+        ? h('button', { class: 'linkbtn small', onclick: () => openDoc(src.document_id) }, src.label)
+        : h('span', { class: 'small muted' }, src.label))))));
   const details = h('details', { class: 'section checklist-sec', open: checklistOpen },
     h('summary', {},
       h('span', {}, 'Checklist'),

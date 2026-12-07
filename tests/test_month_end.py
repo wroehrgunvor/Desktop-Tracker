@@ -104,6 +104,8 @@ class MonthEndTest(unittest.TestCase):
             self.assertAlmostEqual(me["tanks"]["30-1"]["book_bbl"], 15000.0)
             self.assertAlmostEqual(me["tanks"]["30-1"]["variance_bbl"], -149.5)
             self.assertAlmostEqual(me["tanks"]["100-14"]["variance_bbl"], 100.0)
+            self.assertAlmostEqual(me["lsfo_variance_bbl"], -149.5)
+            self.assertAlmostEqual(me["hsfo_variance_bbl"], 100.0)
             self.assertAlmostEqual(me["net_variance_bbl"], -49.5)
 
             # Downstream Nov 5 balance now starts from the Oct 31 BOSTCO ending gauge (14850.5 + 4000 = 18850.5)
@@ -120,17 +122,30 @@ class MonthEndTest(unittest.TestCase):
             self.assertAlmostEqual(me["tanks"]["30-1"]["gauged_bbl"], 14900.0)
             self.assertEqual(me["tanks"]["30-1"]["gauge_notes"], "KM Oct gauge")
             self.assertAlmostEqual(me["tanks"]["100-14"]["gauged_bbl"], 50100.0)
+            # Editing only the note after tracing does not re-submit a stale displayed gauge.
+            r = c.post("/api/month-ends/2026-10/gauges", json={
+                "partial": True, "entries": [{"tank_id": "30-1", "notes": "Variance traced"}]})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual((r.json()["tanks"]["30-1"]["gauged_bbl"], r.json()["tanks"]["30-1"]["gauge_notes"]),
+                             (14900.0, "Variance traced"))
 
-            # Reconciliation notes & status toggle
+            # Reconciliation notes, LSFO & HSFO adjustment linkages, & status toggle
             r = c.put("/api/month-ends/2026-10", json={
                 "notes": "Matched KM BOSTCO Oct statement",
+                "lsfo_linkage": "048845fuo",
+                "hsfo_linkage": "048846fuo",
                 "reconciled": True,
             })
             self.assertEqual(r.status_code, 200)
             me = r.json()
             self.assertTrue(me["reconciled"])
             self.assertIsNotNone(me["reconciled_at"])
+            self.assertEqual(me["lsfo_linkage"], "048845FUO")
+            self.assertEqual(me["hsfo_linkage"], "048846FUO")
             self.assertEqual(me["notes"], "Matched KM BOSTCO Oct statement")
+            board_me = c.get("/api/board").json()["month_ends"]["2026-10"]
+            self.assertEqual(board_me["lsfo_linkage"], "048845FUO")
+            self.assertEqual(board_me["hsfo_linkage"], "048846FUO")
 
             # Upload month-end paperwork directly onto 2026-10
             pdf1 = b"%PDF-1.4\nBOSTCO Oct 2026 Ending Gauge Report\n%%EOF"
@@ -192,6 +207,7 @@ class MonthEndTest(unittest.TestCase):
             self.assertEqual(len(me_rows), 1)
             self.assertEqual(me_rows[0][1], "Reconciled")
             self.assertIn("MONTH END GAUGE", me_rows[0][4])
+            self.assertEqual(me_rows[0][10], "LS: 048845FUO / HS: 048846FUO")
             self.assertIn("2 reconciliation docs", me_rows[0][-2])
             self.assertEqual(me_rows[0][-1], "ME-2026-10")
 
@@ -211,6 +227,33 @@ class MonthEndTest(unittest.TestCase):
             # Delete doc -> cleans up month_end_docs
             self.assertEqual(c.delete(f"/api/documents/{doc_id}").status_code, 200)
             self.assertEqual(c.get("/api/month-ends/2026-10").json()["doc_count"], 1)
+
+    def test_existing_month_ends_table_upgrades_with_linkage_columns(self):
+        from app import db
+
+        # Simulate a DB created before lsfo_linkage / hsfo_linkage were added to month_ends
+        with db.session() as conn:
+            conn.executescript("""
+                DROP TABLE month_ends;
+                CREATE TABLE month_ends (
+                    month TEXT PRIMARY KEY,
+                    reconciled INTEGER NOT NULL DEFAULT 0,
+                    reconciled_at TEXT,
+                    notes TEXT,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
+                    updated_by TEXT
+                );
+                INSERT INTO month_ends (month, reconciled, notes) VALUES ('2026-09', 1, 'ok');
+            """)
+            self.assertIn("month_end_linkages", db.pending_upgrades(conn))
+            db.init_db(conn, safety_copy=False)
+            self.assertEqual(db.pending_upgrades(conn), [])
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(month_ends)")}
+            self.assertTrue({"lsfo_linkage", "hsfo_linkage"} <= cols)
+            row = conn.execute("SELECT * FROM month_ends WHERE month = '2026-09'").fetchone()
+            self.assertEqual(row["notes"], "ok")
+            self.assertIsNone(row["lsfo_linkage"])
+            self.assertIsNone(row["hsfo_linkage"])
 
 
 if __name__ == "__main__":

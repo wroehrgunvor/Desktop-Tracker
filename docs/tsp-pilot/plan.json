@@ -1,0 +1,14 @@
+{
+  "study_id": "",
+  "lots": {"200-7": "", "100-16": ""},
+  "procedure": "",
+  "basis": "volume",
+  "density_kg_m3": {"200-7": null, "100-16": null},
+  "reference_temperature_c": null,
+  "density_source_ref": "",
+  "sample_type": "hand_blend",
+  "target_pct": [18],
+  "limit_wt_pct": 0.10,
+  "error_band_wt_points": null,
+  "chemistry": []
+}

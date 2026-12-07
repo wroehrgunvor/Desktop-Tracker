@@ -2,7 +2,7 @@
 // and everything that has gone through it — movements, gauges and COA samples on one timeline.
 import { get } from './api.js';
 import { state } from './state.js';
-import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
+import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, iso, parseISO, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
 import { slug, typeClass } from './colorkey.js';
 import { openDoc, copyDoc } from './drawer.js';
 import { coaDialog, ago, freshness, SPEC_PRIORITY, parseTempSpec, isTempSpecLabel } from './coas.js';
@@ -16,6 +16,7 @@ const COLS = 10;
 let host = null;
 let hooks = null;   // { shown(open) } from projection.js
 let tankId = null;
+let trace = null;   // { month, date } only when looking at a reconciliation
 let d = null;       // { proj, coas, rows } for the open tank
 let range = 'near';
 let seq = 0;
@@ -26,10 +27,16 @@ export function initTankDetail(el, callbacks) {
 }
 
 export const openTankId = () => tankId;
+export const openTankContext = () => trace ? { ...trace } : {};
 
-export async function openTank(id) {
-  const fresh = id !== tankId;
+export async function openTank(id, context = {}) {
+  const date = context?.date;
+  const month = context?.month || date?.slice(0, 7);
+  const next = /^\d{4}-\d\d-\d\d$/.test(date) && date.slice(0, 7) === month && iso(parseISO(date)) === date
+    ? { month, date, movementId: Number(context.movementId) || null } : null;
+  const fresh = id !== tankId || trace?.date !== next?.date || trace?.movementId !== next?.movementId;
   tankId = id;
+  trace = next;
   hooks.shown(true);
   if (fresh) { d = null; setChildren(host, h('div', { class: 'empty' }, `Loading ${id}…`)); }
   await reloadTank();
@@ -38,6 +45,7 @@ export async function openTank(id) {
 export function closeTank() {
   if (!tankId) return;
   tankId = null;
+  trace = null;
   d = null;
   seq += 1;
   hooks.shown(false);
@@ -47,7 +55,23 @@ export async function reloadTank() {
   if (!tankId) return;
   const mine = ++seq;
   try {
+    if (trace) {
+      const { month, date } = trace;
+      const first = `${month}-01`;
+      const last = iso(new Date(+month.slice(0, 4), +month.slice(5, 7), 0));
+      const q = new URLSearchParams({ start: addDays(first, -1), end: last, include_potential: true });
+      const [proj, gauges, me] = await Promise.all([get(`/projection?${q}`), get('/gauges'), get(`/month-ends/${month}`)]);
+      if (mine !== seq) return;
+      const t = tank();
+      if (!t) { closeTank(); return; }
+      const scroll = host.querySelector('.tank-trace .scroll')?.scrollTop;
+      setChildren(host, toolbar(t), tracePanel(t, first, date, proj, gauges, me));
+      if (scroll != null) host.querySelector('.tank-trace .scroll').scrollTop = scroll;
+      else host.querySelector('tr.trace-selected')?.scrollIntoView({ block: 'center' });
+      return;
+    }
     const gauges = await get('/gauges');
+    if (mine !== seq) return;
     const today = state.board.today;
     const dates = [today, ...state.board.movements.map((m) => m.move_date), ...gauges.map((g) => g.gauge_date)].sort();
     // from the day before anything happened, so every balance has a day before it
@@ -58,6 +82,9 @@ export async function reloadTank() {
     d = { proj, coas };
     render(keepScroll);
   } catch (err) {
+    if (mine !== seq) return;
+    if (!d) setChildren(host, h('div', { class: 'empty' }, `Could not load ${tankId}. `,
+      h('button', { class: 'btn', onclick: reloadTank }, 'Retry')));
     toast(err.message, { kind: 'error' });
   }
 }
@@ -65,7 +92,9 @@ export async function reloadTank() {
 const tank = () => state.board.tanks.find((t) => t.id === tankId);
 const limitState = (t, bal) => (bal > t.gross_safe_fill + 1e-6 ? 'danger' : bal < t.min_circ - 1e-6 ? 'warning' : '');
 const specId = (s) => s.key || s.label;
-const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
+const openMovement = (id, targetTank) => document.dispatchEvent(new CustomEvent('open-movement', {
+  detail: targetTank ? { movementId: id, target: { key: 'actuals', tankId: targetTank } } : id,
+}));
 /** "A / B" as one line each, so two T4 or linkage numbers do not stretch the table sideways. */
 const stack = (s) => (s || '').split(' / ').filter(Boolean).map((x) => h('div', {}, x));
 
@@ -122,19 +151,96 @@ function toolbar(t) {
     h('div', { class: 'group seg' }, state.board.tanks.map((x) => h('button', {
       class: `toggle-pill tank-pill ${x.id === t.id ? 'on' : ''}`,
       title: `${x.id} · ${x.grade} · ${fmtNum(x.current_bbl)} bbl${x.worst_breach ? (x.worst_breach.kind === 'danger' ? ' · over safe fill ahead' : ' · under min circulation ahead') : ''}`,
-      onclick: () => openTank(x.id),
+      onclick: () => openTank(x.id, openTankContext()),
     }, h('span', { class: `grade-dot grade-${x.grade}` }), x.id, x.worst_breach ? h('span', { class: `breach-dot ${x.worst_breach.kind}` }) : null))),
     h('div', { class: 'spacer' }),
     h('button', {
       class: 'btn',
       title: `Load Tank ${t.id} into Charybdis as a blend source or receiving tank`,
-      onclick: () => document.dispatchEvent(new CustomEvent('open-charybdis', { detail: { kind: 'tank', tankId: t.id } })),
+      onclick: () => document.dispatchEvent(new CustomEvent('open-charybdis', { detail: { kind: 'tank', tankId: t.id, onDate: trace?.date } })),
     }, 'Blend in Charybdis →'),
-    h('span', { class: 'bar-label' }, 'Chart'),
-    h('div', { class: 'group seg' }, RANGES.map((r) => h('button', {
-      class: `toggle-pill ${range === r.key ? 'on' : ''}`,
-      onclick: () => { range = r.key; render(host.querySelector('.tank-history .scroll')?.scrollTop); },
-    }, r.label))));
+    trace ? h('button', { class: 'btn', onclick: () => openTank(t.id) }, 'Full tank history ›') : [
+      h('span', { class: 'bar-label' }, 'Chart'), h('div', { class: 'group seg' }, RANGES.map((r) => h('button', {
+        class: `toggle-pill ${range === r.key ? 'on' : ''}`,
+        onclick: () => { range = r.key; render(host.querySelector('.tank-history .scroll')?.scrollTop); },
+      }, r.label)))]);
+}
+
+// Trace the selected tank only. Within a day the board and projection use the
+// same saved movement order; a physical gauge replaces book *after* all moves.
+function tracePanel(t, first, date, proj, gauges, me) {
+  const tid = t.id;
+  const closing = me.tanks[tid];
+  const opening = proj.days[0]; // requested the previous month's final day as well
+  const priorGauge = gauges.filter((g) => g.tank_id === tid && g.gauge_date < first)
+    .sort((a, b) => b.gauge_date.localeCompare(a.gauge_date))[0];
+  const moves = new Map(state.board.movements.map((m) => [m.id, m]));
+  const qty = (n) => n == null ? '—' : fmtNum(n, 2);
+  const signed = (n) => n == null ? '—' : fmtSigned(n, 2);
+  const presented = (field, legs) => {
+    const known = legs.filter((l) => l[field] != null);
+    if (!known.length) return '—';
+    const total = signed(known.reduce((sum, l) => sum + l[field], 0));
+    return known.length < legs.length ? `${total} (partial)` : total;
+  };
+  const rows = [];
+  let movementCount = 0;
+  let asOf;
+  for (let i = 1; i < proj.days.length; i++) {
+    const day = proj.days[i];
+    const before = proj.days[i - 1].balances[tid];
+    let running = before;
+    for (const ref of day.moves) {
+      const m = moves.get(ref.id);
+      const legs = m?.tank_legs.filter((l) => l.tank_id === tid);
+      if (!legs?.length) continue;
+      movementCount++;
+      const change = legs.reduce((sum, l) => sum + l.effective_bbl, 0);
+      const actual = legs.filter((l) => l.actual_bbl != null).length;
+      const status = actual === legs.length ? 'Actual' : actual ? 'Partial actuals' :
+        legs.some((l) => l.planned_bbl != null) ? 'Planned' : 'No quantity';
+      const previous = running;
+      running += change;
+      rows.push(h('tr', { class: trace.movementId === m.id ? 'trace-selected' : '', 'aria-current': trace.movementId === m.id ? 'true' : null },
+        h('td', {}, fmtDate(day.date)), h('td', { class: 'desc' },
+          h('button', {
+            class: 'btn xs', title: `Open ${m.move_code} · ${tid} actuals`, onclick: () => openMovement(m.id, tid),
+          }, [m.t4_number && shortT4(m.t4_number, ''), m.description?.split('\n')[0] || m.move_code].filter(Boolean).join(' · '))),
+        h('td', {}, status, m.is_potential ? ' · Potential' : ''),
+        h('td', { class: 'num' }, presented('planned_bbl', legs)), h('td', { class: 'num' }, presented('actual_bbl', legs)),
+        h('td', { class: 'num' }, signed(change)), h('td', { class: 'num' }, qty(previous)), h('td', { class: 'num' }, qty(running))));
+    }
+    const gauge = day.gauges?.[tid];
+    if (gauge) {
+      // The month-end drawer distinguishes an opening gauge (no prior book)
+      // from a gauge on a first day that also had movements. Use its result.
+      const book = day.date === me.end_date ? closing.book_bbl : gauge.prior_book_bbl;
+      rows.push(h('tr', { class: 'gauge-row' },
+        h('td', {}, fmtDate(day.date)), h('td', {}, 'Physical gauge'),
+        h('td', { colspan: 3 }, book == null ? 'Opening baseline' : 'End-of-day reset'),
+        h('td', { class: 'num' }, signed(book == null ? null : gauge.gauged_bbl - book)),
+        h('td', { class: 'num' }, qty(book)), h('td', { class: 'num' }, qty(gauge.gauged_bbl))));
+    }
+    if (day.date === date) {
+      const book = day.date === me.end_date ? closing.book_bbl : gauge ? gauge.prior_book_bbl : day.balances[tid];
+      asOf = { before, book, after: day.balances[tid] };
+    }
+  }
+  const stats = (label, text) => h('div', {}, h('b', {}, `${label}: `), text);
+  return h('section', { class: 'panel tank-history tank-trace' },
+    h('h3', {}, `${trace.movementId ? 'Movement trace' : 'Month-end trace'} · ${tid} · ${me.month}`, h('span', { class: 'small muted' }, 'All volumes in bbl')),
+    h('div', { class: 'scroll' },
+      h('div', { class: 'note' },
+        stats('Month opening', `${qty(opening.balances[tid])} book at ${fmtDate(opening.date, true)} EOD · ${priorGauge
+          ? `opening gauge baseline ${qty(priorGauge.gauged_bbl)} on ${fmtDate(priorGauge.gauge_date, true)}`
+          : 'missing opening gauge baseline; projection starts from zero before recorded activity'}`),
+        stats(`As of ${fmtDate(date, true)}`, `Before day ${qty(asOf.before)} · after movements / before gauge ${qty(asOf.book)} · EOD ${qty(asOf.after)}`),
+        stats(`Month-end reconciliation (${fmtDate(me.end_date, true)})`, `Book ${qty(closing.book_bbl)} · saved gauge ${qty(closing.gauged_bbl)} · variance ${signed(closing.variance_bbl)}${closing.gauged_bbl == null ? ' · no closing gauge entered' : closing.book_bbl == null ? ' · opening gauge only; no prior book' : ''}`)),
+      h('p', { class: 'small muted' }, 'Actual replaces plan per tank leg. Missing actuals use plan in the book balance; potential movements are included. Select a movement to inspect its tank actuals.'),
+      h('table', { class: 'grid tank-ledger' },
+        h('thead', {}, h('tr', {}, ['Day', 'Movement / gauge', 'Basis', 'Signed plan', 'Signed actual', 'Book change', 'Before', 'After'].map((s, i) => h('th', { class: i >= 3 ? 'num' : '' }, s)))),
+        h('tbody', {}, rows)),
+      !movementCount ? h('div', { class: 'empty' }, `No movements for ${tid} this month.`) : null));
 }
 
 // ---------------------------------------------------------------- volume

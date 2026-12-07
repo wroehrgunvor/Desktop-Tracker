@@ -19,9 +19,17 @@ import re
 from datetime import date
 
 from .constants import API_MAX, API_MIN, api_from_sg, grade_family, sg_from_api
+from . import quality_evidence
+from .blend_math import (DEFAULT_WALTHER_SLOPE, PLANNING_SG_FALLBACK, SEDIMENT_LABELS, VISC_TEMP_KEYS,
+                         _cst_from_vbi, _vbi_from_cst, blend_viscosity, qualified_viscosity_key,
+                         sediment_baselines, sediment_coverage, synthetic_sediment, synthetic_viscosity_specs, viscosity_at_50,
+                         viscosity_blend_spec)
 
 _NIL_RE = re.compile(r"^\s*(?:nil|none|nd|n\.d\.|bdl|neg|negative|trace)\s*$", re.I)
 _PREFIX_NUM_RE = re.compile(r"^\s*([<>≤≥])?\s*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(°?\s*[CF])?\s*$", re.I)
+_SEDIMENT_NUM_RE = re.compile(r"^\s*(<=|>=|[<>≤≥=])?\s*(\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$")
+_SEDIMENT_ND_RE = re.compile(r"^(?:n[./]?d\.?|not[\s-]+detected|non[\s-]*detect(?:ed)?|"
+                             r"below (?:the )?detection limit)\s*\(?\s*(<[^()]+|≤[^()]+)\s*\)?$", re.I)
 
 
 # --------------------------------------------------------------------------- Platts USGC specification profiles
@@ -46,7 +54,7 @@ PLATTS_PROFILES: dict[str, dict] = {
              "slider": "flash_slider", "short": "Flash"},
             {"key": "pour", "label": "Pour point", "kind": "temp", "max_c": 30.0, "guard_max_c": 26.7, "short": "Pour"},
             {"key": "water", "label": "Water", "unit": "vol%", "max": 0.50, "guard_max": 0.40, "short": "Water"},
-            {"key": "sediment", "label": "TSP / Sediment", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "TSP"},
+            {"key": "tsp", "label": "Total sediment potential (TSP)", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "TSP"},
             {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg", "max": 60.0, "guard_max": 52.0, "short": "Al+Si"},
             {"key": "carbon", "label": "Carbon residue (MCR)", "unit": "wt%", "max": 18.0, "guard_max": 16.5, "short": "MCR"},
             {"key": "ash", "label": "Ash", "unit": "wt%", "max": 0.10, "guard_max": 0.085, "short": "Ash"},
@@ -136,7 +144,7 @@ PLATTS_PROFILES: dict[str, dict] = {
             {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg", "max": 80.0, "guard_max": 72.0, "short": "Al+Si"},
             {"key": "water", "label": "Water", "unit": "vol%", "max": 0.50, "guard_max": 0.40, "short": "Water"},
             {"key": "bsw", "label": "BS&W", "unit": "vol%", "max": 1.00, "guard_max": 0.85, "short": "BS&W"},
-            {"key": "sediment", "label": "Total Sediment", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "TSP"},
+            {"key": "sediment", "label": "Total Sediment (method unspecified)", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "Sed"},
             {"key": "ash", "label": "Ash", "unit": "wt%", "max": 0.10, "guard_max": 0.085, "short": "Ash"},
             {"key": "vanadium", "label": "Vanadium", "unit": "mg/kg", "max": 150.0, "guard_max": 135.0, "short": "V"},
             {"key": "sodium", "label": "Sodium", "unit": "mg/kg", "max": 60.0, "guard_max": 52.0, "short": "Na"},
@@ -195,7 +203,7 @@ PLATTS_PROFILE_META = [
     for p in PLATTS_PROFILES.values()
 ]
 
-CORE_KEYS = ("sulfur", "visc50", "density_api", "api", "flash", "alsi", "water", "sediment")
+CORE_KEYS = ("sulfur", "visc50", "density_api", "api", "flash", "alsi", "water", *SEDIMENT_LABELS)
 
 
 def auto_profile_code(grade: str | None, fallback_tank_grade: str | None = None) -> str:
@@ -281,11 +289,70 @@ def _parse_reading(value, unit: str | None = None) -> tuple[str, float, str] | N
     return (op, num, scale)
 
 
+def _sediment_assumption(row):
+    # A study edit replaces, rather than revises, the source measurement.
+    # user_override on a reviewed COA is a classification correction, not a study edit.
+    return row.get("_override") or row.get("evidence") in ("assumption", "assumed")
+
+
+def component_sediment_specs(specs, *, synthetic=False):
+    """Keep unchanged assay provenance, but never inherit tested mass for a study edit."""
+    derived = synthetic_sediment(specs) if synthetic else specs
+    return [{**original, "evidence": "assumption", "coverage_mass_pct": 0.0}
+            if original.get("key") in SEDIMENT_LABELS and _sediment_assumption(original) else prepared
+            for original, prepared in zip(specs, derived)]
+
+
+def _sediment_reading(key, row):
+    raw = str(row.get("value", "")).strip()
+    nd = _SEDIMENT_ND_RE.fullmatch(raw)
+    if row.get("status") == "pending" or (row.get("status") == "nondetect" and not nd and not raw.startswith(("<", "≤"))):
+        return None
+    numeric = nd[1] if nd else raw
+    match = _SEDIMENT_NUM_RE.fullmatch(numeric)
+    unit = str(row.get("unit") or "").lower().replace(" ", "")
+    if not match or unit not in ("", "%", "wt%", "%wt", "%m/m", "%(m/m)", "mass%", "%mass"):
+        return None  # ND/trace without a numeric reporting limit is not zero.
+    qual, value = match.groups()
+    qualifier = row.get("qualifier")
+    if qualifier:
+        if qualifier not in ("<", "≤", "<=", ">", "≥", ">=", "=") or qual and qual != qualifier:
+            return None
+        if not qual:
+            raw = qualifier + raw
+        qual = qualifier
+    num = float(value)
+    if not math.isfinite(num) or not 0 <= num <= 100:
+        return None
+    op = "<" if qual in ("<", "≤", "<=") else ">" if qual in (">", "≥", ">=") else ""
+    evidence = "assumption" if _sediment_assumption(row) else row.get("evidence") or "measured"
+    if op and evidence == "measured":
+        evidence = "reported_bound"
+    return {"op": op, "strict": qual in ("<", ">"), "num": num, "scale": "", "unit": "wt%", "raw": raw,
+            "evidence": evidence, "method": key if key != "sediment" else "unspecified",
+            "reported_method": row.get("method"), "procedure": row.get("procedure"),
+            "coverage_mass_pct": sediment_coverage({**row, "evidence": evidence})}
+
+
 def _extract_normalized(specs: list[dict]) -> dict:
     """Extract normalized readings from a COA specs list for evaluation and display."""
     parsed_list = _parse_specs_list(specs)
-    overridden_keys = {s.get("key") for s in parsed_list if s.get("key") and s.get("_override")}
-    by_key = {s.get("key"): s for s in parsed_list if s.get("key")}
+    by_key = {}
+    visc_issues = []
+    for row in parsed_list:
+        key = row.get("key")
+        if not key:
+            continue
+        if key == "visc" or key in VISC_TEMP_KEYS.values() or re.fullmatch(r"visc\d+", str(key)):
+            resolved_key, reason = qualified_viscosity_key(row)
+            if not resolved_key:
+                visc_issues.append(reason)
+                continue
+            if key != resolved_key and resolved_key in by_key:
+                continue  # explicit temperature key takes precedence over a generic alias
+            key = resolved_key
+        by_key[key] = row
+    overridden_keys = {key for key, row in by_key.items() if row.get("_override")}
     if "api" in overridden_keys:
         for dep in ("sg", "density"):
             if dep not in overridden_keys:
@@ -307,15 +374,37 @@ def _extract_normalized(specs: list[dict]) -> dict:
             if dep not in overridden_keys:
                 by_key.pop(dep, None)
 
-    out: dict[str, dict] = {}
+    out: dict[str, dict] = {"_viscosity_issues": visc_issues}
+    sediment_groups = {}
+    for row in parsed_list:
+        key = row.get("key")
+        if key in SEDIMENT_LABELS:
+            sediment_groups.setdefault(key, []).append(_sediment_reading(key, row))
+    out["_sediment_groups"] = sediment_groups
 
     for key, row in by_key.items():
+        if key in SEDIMENT_LABELS:
+            group = sediment_groups[key]
+            # Do not silently select the last result from distinct samples/procedures.
+            if len(group) == 1 and group[0]:
+                out[key] = group[0]
+            continue
         parsed = _parse_reading(row.get("value"), row.get("unit"))
         if not parsed:
             continue
         op, num, scale = parsed
+        if key in VISC_TEMP_KEYS.values() and (scale or not math.isfinite(num) or num <= 0):
+            visc_issues.append(f"Invalid kinematic viscosity at {key[4:]}°C")
+            continue
         unit = (row.get("unit") or "").strip()
         out[key] = {"op": op, "num": num, "scale": scale, "unit": unit, "raw": str(row.get("value")).strip()}
+        if key in VISC_TEMP_KEYS.values():
+            evidence = "assumption" if row.get("_override") else row.get("evidence") or "measured"
+            out[key]["evidence"] = "reported_bound" if op and evidence == "measured" else evidence
+            out[key]["visc_note"] = row.get("visc_note")
+            out[key]["viscosity_sources"] = row.get("viscosity_sources")
+            if "coverage_volume_pct" in row:
+                out[key]["coverage_volume_pct"] = row["coverage_volume_pct"]
 
     # Derive API / SG / Density@15C when only one is given (ASTM D1250 60°F <-> 15.0°C)
     api_r = out.get("api")
@@ -431,18 +520,120 @@ def _check_bounds(
     return "ok", None
 
 
-def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = None) -> dict:
+def _sediment_rule_row(rule, norm):
+    """Only direct results of the requested method may verify a contractual sediment target."""
+    key = rule["key"]
+    group = norm.get("_sediment_groups", {}).get(key, [])
+    if len(group) > 1:
+        results = [_sediment_rule_row(rule, {key: r}) for r in group if r]
+        breach = next((r for r in results if r["status"] == "fail"), None)
+        if breach:
+            return {**breach, "note": f"At least one reported sample exceeds the {key} limit."}
+        return {**_sediment_rule_row(rule, {}), "evidence": "ambiguous",
+                "note": "Multiple samples/procedures; select a representative result."}
+    r = norm.get(key)
+    limit = _format_limit(rule)
+    st, note = "unverified", None
+    coverage = r["coverage_mass_pct"] if r else 0.0
+    method = key.upper() if key != "sediment" else "sediment (method unspecified)"
+    if not r:
+        note = f"No {method} result; obtain a representative blend sample."
+    elif r["evidence"] == "level_sample":
+        note = f"{method} measured on a tank level, not a representative blend sample."
+    elif r["evidence"] not in ("measured", "reported_bound") or coverage < 100:
+        note = (f"{method}: planning evidence only ({coverage:g}% mass coverage); "
+                "test a representative blend sample to verify the limit.")
+    elif r["op"]:
+        # A reported range is not a point value. In particular "<0.2" does not
+        # establish compliance at 0.1. Preserve strict vs inclusive equality on breaches.
+        n = r["num"]
+        if ((r["op"] == ">" and rule.get("max") is not None and
+             (n > rule["max"] or n == rule["max"] and r["strict"]))
+            or (r["op"] == "<" and rule.get("min") is not None and
+                (n < rule["min"] or n == rule["min"] and r["strict"]))):
+            st, note = "fail", f"Reported {method} bound outside limit ({limit})."
+        else:
+            note = f"{method} reported as a bound, not a point measurement."
+    else:
+        st, _ = _check_bounds(r["num"], "", lo=rule.get("min"), hi=rule.get("max"),
+                              guard_lo=rule.get("guard_min"), guard_hi=rule.get("guard_max"))
+        if st != "ok":
+            note = f"{'Outside' if st == 'fail' else 'Near'} {method} limit ({limit})."
+    return {
+        "key": key, "method": key if key != "sediment" else "unspecified",
+        "reported_method": r.get("reported_method") if r else None, "procedure": r.get("procedure") if r else None,
+        "label": rule["label"], "short": rule["short"], "limit": limit, "status": st, "note": note,
+        "reading": f"{r['raw']} wt%" if r else "Not reported", "num": r["num"] if r else None,
+        "evidence": r["evidence"] if r else "missing", "coverage_mass_pct": coverage,
+        "lo": rule.get("min"), "hi": rule.get("max"), "guard_lo": rule.get("guard_min"),
+        "guard_hi": rule.get("guard_max"),
+    }
+
+
+def _unverified_sediment_alert(row):
+    return {"severity": "warning", "code": f"unverified_{row['key']}", "short": f"{row['short']} unverified",
+            "text": row["note"]}
+
+
+def _viscosity_scorecard(norm, cfg):
+    """Make a temperature estimate visible without synthesizing a measured 50°C determination."""
+    if "visc50" not in norm:
+        cfg = cfg or {}
+        src = viscosity_at_50(norm, cfg.get("walther_slope"), cfg.get("censored_mode", "at_limit"))
+        if src["value_cst"] is not None:
+            norm["visc50"] = {"num": src["value_cst"], "raw": str(src["value_cst"]), "unit": "cSt",
+                              "op": "", "scale": "", "evidence": "estimated", "visc_note": src["note"],
+                              "viscosity_sources": [src]}
+        elif src["note"]:
+            norm["_viscosity_issues"] = [src["note"]]
+
+
+def _viscosity_row(row, norm):
+    tr = norm.get("visc50")
+    if tr and row["key"] == "visc50":
+        ev = tr["evidence"]
+        # A direct lab bound and an estimated point can both exist. In a direct
+        # comparison the evidence must describe the reading actually displayed.
+        direct = {"target_temp_c": 50, "source_temps_c": [50], "source_values_cst": [tr["num"]],
+                  "method": "reported_bound" if tr["op"] else "at_50c", "qualifier": tr["op"], "evidence": ev}
+        row.update(evidence=ev, viscosity_sources=tr.get("viscosity_sources") or [direct],
+                   coverage_volume_pct=tr.get("coverage_volume_pct"))
+        if ev in ("estimated", "predicted", "assumption", "assumed"):
+            row["reading"] += f" ({ev})"
+        coverage = tr.get("coverage_volume_pct")
+        incomplete = ("coverage_volume_pct" in tr and
+                      (not isinstance(coverage, (float, int)) or not 99.999999 <= coverage <= 100.000001))
+        if ev in ("estimated", "assumption", "assumed") or incomplete:
+            # A partial calculation or missing lab measurement can screen risk,
+            # but neither verifies a passing result nor proves a violation.
+            screen = f"Model screen: {row['note']}" if row["note"] else None
+            why = "Incomplete blend viscosity coverage" if incomplete else "No direct 50°C measurement"
+            row.update(status="unverified", note="; ".join(s for s in (why, screen) if s))
+        if tr.get("visc_note"):
+            row["note"] = "; ".join(s for s in (row["note"], tr["visc_note"]) if s)
+    return row
+
+
+def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = None, *, synthetic=False,
+                   model_config: dict | None = None) -> dict:
     """Evaluate a COA `specs` list against `PLATTS_PROFILES[profile_code]`."""
     profile = PLATTS_PROFILES.get(profile_code, PLATTS_PROFILES["USGC_MF_05"])
     sliders = sliders or {}
+    if synthetic:
+        specs = synthetic_viscosity_specs(component_sediment_specs(_parse_specs_list(specs), synthetic=True))
     norm = _extract_normalized(specs)
     spec_count = sum(1 for k in norm if not k.startswith("_"))
+    _viscosity_scorecard(norm, model_config)
 
     rows: list[dict] = []
     extra_alerts: list[dict] = []
 
     for rule in profile["rules"]:
         rkey = rule["key"]
+        if rkey in SEDIMENT_LABELS:
+            if synthetic or norm["_sediment_groups"] or (spec_count and profile.get("require_tsp")):
+                rows.append(_sediment_rule_row(rule, norm))
+            continue
         slider_field = rule.get("slider")
         has_slider = bool(slider_field and sliders.get(slider_field))
         limit_str = _format_limit(rule)
@@ -490,14 +681,12 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
                 tr = norm.get(rkey)
                 if not tr:
                     # Check if viscosity was reported at 40°C / 100°C instead of 50°C
-                    if rkey == "visc50" and any(k in norm for k in ("visc40", "visc100", "visc")):
-                        alt_k = next(k for k in ("visc100", "visc40", "visc") if k in norm)
-                        alt_lbl = {"visc100": "100°C", "visc40": "40°C", "visc": "unstated temp"}[alt_k]
+                    if rkey == "visc50" and (norm["_viscosity_issues"] or "visc40" in norm or "visc100" in norm):
                         extra_alerts.append({
                             "severity": "warning",
                             "code": "visc_temp",
                             "short": "Visc temp",
-                            "text": f"COA reports viscosity at {alt_lbl} ({norm[alt_k]['raw']} cSt) instead of 50°C required by Platts",
+                            "text": "; ".join(norm["_viscosity_issues"]) or "No usable 50°C viscosity determination",
                         })
                     continue
                 op, num = tr["op"], tr["num"]
@@ -523,7 +712,7 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
         elif st == "warn":
             note = f"Near Platts limit ({limit_str})"
 
-        rows.append({
+        rows.append(_viscosity_row({
             "key": rkey,
             "label": rule["label"],
             "short": rule["short"],
@@ -531,7 +720,7 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
             "limit": limit_str,
             "status": st,  # 'ok' | 'warn' | 'slider' | 'fail'
             "note": note,
-        })
+        }, norm))
 
     # ISO 8217 Used Lubricating Oil (ULO) rule: Ca > 30 with Zn > 15 or P > 15 mg/kg
     if profile.get("check_ulo"):
@@ -554,9 +743,9 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
             })
 
     # Mandatory TSP test on Platts USGC 0.5%S Marine Fuel (ISO PAS 23263:2019)
-    if profile.get("require_tsp") and spec_count >= 3 and "sediment" not in norm:
+    if profile.get("require_tsp") and (spec_count or norm["_sediment_groups"]) and "tsp" not in norm["_sediment_groups"]:
         extra_alerts.append({
-            "severity": "info",
+            "severity": "warning",
             "code": "missing_tsp",
             "short": "no TSP",
             "text": "Missing Total Sediment (TSP) on COA — Platts 0.5%S Marine Fuel expects a complete TSP test (ISO PAS 23263)",
@@ -565,8 +754,13 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
     breaches = [r for r in rows if r["status"] == "fail"]
     warns = [r for r in rows if r["status"] == "warn"]
     slider_rows = [r for r in rows if r["status"] == "slider"]
+    unverified = [r for r in rows if r["status"] == "unverified"]
+    extra_alerts.extend(_unverified_sediment_alert(r) for r in unverified if r["key"] in SEDIMENT_LABELS
+                        and not (r["key"] == "tsp" and any(a["code"] == "missing_tsp" for a in extra_alerts)))
+    extra_alerts.extend({"severity": "warning", "code": "visc_temp", "short": "Visc temp", "text": r["note"]}
+                        for r in unverified if r["key"] == "visc50")
     warn_alerts = [a for a in extra_alerts if a["severity"] in ("danger", "warning")]
-    overall = "fail" if breaches else ("warn" if (warns or warn_alerts) else ("ok" if rows else "pending"))
+    overall = "fail" if breaches else ("warn" if (warns or warn_alerts or unverified) else ("ok" if rows else "pending"))
 
     return {
         "status": overall,
@@ -575,6 +769,7 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
         "by_key": {r["key"]: r for r in rows},
         "breaches": breaches,
         "warnings": warns,
+        "unverified": unverified,
         "slider_rows": slider_rows,
         "alerts": extra_alerts,
     }
@@ -582,22 +777,37 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
 
 # --------------------------------------------------------------------------- multi-tank shore blend prediction
 
-def _vbi_from_cst(v: float) -> float:
-    """Refutas Viscosity Blending Index for kinematic viscosity in cSt (valid for v > 0.2 cSt)."""
-    return 14.534 * math.log(math.log(max(v, 0.25) + 0.8)) + 10.975
-
-
-def _cst_from_vbi(vbi: float) -> float:
-    return math.exp(math.exp((vbi - 10.975) / 14.534)) - 0.8
-
-
-def blend_tank_specs(components: list[tuple[str, float, list[dict]]]) -> list[dict]:
+def blend_tank_specs(components: list[tuple[str, float, list[dict]]], visc_basis: str = "vol", *,
+                     walther_slope=DEFAULT_WALTHER_SLOPE, model_config: dict | None = None) -> list[dict]:
     """Predict blended COA specs from `[(tank_id, drawn_bbl, specs_list), ...]` using petroleum blending rules."""
-    valid = [(tid, float(vol), _extract_normalized(sp)) for tid, vol, sp in components if vol > 0 and sp]
+    active = [(tid, float(vol), sp) for tid, vol, sp in components if vol > 0]
+    mass_norms = [(vol, _extract_normalized(sp)) for _, vol, sp in active]
+    sed = sediment_baselines((vol * (norm["_sg_val"] or PLANNING_SG_FALLBACK), norm) for vol, norm in mass_norms)
+    # Keep historical treatment of other specs, including density, when a whole COA is missing.
+    valid = [(tid, vol, norm) for (tid, vol, sp), (_, norm) in zip(active, mass_norms) if sp]
     if not valid:
         return []
+    cfg = model_config or {}
+    basis = cfg.get("visc_basis") if cfg.get("visc_basis") in ("vol", "mass", "linear") else visc_basis
+    slope = cfg.get("walther_slope", walther_slope)
+    try:
+        bias = float(cfg.get("visc_bias_cst") or 0)
+    except (ValueError, TypeError):
+        bias = 0.
+    bias = max(-200., min(200., bias)) if math.isfinite(bias) else 0.
+    sources = [(tid, vol, viscosity_at_50(norm, slope, cfg.get("censored_mode", "at_limit")))
+               for (tid, vol, _), (_, norm) in zip(active, mass_norms)]
+    visc_items = [(vol, norm["_sg_val"] or PLANNING_SG_FALLBACK, src["value_cst"])
+                  for (_, vol, src), (_, norm) in zip(sources, mass_norms) if src["value_cst"] is not None]
+    visc = []
+    if visc_items:
+        value = round(max(.3, blend_viscosity(visc_items, basis) + bias), 2)
+        visc.append(viscosity_blend_spec(value, basis, sources))
     if len(valid) == 1:
-        return _parse_specs_list(components[0][2])
+        single_specs = next(sp for _, _, sp in active if sp)
+        return [s for s in _parse_specs_list(single_specs) if s.get("key") not in SEDIMENT_LABELS
+                and s.get("key") != "visc50" and not (s.get("key") == "visc" and
+                    qualified_viscosity_key(s)[0] == "visc50")] + visc + sed
 
     total_vol = sum(vol for _, vol, _ in valid) or 1.0
     # Specific gravity per tank (default 0.96 if missing so mass weighting stays stable)
@@ -621,19 +831,11 @@ def blend_tank_specs(components: list[tuple[str, float, list[dict]]]) -> list[di
         b_dens = round(sum(vol * norm["_dens_kgm3"] for _, vol, norm in valid) / total_vol, 1)
         blended.append({"key": "density", "label": "Density @ 15°C", "value": f"{b_dens:g}", "unit": "kg/m³"})
 
-    # 3. Viscosity @ 50°C via Refutas VBI (mass-weighted)
-    visc_items = [(m_w, norm["visc50"]["num"]) for (_, _, norm), m_w in zip(valid, masses)
-                  if "visc50" in norm and not norm["visc50"]["op"] and norm["visc50"]["num"] > 0.25]
-    if visc_items:
-        m_sum = sum(w for w, _ in visc_items) or 1.0
-        b_vbi = sum(w * _vbi_from_cst(v) for w, v in visc_items) / m_sum
-        b_visc = round(_cst_from_vbi(b_vbi), 1)
-        blended.append({"key": "visc50", "label": "Viscosity @ 50°C", "value": f"{b_visc:g}", "unit": "cSt"})
+    blended.extend(visc)
 
     # 4. Mass-weighted specs
     mass_keys = (
         ("sulfur", "Sulfur", "wt%", 3),
-        ("sediment", "Sediment", "wt%", 2),
         ("carbon", "Carbon residue", "wt%", 2),
         ("ash", "Ash", "wt%", 3),
         ("alsi", "Aluminium + silicon", "mg/kg", 1),
@@ -677,41 +879,58 @@ def blend_tank_specs(components: list[tuple[str, float, list[dict]]]) -> list[di
         val = worst_p["f_num"] if scale == "F" else worst_p["c_num"]
         blended.append({"key": "pour", "label": "Pour point", "value": f"{val:g}", "unit": f"°{scale}"})
 
-    return blended
+    return blended + sed
 
 
 # --------------------------------------------------------------------------- movement-level Platts evaluation
 
-def _composite_specs_from_units(units: list[dict]) -> list[dict]:
-    """Build a synthetic composite `specs` list across 2+ delivery units for spec evaluation."""
+def _composite_specs_from_units(units: list[dict], visc_basis: str = "vol", *,
+                               walther_slope=DEFAULT_WALTHER_SLOPE, model_config: dict | None = None) -> list[dict]:
+    """Build a synthetic composite across delivery units, including those without a COA."""
     comps = []
+    kwargs = {"visc_basis": visc_basis, "walther_slope": walther_slope, "model_config": model_config}
     for u in units:
         sp = _parse_specs_list(u.get("specs"))
-        if not sp:
-            continue
+        if quality_evidence.predicted(u) or u.get("predicted"):
+            sp = synthetic_viscosity_specs(component_sediment_specs(sp, synthetic=True))
         vol = u.get("volume_bbl")
-        w = float(vol) if (vol is not None and float(vol) > 0) else 1.0
-        comps.append((u.get("name") or f"Unit {u.get('id')}", w, sp))
-    if not comps:
-        return []
-    # When all units with specs lack positive volume, equal weights (1.0) are already set;
-    # if some have volume and some don't, fall back to equal weight so a blank volume doesn't zero out a barge.
-    raw_vols = [u.get("volume_bbl") for u in units if _parse_specs_list(u.get("specs"))]
-    if not all(v is not None and float(v) > 0 for v in raw_vols):
-        comps = [(nm, 1.0, sp) for nm, _, sp in comps]
-    return blend_tank_specs(comps)
+        comps.append((u.get("name") or f"Unit {u.get('id')}", float(vol) if vol is not None else None, sp))
+    if all(v is not None and v > 0 for _, v, _ in comps):
+        return blend_tank_specs(comps, **kwargs)
+
+    # Preserve the historical fallback for non-sediment properties (including density).
+    known = [(nm, v, sp) for nm, v, sp in comps if sp]
+    use_vol = all(v is not None and v > 0 for _, v, _ in known)
+    estimated = blend_tank_specs([(nm, v if use_vol else 1., sp) for nm, v, sp in known], **kwargs)
+    other = [r for r in estimated if r["key"] not in SEDIMENT_LABELS and r["key"] != "visc50"]
+    active = [(nm, v, sp) for nm, v, sp in comps if v is None or v > 0]
+    if len(active) > 1 and any(v is None for _, v, _ in active):
+        # Preserve a provisional estimate even when quantities are missing, but
+        # never weight an inactive parcel or report a made-up coverage percentage.
+        known_active = [(nm, v, sp) for nm, v, sp in active if sp]
+        use_vol = all(v is not None for _, v, _ in known_active)
+        provisional = blend_tank_specs([(nm, v if use_vol else 1., sp) for nm, v, sp in known_active], **kwargs)
+        for r in provisional:
+            if r["key"] == "visc50":
+                other.append({**r, "coverage_volume_pct": None,
+                              "visc_note": "; ".join(s for s in (r["visc_note"], "Parcel volume unknown; "
+                                  "actual blend proportions and volume coverage unverified") if s)})
+        return other  # Cannot infer relative mass coverage from unit counts.
+    physical = blend_tank_specs([(nm, v or 1., sp) for nm, v, sp in active], **kwargs)
+    return other + [r for r in physical if r["key"] in SEDIMENT_LABELS or r["key"] == "visc50"]
 
 
 def _tank_receipts_between(ds, tank_id: str, sample_date: str, move_date: str, current_mid: int, today: date) -> dict:
     """Inbound oil entering `tank_id` after `sample_date` up through `move_date` (excluding `current_mid` and potentials)."""
     received_bbl = 0.0
     scheduled_bbl = 0.0
+    same_sample_day_bbl = 0.0
     moves = []
     for m in ds.movements.values():
         if m["id"] == current_mid or m["is_potential"]:
             continue
         d_str = m["move_date"]
-        if not (sample_date < d_str <= move_date):
+        if not (sample_date <= d_str <= move_date):
             continue
         # If on the same day as our delivery, only count movements listed BEFORE our delivery in sort_order
         if d_str == move_date:
@@ -723,22 +942,26 @@ def _tank_receipts_between(ds, tank_id: str, sample_date: str, move_date: str, c
             if leg["tank_id"] == tank_id:
                 eff = float(leg["actual_bbl"]) if leg.get("actual_bbl") is not None else float(leg.get("planned_bbl") or 0.0)
                 if eff > 0:
+                    if d_str == sample_date:
+                        same_sample_day_bbl += eff
+                        continue
                     bbl += eff
+                    if leg.get("actual_bbl") is not None:
+                        received_bbl += eff
+                    else:
+                        scheduled_bbl += eff
         if bbl > 0:
-            if d_str <= today.isoformat():
-                received_bbl += bbl
-            else:
-                scheduled_bbl += bbl
             moves.append({"move_code": m["move_code"], "move_date": d_str, "bbl": round(bbl, 1)})
     return {
         "total_bbl": round(received_bbl + scheduled_bbl, 1),
         "received_bbl": round(received_bbl, 1),
         "scheduled_bbl": round(scheduled_bbl, 1),
+        "same_sample_day_bbl": round(same_sample_day_bbl, 1),
         "moves": moves,
     }
 
 
-def evaluate_movement(ds, m: dict, today: date) -> dict | None:
+def evaluate_movement(ds, m: dict, today: date, *, model_config: dict | None = None) -> dict | None:
     """Evaluate outbound Platts `SELL` legs on upcoming pre-move movements (`move_date >= today`).
     Past deals (`move_date < today`) and completed/lifted deals are never evaluated against current shore-tank COAs.
     """
@@ -761,12 +984,16 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
         if eff < 0:
             out_tlegs_all.append((leg, abs(eff)))
 
-    units = ds.units.get(mid, [])
-    units_with_specs = [u for u in units if _parse_specs_list(u.get("specs"))]
+    forecasts = [u for u in ds.units.get(mid, []) if quality_evidence.predicted(u) or u.get("predicted")]
+    units = [u for u in ds.units.get(mid, []) if not (quality_evidence.predicted(u) or u.get("predicted"))]
+    load_inputs = [u if (u.get("sample_date") or "") <= m["move_date"] else {**u, "specs": []} for u in units]
+    units_with_specs = [u for u in load_inputs if _parse_specs_list(u.get("specs"))]
     # Once a movement is Gauged ("In Progress"), the oil has already started lifting from the shore tank;
     # only evaluate if actual vessel/barge COAs were entered on the movement itself.
     if stage == "Gauged" and not units_with_specs:
-        return None
+        if not forecasts:
+            return None
+        out_tlegs_all = []  # never grade an already-lifting cargo from a current shore sample
     actualized = False
 
     leg_checks: list[dict] = []
@@ -798,14 +1025,20 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
         stale_alerts = []
 
         for tid, drawn_bbl in tank_totals.items():
-            coa_row = ds.tank_coas.get(tid)
+            coa_row = quality_evidence.tank_sample(ds, tid, m["move_date"])
             if not coa_row or not coa_row.get("specs_list"):
                 missing_coa_tanks.append(tid)
-                source_tanks.append({"tank_id": tid, "drawn_bbl": round(drawn_bbl, 1), "has_coa": False})
+                source_tanks.append({"tank_id": tid, "drawn_bbl": round(drawn_bbl, 1), "has_coa": bool(coa_row),
+                                     "document_id": coa_row.get("document_id") if coa_row else None,
+                                     "sample_date": coa_row.get("sample_date") if coa_row else None,
+                                     "missing": "enter COA readings" if coa_row else "no COA by movement date"})
                 continue
             sp_list = coa_row["specs_list"]
             fresh = _tank_receipts_between(ds, tid, coa_row["sample_date"], m["move_date"], mid, today)
             is_stale = fresh["total_bbl"] > 0
+            if is_stale or fresh["same_sample_day_bbl"] > 0 or quality_evidence.predicted(coa_row):
+                sp_list = [{**s, "evidence": "inherited", "coverage_mass_pct": 0.0}
+                           if s.get("key") in SEDIMENT_LABELS else s for s in sp_list]
             if is_stale and not actualized and not units_with_specs:
                 if fresh["received_bbl"] > 0 and fresh["scheduled_bbl"] > 0:
                     msg = (f"Tank {tid} received +{fresh['received_bbl']:,.0f} bbl since its {coa_row['sample_date']} COA "
@@ -824,9 +1057,11 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
                 "tank_id": tid,
                 "drawn_bbl": round(drawn_bbl, 1),
                 "has_coa": True,
+                "document_id": coa_row.get("document_id"),
                 "sample_date": coa_row["sample_date"],
                 "lab": coa_row.get("lab"),
                 "stale_bbl": fresh["total_bbl"],
+                "freshness": fresh,
             })
             blend_inputs.append((tid, drawn_bbl, sp_list))
 
@@ -845,15 +1080,16 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
 
         if len(blend_inputs) == 1 and not missing_coa_tanks:
             tid0 = blend_inputs[0][0]
-            sdate0 = ds.tank_coas[tid0]["sample_date"]
+            sdate0 = source_tanks[0]["sample_date"]
             shore_label = f"Tank {tid0} COA ({sdate0})"
-            shore_eval = evaluate_specs(blend_inputs[0][2], profile_code, sliders)
+            shore_eval = evaluate_specs(blend_inputs[0][2], profile_code, sliders, model_config=model_config)
         elif len(blend_inputs) >= 1:
-            blended_sp = blend_tank_specs(blend_inputs)
+            blended_sp = blend_tank_specs(blend_inputs + [(tid, tank_totals[tid], []) for tid in missing_coa_tanks],
+                                          model_config=model_config)
             t_parts = [f"{tid} ({vol / 1000.0:g} kb)" for tid, vol, _ in blend_inputs]
             shore_label = (f"Predicted blend: {' + '.join(t_parts)}" if len(blend_inputs) >= 2
                            else f"Tank {blend_inputs[0][0]} COA (partial; {', '.join(missing_coa_tanks)} no COA)")
-            shore_eval = evaluate_specs(blended_sp, profile_code, sliders)
+            shore_eval = evaluate_specs(blended_sp, profile_code, sliders, synthetic=True, model_config=model_config)
 
         op_alerts.extend(stale_alerts)
         if missing_coa_tanks and not units_with_specs and not actualized:
@@ -869,30 +1105,41 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
         loaded_label = None
         unit_breach_alerts: list[dict] = []
 
-        if len(units_with_specs) == 1:
+        if len(units_with_specs) == 1 and len(load_inputs) == 1:
             u0 = units_with_specs[0]
-            loaded_label = f"{u0['name']} COA" + (f" ({u0['sample_date']})" if u0.get("sample_date") else "")
-            loaded_eval = evaluate_specs(_parse_specs_list(u0.get("specs")), profile_code, sliders)
-        elif len(units_with_specs) >= 2:
-            comp_sp = _composite_specs_from_units(units_with_specs)
-            loaded_label = f"Composite ({len(units_with_specs)} barges/units)"
-            loaded_eval = evaluate_specs(comp_sp, profile_code, sliders)
+            loaded_label = f"{u0['name']} " + ("COA" if u0.get("document_id") else "entered specs") + (f" ({u0['sample_date']})" if u0.get("sample_date") else "")
+            loaded_eval = evaluate_specs(_parse_specs_list(u0.get("specs")), profile_code, sliders, model_config=model_config)
+        elif units_with_specs:
+            comp_sp = _composite_specs_from_units(load_inputs, model_config=model_config)
+            loaded_label = f"Composite ({len(units_with_specs)}/{len(load_inputs)} barges/units with specs)"
+            loaded_eval = evaluate_specs(comp_sp, profile_code, sliders, synthetic=True, model_config=model_config)
             # Also check each individual barge so a single off-spec barge isn't hidden by a passing average!
             comp_breach_keys = {r["key"] for r in loaded_eval["breaches"]}
             for u in units_with_specs:
-                u_ev = evaluate_specs(_parse_specs_list(u.get("specs")), profile_code, sliders)
+                u_ev = evaluate_specs(_parse_specs_list(u.get("specs")), profile_code, sliders, model_config=model_config)
                 for br in u_ev["breaches"]:
                     if br["key"] not in comp_breach_keys:
                         unit_breach_alerts.append({
                             "severity": "danger",
                             "code": "unit_offspec",
                             "short": f"{u['name']} {br['short']}",
-                            "text": f"{u['name']} is off-spec on {br['label']}: {br['reading']} ({br['limit']}), even though the multi-barge composite passes",
+                            "text": f"{u['name']} is off-spec on {br['label']}: {br['reading']} ({br['limit']}) on the individual unit COA",
                         })
 
         # Primary evaluation: loaded units supersede pre-load shore prediction once barge COAs are in
         primary = loaded_eval if loaded_eval is not None else shore_eval
         primary_source = loaded_label if loaded_eval is not None else shore_label
+
+        # A saved outbound forecast is a comparison, not another loaded parcel or a
+        # lab certificate. It must not hide a real shore breach, or borrow a shore pass.
+        forecast_rows = {}
+        if forecasts and not loaded_eval and profile.get("require_tsp"):
+            predicted_specs = _parse_specs_list(forecasts[0].get("specs")) if len(forecasts) == 1 else []
+            predicted_eval = evaluate_specs(predicted_specs, profile_code, synthetic=True)
+            forecast_rows["tsp"] = predicted_eval["by_key"]["tsp"]
+            loaded_label = "Cargo forecast only — no representative cargo COA"
+            primary_source = primary_source or loaded_label
+            op_alerts.append(_unverified_sediment_alert(forecast_rows["tsp"]))
 
         all_alerts = [
             *unit_breach_alerts,
@@ -914,18 +1161,18 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
         # Build merged side-by-side scorecard rows for the Movement Drawer
         row_keys_order = [r["key"] for r in profile["rules"]] + ["ulo"]
         shore_map = shore_eval["by_key"] if shore_eval else {}
-        loaded_map = loaded_eval["by_key"] if loaded_eval else {}
+        loaded_map = loaded_eval["by_key"] if loaded_eval else forecast_rows
         merged_rows = []
         for rk in row_keys_order:
             sr = shore_map.get(rk)
             lr = loaded_map.get(rk)
             if not sr and not lr:
                 continue
-            active_r = lr if loaded_eval is not None else sr
+            active_r = lr if loaded_eval is not None or rk in forecast_rows else sr
             # Keep every non-ok row plus the headline fuel-oil specs so the scorecard stays compact & scannable
             if (active_r and active_r["status"] != "ok") or (sr and sr["status"] != "ok") or rk in CORE_KEYS:
                 ref = active_r or lr or sr
-                st = active_r["status"] if active_r else "ok"
+                st = active_r["status"] if active_r else "missing"
                 merged_rows.append({
                     "key": rk,
                     "label": ref["label"],
@@ -937,6 +1184,14 @@ def evaluate_movement(ds, m: dict, today: date) -> dict | None:
                     "loaded_status": lr["status"] if lr else None,
                     "status": st,
                     "note": active_r["note"] if active_r else None,
+                    **({k: active_r[k] for k in ("method", "coverage_mass_pct", "evidence")} if
+                       active_r and rk in SEDIMENT_LABELS else {}),
+                    **({k: active_r[k] for k in ("evidence", "viscosity_sources", "coverage_volume_pct")}
+                       if active_r and rk == "visc50" else {}),
+                    **({f"{side}_{k}": row[k] for side, row in (("shore", sr), ("loaded", lr)) if row
+                        for k in ("evidence", "viscosity_sources", "note")} if rk == "visc50" else {}),
+                    **({f"{side}_{k}": row[k] for side, row in (("shore", sr), ("loaded", lr)) if row
+                        for k in ("evidence", "coverage_mass_pct", "note")} if rk in SEDIMENT_LABELS else {}),
                 })
 
         leg_checks.append({

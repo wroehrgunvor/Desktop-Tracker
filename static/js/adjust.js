@@ -515,7 +515,15 @@ export function openAdjustModal(detail = null) {
 
 /** Pre-populate the converter, API adjustment and viscosity adjustment calculators from a cargo COA / deal leg. */
 export function applyToAdjust(detail = {}) {
-  ensureCalcDom();
+  // A new cargo is a fresh worksheet: never inherit another cargo's assay, price,
+  // volume or contract bands. Opening Calculator without a source keeps the scratchpad.
+  const prev = ensureCalcDom();
+  Object.assign(conv, { gApi: '', gSg: '', gSrc: 'api', qty: '', unit: 'MT' });
+  Object.assign(densState, { dens: '', api: '', sg: '', src: 'dens' });
+  Object.assign(grav, { average: '', premium: '', qty: '', cApi: '', cSg: '', cSrc: 'api', aApi: '', aSg: '', aSrc: 'api' });
+  Object.assign(visc, { average: '', premium: '', qty: '', actual: '', ...asText(startingSlider()) });
+  calcDom = null;
+  prev.replaceWith(ensureCalcDom());
   const { api, sg, visc: viscVal, qtyBbl, qty, unit, label } = detail || {};
   const hasApi = typeof api === 'number' && Number.isFinite(api);
   const hasSg = typeof sg === 'number' && Number.isFinite(sg) && sg > 0;
@@ -594,7 +602,7 @@ export function applyToAdjust(detail = {}) {
     bannerEl.classList.remove('hidden');
     setChildren(bannerEl,
       h('span', {}, 'Loaded from ', h('b', {}, label), bits.length ? ` (${bits.join(' · ')})` : '',
-        ' — enter price / contract terms below to work out the settlement.'),
+        ' — enter price and check the contract terms and slider bands.'),
       h('button', { class: 'btn xs', onclick: () => bannerEl.classList.add('hidden') }, 'Dismiss'));
   }
 }

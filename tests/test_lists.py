@@ -326,7 +326,8 @@ class ListsUpgradeTest(TempHome):
         return {
             **rows,
             "deal_legs": [r + (None, 0, 0, None, 0, None) for r in rows["deal_legs"]],
-            "movements": [r + (None,) * 11 + (0, 0, None) for r in rows["movements"]],
+            # Empty execution fields stay unknown (including departure vs hose-off and vessel dimensions).
+            "movements": [r + (None,) * 16 + (0, 0, None) for r in rows["movements"]],
         }
 
     def test_upgrade_keeps_every_row_and_what_points_at_it(self):
@@ -334,7 +335,7 @@ class ListsUpgradeTest(TempHome):
         conn = db.connect(path)
         before = self.everything(conn)
         self.assertEqual([len(before[t]) for t in TABLES], [3, 3, 3, 2, 1, 1, 6])
-        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "terms", "open_lists", "bostco_delays_v17"])
+        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "terms", "open_lists", "bostco_delays_v17", "separate_hose_off"])
         with self.assertRaises(sqlite3.IntegrityError):                       # the old table refuses a new location
             conn.execute("UPDATE movements SET location = 'NEWPORT TERMINAL' WHERE id = 1")
 
@@ -412,7 +413,7 @@ class ListsUpgradeTest(TempHome):
         finally:
             db._rebuild = real
         self.assertEqual(self.everything(conn), before)
-        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "terms", "open_lists", "bostco_delays_v17"])
+        self.assertEqual(db.pending_upgrades(conn), ["adjustments", "terms", "open_lists", "bostco_delays_v17", "separate_hose_off"])
         self.assertEqual(db.get_meta(conn, "schema_version"), "6")
         self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)   # switched back on all the same
         self.assertFalse(conn.in_transaction)

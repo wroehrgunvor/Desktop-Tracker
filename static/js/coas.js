@@ -8,6 +8,8 @@ import { h, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { openDoc, copyDoc, wireDrop } from './drawer.js';
 import { apiFromSg, sgFromApi } from './convert.js';
+import { readingRow, readingIdentity, fileReadings, mergeReadings, readingNotes, earlierTankReadings } from './coa_readings.js';
+import { isSedimentAssay, sedimentInputDisplay } from './charybdis_visuals.js';
 
 const root = () => document.getElementById('view-coas');
 let els = null;
@@ -33,7 +35,9 @@ const CORE_SPECS = new Set([
 export const SPEC_PRIORITY = [
   'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
   'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc', 'potassium', 'copper',
-  'chlorides', 'nitrogen', 'flash', 'pour', 'cloud', 'aniline', 'water', 'bsw', 'sediment', 'ash', 'asphaltenes',
+  'chlorides', 'nitrogen', 'flash', 'pour', 'cloud', 'aniline', 'water', 'bsw', 'tsp', 'tsa', 'tse', 'sediment',
+  'spot_test', 'sbn', 'in_num', 's_value', 'p_value',
+  'ash', 'asphaltenes', 'asphaltenes_c5', 'asphaltenes_c7', 'saturates', 'n_paraffins', 'aromatics', 'resins',
   'density', 'h2s', 'h2s_vapor', 'tan', 'ccai',
   // legacy aliases
   'visc_50', 'al_si', 'mcr',
@@ -48,7 +52,10 @@ const SPEC_SHORT = {
   calcium: 'Ca', zinc: 'Zn', phosphorus: 'P', potassium: 'K', copper: 'Cu',
   chlorides: 'Cl', nitrogen: 'N',
   flash: 'Flash', pour: 'Pour', cloud: 'Cloud', aniline: 'Aniline',
-  water: 'Water', bsw: 'BS&W', sediment: 'Sed',
+  water: 'Water', bsw: 'BS&W', tsp: 'TSP', tsa: 'TSA', tse: 'TSE', sediment: 'Sed (unspec.)',
+  spot_test: 'Spot', sbn: 'SBN', in_num: 'IN', s_value: 'S-val', p_value: 'P-val',
+  asphaltenes_c5: 'C5 Asph', asphaltenes_c7: 'C7 Asph', saturates: 'Saturates', n_paraffins: 'n-Paraffins',
+  aromatics: 'Aromatics', resins: 'Resins',
   ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', h2s_vapor: 'H2S vap', tan: 'TAN', ccai: 'CCAI',
 };
 
@@ -167,12 +174,21 @@ function setMode(mode) {
 }
 
 export async function focusCoaTracker(detail = {}) {
+  filters.dateFrom = '';
+  filters.dateTo = '';
   filters.q = detail.q || '';
   filters.counterparty = detail.counterparty || '';
   filters.grade = detail.grade || '';
   filters.side = detail.side || '';
   filters.unitType = detail.unitType || '';
   activeMode = 'units';
+  await showCoas();
+}
+
+export const coaContext = () => ({ mode: activeMode, filters: { ...filters } });
+export async function restoreCoas(ctx) {
+  Object.assign(filters, ctx.filters);
+  activeMode = ctx.mode;
   await showCoas();
 }
 
@@ -223,7 +239,9 @@ function renderModeBar() {
       : h('span', { class: 'small muted' }, 'Latest certificate per shore tank & receipts since sample date'));
 }
 
-const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
+const openMovement = (movementId, unitId) => document.dispatchEvent(new CustomEvent('open-movement', {
+  detail: { movementId, target: unitId ? { key: 'coa', unitId } : { key: 'documents' } },
+}));
 
 export function ago(days) {
   if (days <= 0) return days === 0 ? 'sampled today' : 'dated ahead of today';
@@ -275,18 +293,21 @@ function renderTanks() {
   const body = keys.map((key) => h('tr', {},
     h('th', { class: `coa-spec ${CORE_SPECS.has(key) ? 'core' : ''}` }, labels.get(key)),
     data.tanks.map((t) => {
-      const s = t.latest?.specs.find((x) => x.key === key);
+      const readings = t.latest?.specs.filter((x) => x.key === key) || [];
+      const s = readings[0];
       if (!t.latest) return h('td', { class: 'num none' });
       if (!s) return h('td', { class: 'num muted empty-spec', title: 'Not on this tank\'s certificate' }, '—');
       const tp = parseTempSpec(s.value, s.unit);
-      if (tp) {
+      if (tp && readings.length === 1) {
         return h('td', { class: 'num val-cell nowrap', title: `${s.label}: ${tp.summaryText}` },
           h('span', { class: 'val' }, tp.primaryValue),
           ' ',
           h('span', { class: 'unit' }, tp.primaryUnit),
           h('span', { class: 'temp-alt' }, tp.altText));
       }
-      return h('td', { class: 'num val-cell' }, h('span', { class: 'val' }, s.value), s.unit ? [' ', h('span', { class: 'unit' }, s.unit)] : null);
+      return h('td', { class: 'num val-cell' }, readings.map(r => h('div', { title: readingNotes(r) },
+        h('span', { class: 'val' }, r.value), r.unit ? [' ', h('span', { class: 'unit' }, r.unit)] : null,
+        readings.length > 1 ? h('small', { class: 'unit' }, ` · ${[r.method, r.procedure, r.sample_id].filter(Boolean).join(' / ')}`) : null)));
     })));
   els.tanks.replaceChildren(
     h('h3', {}, 'Tank specs', h('span', { class: 'small muted' }, 'latest certificate per tank, by sample date')),
@@ -350,7 +371,15 @@ async function discard(d) {
   }
 }
 
-export function specChips(specs, limit = 6) {
+function sedimentChipText(s, source) {
+  const { value, derived, coverage, evidence } = sedimentInputDisplay({ ...source, predicted: predictedUnit(source) }, s);
+  const qualifier = derived || ['assumption', 'assumed', 'inherited'].includes(s.evidence) || s._override
+    ? ` · ${evidence} · unverified` : '';
+  return `${value || 'Not reported'}${s.unit ? ' ' + s.unit : ''}${qualifier}${derived ? ` · ${fmtNum(coverage, 3)}% input mass covered` : ''}`;
+}
+
+export function specChips(specs, limit = 6, source = {}) {
+  const stream = { ...source, specs };
   const rank = (s) => {
     const idx = SPEC_PRIORITY.indexOf(s.key);
     return idx >= 0 ? idx : 100;
@@ -358,6 +387,8 @@ export function specChips(specs, limit = 6) {
   const sorted = [...(specs || [])].sort((a, b) => rank(a) - rank(b));
   const shown = sorted.slice(0, limit).map((s) => {
     const lbl = SPEC_SHORT[s.key] || s.label;
+    if (isSedimentAssay(s.key)) return h('span', { class: 'spec-chip', title: readingNotes(s) || s.label },
+      h('span', { class: 'k' }, lbl), ' ', sedimentChipText(s, stream));
     const tp = parseTempSpec(s.value, s.unit);
     if (tp) {
       return h('span', { class: 'spec-chip', title: `${s.label}: ${tp.summaryText}` },
@@ -365,11 +396,12 @@ export function specChips(specs, limit = 6) {
         h('b', {}, tp.primaryValue), ` ${tp.primaryUnit}`,
         h('span', { class: 'temp-alt' }, tp.altText));
     }
-    return h('span', { class: 'spec-chip', title: `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}` },
+    return h('span', { class: 'spec-chip', title: [`${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`, readingNotes(s)].filter(Boolean).join('\n') },
       h('span', { class: 'k' }, lbl), ' ', h('b', {}, s.value), s.unit && s.unit !== '°API' ? ` ${s.unit}` : '');
   });
   if (sorted.length > limit) {
     const rest = sorted.slice(limit).map((s) => {
+      if (isSedimentAssay(s.key)) return `${s.label || SPEC_SHORT[s.key]}: ${sedimentChipText(s, stream)}`;
       const tp = parseTempSpec(s.value, s.unit);
       return tp ? `${s.label}: ${tp.summaryText}` : `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`;
     }).join('\n');
@@ -391,7 +423,7 @@ function renderList() {
             h('td', { class: 'nowrap' }, c.tank_id ? h('b', {}, c.tank_id) : h('span', { class: 'muted' }, 'no tank'), ' ',
               c.latest ? h('span', { class: 'pill ok coa-current', title: 'The most recent certificate for this tank — the one shown above' }, 'current') : null),
             h('td', { class: 'nowrap' }, c.lab || ''),
-            h('td', { class: 'coa-spec-pills' }, c.specs.length ? specChips(c.specs) : h('span', { class: 'muted small' }, 'no specs entered')),
+            h('td', { class: 'coa-spec-pills' }, c.specs.length ? specChips(c.specs, 6, c) : h('span', { class: 'muted small' }, 'no specs entered')),
             h('td', { class: 'coa-file' }, h('div', { class: 'fname', title: c.filename }, c.filename),
               c.movement_id ? h('button', { class: 'linkbtn small', title: 'Open the movement this file is on', onclick: stop(() => openMovement(c.movement_id)) }, `on ${c.move_code}`) : null),
             h('td', { class: 'small nowrap' }, fmtDate(c.created_at.slice(0, 10)), c.updated_by ? h('span', { class: 'muted' }, ` · ${c.updated_by}`) : null),
@@ -463,7 +495,11 @@ function filteredUnits() {
   return out;
 }
 
-function computeClientSummary(rows) {
+const predictedUnit = (r) => r.predicted || String(r.lab || '').toUpperCase() === 'CHARYBDIS PREDICTED' ||
+  /^(Predicted blend quality from Charybdis|Predicted post-blend specs for )/.test(r.notes || '');
+
+function computeClientSummary(sourceRows) {
+  const rows = sourceRows.filter((r) => !predictedUnit(r));
   let totalBbl = 0;
   let withSpecs = 0;
   const unitVol = (r) => {
@@ -664,7 +700,7 @@ function renderUnitsResults() {
       h('div', { class: 'st-val' }, `${sum.count}`, h('span', { class: 'st-unit' }, sum.count === 1 ? ' parcel' : ' parcels')),
       h('div', { class: 'st-sub' },
         sum.totalBbl ? `${fmtNum(sum.totalBbl, 0)} bbl` : 'volume optional',
-        ` · ${sum.withSpecs} with specs`)),
+        ` · ${sum.withSpecs} with specs${rows.length > sum.count ? ` · ${rows.length - sum.count} predictions excluded` : ''}`)),
     statCard('API Gravity', sum.api, 2, '°API', sum.sg ? `SG ${sum.sg.avg.toFixed(4)}` : null),
     statCard(viscTitle, viscStat, 1, 'cSt'),
     statCard('Sulfur', sum.sulfur, 3, 'wt%'),
@@ -707,12 +743,14 @@ function renderUnitsResults() {
     const rest = (r.specs || []).filter((s) => !shownKeys.has(s.key));
     if (!rest.length) return h('span', { class: 'muted' }, '—');
     const tip = rest.map((s) => {
+      if (isSedimentAssay(s.key)) return `${s.label || SPEC_SHORT[s.key]}: ${sedimentChipText(s, r)}`;
       const tp = parseTempSpec(s.value, s.unit);
       return tp ? `${s.label}: ${tp.summaryText}` : `${s.label}: ${s.value}${s.unit ? ' ' + s.unit : ''}`;
     }).join('\n');
     return h('span', { class: 'coa-other-pills', title: tip },
       rest.slice(0, 2).map((s) => {
         const lbl = SPEC_SHORT[s.key] || s.label;
+        if (isSedimentAssay(s.key)) return h('span', { class: 'spec-chip' }, `${lbl} ${sedimentChipText(s, r)}`);
         const tp = parseTempSpec(s.value, s.unit);
         if (tp) {
           return h('span', { class: 'spec-chip' },
@@ -778,8 +816,8 @@ function renderUnitsResults() {
                   h('div', {},
                     h('button', {
                       class: 'linkbtn small',
-                      title: 'Open this delivery on the Operations Board',
-                      onclick: stop(() => openMovement(r.movement_id)),
+                      title: 'Open this parcel on its movement',
+                      onclick: stop(() => openMovement(r.movement_id, r.id)),
                     }, r.move_code))),
                 h('td', { class: 'coa-cp-cell' },
                   h('div', { class: 'coa-cp-line' },
@@ -827,9 +865,9 @@ function renderUnitsResults() {
                           title: `Copy ${r.filename || 'COA file'} to clipboard — press Ctrl+V in Outlook to attach`,
                           onclick: stop(() => copyDoc(r.document_id, r.filename)),
                         }, 'Copy'))
-                    : h('span', { class: 'small muted' }, 'manual')),
+                    : h('span', { class: 'small muted' }, predictedUnit(r) ? 'Prediction · no lab sample' : 'manual · no file')),
                 h('td', { class: 'nowrap' },
-                  (r.api != null || viscNum != null)
+                  !predictedUnit(r) && (r.api != null || viscNum != null)
                     ? h('button', {
                         class: 'btn xs',
                         title: 'Send API / SG / Viscosity and volume to Adjustments',
@@ -909,8 +947,12 @@ async function dropped(files) {
 /** Opens the shore-tank review dialog for a document (with 1-click option to file to a Cargo / Parcel instead). */
 export async function coaDialog(documentId) {
   let r;
+  let history = [];
   try {
     r = await get(`/coas/read/${documentId}`);
+    if (!r.existing && r.specs.some(s => s.sample_id)) {
+      history = (await get('/coas')).coas;
+    }
   } catch (err) {
     toast(err.message, { kind: 'error' });
     return false;
@@ -935,40 +977,12 @@ export async function coaDialog(documentId) {
     let rows = [];
     const tbody = h('tbody');
     const addRow = (s = {}) => {
-      const name = h('input', { type: 'text', value: s.label || '', maxlength: 60, list: 'coa-spec-names', placeholder: 'Spec' });
-      const value = h('input', { type: 'text', class: 'num', value: s.value ?? '', maxlength: 40, placeholder: 'result' });
-      const unit = h('input', {
-        type: 'text',
-        value: s.unit || '',
-        maxlength: 20,
-        placeholder: isTempSpecLabel(s.key || s.label) ? '°F or °C' : 'unit',
-      });
-      const tempPreview = h('div', { class: 'coa-temp-preview hidden' });
-      const syncTempPreview = () => {
-        unit.placeholder = isTempSpecLabel(name.value) ? '°F or °C' : 'unit';
-        const tp = parseTempSpec(value.value, unit.value);
-        if (tp) {
-          tempPreview.textContent = `= ${tp.altText}`;
-          tempPreview.classList.remove('hidden');
-        } else {
-          tempPreview.textContent = '';
-          tempPreview.classList.add('hidden');
-        }
-      };
-      name.addEventListener('change', () => {
-        const known = byLabel.get(name.value.trim().toLowerCase());
-        if (known && !unit.value) unit.value = known.unit;
-        syncTempPreview();
-      });
-      value.addEventListener('input', syncTempPreview);
-      unit.addEventListener('input', syncTempPreview);
-      syncTempPreview();
-      const row = { read: () => ({ label: name.value.trim(), value: value.value.trim(), unit: unit.value.trim() }) };
-      row.tr = h('tr', {}, h('td', {}, name), h('td', {}, value), h('td', {}, unit, tempPreview),
-        h('td', {}, h('button', { class: 'btn xs', title: 'Remove this row', onclick: () => { row.tr.remove(); rows = rows.filter((x) => x !== row); } }, '×')));
+      const row = readingRow(s, byLabel, isTempSpecLabel, parseTempSpec, x => {
+        x.tr.remove(); rows = rows.filter(r => r !== x);
+      }, openDoc);
       rows.push(row);
       tbody.append(row.tr);
-      return name;
+      return row.name;
     };
     const fill = (specs) => {
       rows = [];
@@ -976,14 +990,49 @@ export async function coaDialog(documentId) {
       if (specs.length) specs.forEach(addRow);
       else USUAL_TANK.forEach((label) => addRow({ label, unit: byLabel.get(label.toLowerCase())?.unit }));
     };
-    fill(start.specs);
+    const fromFile = fileReadings(start.specs, documentId);
+    fill(fromFile);
+    const revisionNote = h('div', { class: 'small muted' });
+    if (history.length) {
+      const relinkRevision = () => {
+        // Keep edits to this document. Discard carried rows when the selected tank or lab
+        // changes; a previous sample's results must never leak across the selection.
+        const displayed = rows.map(x => x.read());
+        const current = displayed.filter(s => s.value !== ''
+          && (!s.source_document_id || s.source_document_id === documentId));
+        const scope = history.filter(c => c.tank_id === tank.value && c.sample_date === sampled.value
+          && lab.value.trim() && c.lab?.trim().toLowerCase() === lab.value.trim().toLowerCase());
+        // Partial reports can also share a revision or omit the version entirely. Include
+        // their readings in the review, since a complete save will not merge them later.
+        const supplements = scope.slice().reverse().flatMap(c => fileReadings(c.specs, c.document_id))
+          .filter(s => s.sample_id && fromFile.some(n => n.sample_id === s.sample_id &&
+            (!n.coa_revision || !s.coa_revision || n.coa_revision === s.coa_revision)));
+        const prior = mergeReadings(earlierTankReadings(scope, tank.value, lab.value, fromFile), supplements);
+        const merged = mergeReadings(prior, current);
+        // An older override may have temporarily displaced this document's parsed result.
+        const previousIds = new Set(displayed.filter(s => s.source_document_id && s.source_document_id !== documentId)
+          .map(readingIdentity));
+        const displaced = fromFile.filter(s => previousIds.has(readingIdentity(s)));
+        const restored = mergeReadings(merged, displaced);
+        fill(restored);
+        const carried = restored.filter(s => s.source_document_id && s.source_document_id !== documentId).length;
+        revisionNote.textContent = carried ? `${carried} reading(s) retained from earlier revisions of this lab sample. Open Reading details for each source.` : '';
+      };
+      relinkRevision();
+      tank.addEventListener('change', relinkRevision);
+      lab.addEventListener('change', relinkRevision);
+      sampled.addEventListener('change', relinkRevision);
+    }
 
     let lead;
     if (was) {
       lead = h('div', { class: 'note' }, `Filed ${fmtDate(was.created_at.slice(0, 10), true)}${was.updated_by ? ` · last saved by ${was.updated_by}` : ''}. Change anything below and save. `,
         r.specs.length ? h('button', {
-          class: 'linkbtn', title: 'Replace the rows below with what the reader finds in the file now',
-          onclick: () => { fill(r.specs); toast(`${r.specs.length} specs read from the file — check them before saving`); },
+          class: 'linkbtn', title: 'Update matching readings; keep other methods, samples and user overrides',
+          onclick: () => {
+            fill(mergeReadings(rows.map(x => x.read()).filter(s => s.value !== ''), fileReadings(r.specs, documentId)));
+            toast(`${r.specs.length} specs read from the file — check them before saving`);
+          },
         }, 'Read the specs from the file again') : null);
     } else if (r.problem) {
       lead = h('div', { class: 'note warn' }, `${r.problem} Type the figures in below.`);
@@ -1013,7 +1062,7 @@ export async function coaDialog(documentId) {
           title: 'File this certificate against a delivery\'s Cargo / Parcel unit instead of a shore tank',
           onclick: () => { switchToUnit = true; closeModal?.(); },
         }, 'File to Cargo / Parcel instead →') : null),
-      lead,
+      lead, revisionNote,
       h('div', { class: 'form-grid' },
         h('div', { class: 'f' }, h('label', {}, 'Tank'), tank, tankHint),
         h('div', { class: 'f' }, h('label', {}, 'Sample date'), sampled, dateHint),
@@ -1025,7 +1074,7 @@ export async function coaDialog(documentId) {
         tbody),
       h('div', { class: 'coa-add' },
         h('button', { class: 'btn xs', onclick: () => addRow().focus() }, '+ Add spec'),
-        h('span', { class: 'small muted' }, 'Rows without a result are left out. Results are kept as written (e.g. <0.50).')),
+        h('span', { class: 'small muted' }, 'Enter the reported result, including Pending, ND or <0.50. Omit blank rows.')),
       h('datalist', { id: 'coa-spec-names' }, r.catalog.map((c) => h('option', { value: c.label }))),
       h('datalist', { id: 'coa-labs' }, state.meta.inspectors.filter((x) => x !== 'N/A').map((x) => h('option', { value: x }))));
 
@@ -1043,6 +1092,7 @@ export async function coaDialog(documentId) {
         sample_date: sampled.value,
         lab: lab.value,
         notes: notes.value,
+        specs_mode: 'replace',
         specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
       });
       okSaved = true;
@@ -1192,15 +1242,24 @@ export async function unitCoaDialog({
     let savedMovement = null;
     let activeDocId = startDocId;
     let activeFilename = readInfo?.document?.filename || unit?.filename || null;
-    const initialUnit = unit ? { ...unit } : null;
+    // Keep a model outcome available for comparison. A laboratory reading belongs on a separate row.
+    const prediction = unit && predictedUnit(unit) ? unit : null;
+    const initialUnit = unit && !prediction ? { ...unit } : null;
     let editingUnit = initialUnit ? { ...initialUnit } : null;
 
     // If a file was dropped on a movement that already has a matching unit name, pre-select that unit for update!
-    if (!editingUnit && movement && readInfo?.unit_name) {
-      const match = (movement.delivery_units || []).find(
-        (u) => u.name.trim().toUpperCase() === readInfo.unit_name.trim().toUpperCase(),
-      );
-      if (match) editingUnit = { ...match };
+    if (!editingUnit && movement && readInfo) {
+      const measured = (movement.delivery_units || []).filter(u => !predictedUnit(u));
+      const linked = measured.filter(u => u.document_id === activeDocId);
+      const named = measured.filter(u => u.name.trim().toLowerCase() === readInfo.unit_name?.trim().toLowerCase());
+      const sampleIds = specs => (specs || []).map(s => s.sample_id).filter(Boolean);
+      const ids = sampleIds(readInfo.specs);
+      const matching = named.filter(u => (!readInfo.lab || !u.lab || readInfo.lab.toLowerCase() === u.lab.toLowerCase())
+        && sampleIds(u.specs).some(id => ids.includes(id)));
+      const matches = linked.length ? linked : matching.length ? matching
+        : named.filter(u => (!ids.length || !sampleIds(u.specs).length) &&
+          (!readInfo.lab || !u.lab || readInfo.lab.toLowerCase() === u.lab.toLowerCase()));
+      if (matches.length === 1) editingUnit = { ...matches[0] };
     }
 
     const byLabel = new Map(catalog.map((c) => [c.label.toLowerCase(), c]));
@@ -1219,7 +1278,7 @@ export async function unitCoaDialog({
     const singleCand = !editingUnit && movement && (movement.transport_unit_candidates || []).length === 1
       ? movement.transport_unit_candidates[0]
       : '';
-    const initName = editingUnit?.name || readInfo?.unit_name || singleCand || '';
+    const initName = editingUnit?.name || readInfo?.unit_name || (prediction ? `${prediction.name} · lab` : singleCand) || '';
     const initVol = editingUnit?.volume_bbl != null
       ? String(editingUnit.volume_bbl)
       : (readInfo?.volume_bbl != null ? String(readInfo.volume_bbl) : '');
@@ -1278,54 +1337,12 @@ export async function unitCoaDialog({
     let rows = [];
     const tbody = h('tbody');
     const addRow = (s = {}) => {
-      const hintTxt = s.label === 'Carbon residue' || s.key === 'carbon' ? 'Carbon residue (MCR / CCR)' : '';
-      const specInp = h('input', {
-        type: 'text', value: s.label || '', maxlength: 60, list: 'coa-spec-names',
-        placeholder: hintTxt || 'Spec (e.g. API, MCR, V, Ni)',
-      });
-      const valInp = h('input', {
-        type: 'text', class: 'num', value: s.value ?? '', maxlength: 40, placeholder: 'result',
-      });
-      const unitInp = h('input', {
-        type: 'text',
-        value: s.unit || '',
-        maxlength: 20,
-        placeholder: isTempSpecLabel(s.key || s.label) ? '°F or °C' : 'unit',
-      });
-      const tempPreview = h('div', { class: 'coa-temp-preview hidden' });
-      const syncTempPreview = () => {
-        unitInp.placeholder = isTempSpecLabel(specInp.value) ? '°F or °C' : 'unit';
-        const tp = parseTempSpec(valInp.value, unitInp.value);
-        if (tp) {
-          tempPreview.textContent = `= ${tp.altText}`;
-          tempPreview.classList.remove('hidden');
-        } else {
-          tempPreview.textContent = '';
-          tempPreview.classList.add('hidden');
-        }
-      };
-      specInp.addEventListener('change', () => {
-        const low = specInp.value.trim().toLowerCase();
-        const aliasMap = { mcr: 'carbon residue', ccr: 'carbon residue', 'al+si': 'aluminium + silicon', v: 'vanadium', ni: 'nickel', na: 'sodium', fe: 'iron' };
-        const known = byLabel.get(low) || byLabel.get(aliasMap[low] || '');
-        if (known && !unitInp.value) unitInp.value = known.unit;
-        syncTempPreview();
-      });
-      valInp.addEventListener('input', syncTempPreview);
-      unitInp.addEventListener('input', syncTempPreview);
-      syncTempPreview();
-      const row = { read: () => ({ label: specInp.value.trim(), value: valInp.value.trim(), unit: unitInp.value.trim() }) };
-      row.tr = h('tr', {},
-        h('td', {}, specInp),
-        h('td', {}, valInp),
-        h('td', {}, unitInp, tempPreview),
-        h('td', {}, h('button', {
-          class: 'btn xs', tabindex: -1, title: 'Remove this row',
-          onclick: () => { row.tr.remove(); rows = rows.filter((x) => x !== row); },
-        }, '×')));
+      const row = readingRow(s, byLabel, isTempSpecLabel, parseTempSpec, x => {
+        x.tr.remove(); rows = rows.filter(r => r !== x);
+      }, openDoc);
       rows.push(row);
       tbody.append(row.tr);
-      return specInp;
+      return row.name;
     };
 
     const fillSpecs = (specs) => {
@@ -1338,11 +1355,12 @@ export async function unitCoaDialog({
       }
     };
 
-    // Initial specs: if reading a brand-new PDF onto an existing unit (documentId explicitly passed), prefer newly-read specs if present
-    const startingSpecs = (documentId && readInfo?.specs?.length)
-      ? readInfo.specs
-      : (editingUnit?.specs?.length ? editingUnit.specs : (readInfo?.specs || []));
-    fillSpecs(startingSpecs);
+    const stored = u => fileReadings(u?.specs, u?.document_id);
+    const parsed = () => fileReadings(readInfo?.specs, activeDocId);
+    const reread = () => fillSpecs(mergeReadings(rows.map(x => x.read()).filter(s => s.value !== ''), parsed()));
+    const starting = stored(editingUnit);
+    fillSpecs(documentId && documentId !== editingUnit?.document_id ? mergeReadings(starting, parsed())
+      : editingUnit ? starting : parsed());
 
     // Multi-barge composite helper (e.g. "KIRBY 27771 / KIRBY 29701B", "MMLP 327 / MMLP 328")
     const multiUnitSlot = h('div', { class: 'f span4 hidden' });
@@ -1392,7 +1410,7 @@ export async function unitCoaDialog({
           if (!volInp.value.trim() && readInfo.volume_bbl != null) volInp.value = String(readInfo.volume_bbl);
           if (readInfo.sample_date) sampleInp.value = readInfo.sample_date;
           if (!labInp.value.trim() && readInfo.lab) labInp.value = readInfo.lab;
-          if (readInfo.specs?.length) fillSpecs(readInfo.specs);
+          if (readInfo.specs?.length) reread();
           renderFileStatus();
           toast(readInfo.specs?.length ? `${readInfo.specs.length} specs read from ${activeFilename}` : `Attached ${activeFilename}`);
         } catch (err) {
@@ -1412,7 +1430,8 @@ export async function unitCoaDialog({
           readInfo?.specs?.length
             ? h('button', {
                 class: 'btn xs', type: 'button',
-                onclick: () => { fillSpecs(readInfo.specs); toast(`${readInfo.specs.length} specs re-loaded from file`); },
+                title: 'Update matching readings; keep other methods, samples and user overrides',
+                onclick: () => { reread(); toast(`${readInfo.specs.length} specs re-read from file`); },
               }, 'Re-read specs')
             : null,
           h('button', {
@@ -1442,7 +1461,7 @@ export async function unitCoaDialog({
                   if (!nameInp.value.trim() && readInfo.unit_name) nameInp.value = readInfo.unit_name;
                   if (readInfo.sample_date && !editingUnit?.sample_date) sampleInp.value = readInfo.sample_date;
                   if (!labInp.value.trim() && readInfo.lab) labInp.value = readInfo.lab;
-                  if (readInfo.specs?.length) fillSpecs(readInfo.specs);
+                  if (readInfo.specs?.length) reread();
                   renderFileStatus();
                 } catch (err) {
                   toast(err.message, { kind: 'error' });
@@ -1491,12 +1510,14 @@ export async function unitCoaDialog({
         if (!activeDocId) renderFileStatus();
         if (initialUnit) { existingUnitSlot.classList.add('hidden'); return; }
         if (!sampleInp.value) sampleInp.value = mv.move_date || '';
-        const uList = mv.delivery_units || [];
+        const uList = (mv.delivery_units || []).filter((u) => !predictedUnit(u));
         if (uList.length) {
           const sel = h('select', {
             onchange: (e) => {
               const uid = Number(e.target.value);
               const found = uList.find((x) => x.id === uid) || null;
+              const edits = rows.map(x => x.read()).filter(s => s.value !== '' && s.user_override
+                && (!s.source_document_id || s.source_document_id === activeDocId));
               editingUnit = found ? { ...found } : null;
               renderMultiSlot();
               if (found) {
@@ -1506,7 +1527,11 @@ export async function unitCoaDialog({
                 if (found.sample_date) sampleInp.value = found.sample_date;
                 if (found.lab) labInp.value = found.lab;
                 notesInp.value = found.notes || '';
-                if (!activeDocId && found.specs?.length) fillSpecs(found.specs);
+                const proposed = activeDocId && activeDocId !== found.document_id
+                  ? mergeReadings(stored(found), parsed()) : stored(found);
+                fillSpecs(mergeReadings(edits, proposed));
+              } else {
+                fillSpecs(mergeReadings(edits, parsed()));
               }
             },
           }, options(
@@ -1596,7 +1621,7 @@ export async function unitCoaDialog({
         tbody),
       h('div', { class: 'coa-add' },
         h('button', { class: 'btn xs', type: 'button', onclick: () => addRow().focus() }, '+ Add spec'),
-        h('span', { class: 'small muted' }, 'Blank rows are ignored. Supports shorthands (MCR, V, Ni, Na, Fe, Al+Si) and <0.50 limits.')),
+        h('span', { class: 'small muted' }, 'Enter the reported result, including Pending, ND or <0.50. Blank rows are ignored.')),
       h('datalist', { id: 'coa-spec-names' }, catalog.map((c) => h('option', { value: c.label }))),
       h('datalist', { id: 'coa-labs' }, (state.meta?.inspectors || []).filter((x) => x !== 'N/A').map((x) => h('option', { value: x }))),
       h('datalist', { id: 'unit-coa-names' }, [...knownNames].filter(Boolean).map((n) => h('option', { value: n }))));
@@ -1630,6 +1655,7 @@ export async function unitCoaDialog({
         lab: labInp.value.trim() || null,
         document_id: activeDocId,
         notes: notesInp.value.trim() || null,
+        specs_mode: 'replace',
         specs: rows.map((x) => x.read()).filter((s) => s.value !== ''),
       };
       if (editingUnit) {
@@ -1642,6 +1668,7 @@ export async function unitCoaDialog({
         delete payload.movement_id;
         if (splitMultiChk?.checked && readInfo?.unit_names?.length > 1) {
           payload.names = readInfo.unit_names;
+          delete payload.specs_mode; // only the shared report was reviewed, not each hull's full list
         }
         savedMovement = await post(`/movements/${mid}/units`, payload);
         toast(payload.names
@@ -1655,7 +1682,8 @@ export async function unitCoaDialog({
     };
 
     openModal({
-      title: editingUnit ? `Edit ${editingUnit.unit_type.toLowerCase()} ${editingUnit.name}` : 'Cargo / Parcel COA Specs',
+      title: editingUnit ? `Edit ${editingUnit.unit_type.toLowerCase()} ${editingUnit.name}` :
+        prediction ? 'Add measured COA · prediction stays unchanged' : 'Cargo / Parcel COA Specs',
       body,
       wide: true,
       actions: [

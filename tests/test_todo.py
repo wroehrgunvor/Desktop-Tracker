@@ -24,6 +24,41 @@ OTHER_PC = ("10.105.103.24", 50005)
 
 
 class ToDoTest(unittest.TestCase):
+    def test_z_delayed_to_closeout_split_and_physical_acknowledgement(self):
+        with self.TestClient(self.app) as c:
+            path = "/api/movements"
+            mid = c.post(path, json={"move_date": "2026-11-15", "movement_type": "BARGE",
+                                     "stage": "Nominated", "location": "BOSTCO"}).json()["id"]
+            url = f"{path}/{mid}"
+            for qty in (12, 8):
+                c.post(f"{url}/deals", json={"side": "SELL", "counterparty": "Split Buyer",
+                    "contract_qty": qty, "grade": "LSFO", "contract_unit": "KB", "api_slider": True})
+            c.post(f"{url}/tank-legs", json={"tank_id": "30-1", "planned_bbl": -20000})
+            def tasks():
+                return [x for x in c.get("/api/todo").json()["items"] if x["movement_id"] == mid]
+            before = tasks()
+            self.assertIn("schedule", {x["key"] for x in before})
+            self.assertFalse(any(x["group"] == "closeout" for x in before))
+            self.assertIn(c.get(url).json()["next_action"], before)
+            # A completion milestone today, without actuals, starts closeout today.
+            m = c.put(url, json={"move_date": TODAY, "completed_at": TODAY + "T06:00"}).json()
+            close = tasks()
+            self.assertEqual({x["key"] for x in close if x["group"] == "closeout"} &
+                             {"actuals", "report", "linkage", "api_adj"}, {"actuals", "report", "linkage", "api_adj"})
+            self.assertEqual({x["target"]["dealId"] for x in close if x["key"] == "api_adj"},
+                             {d["id"] for d in m["deals"]})
+            # Keep planned and actual quantities separate while resolving closeout.
+            updated = c.put(f"/api/tank-legs/{m['tank_legs'][0]['id']}", json={"actual_bbl": -19600}).json()
+            self.assertEqual((updated["tank_legs"][0]["actual_bbl"], updated["tank_legs"][0]["planned_bbl"]),
+                             (-19600, -20000))
+            self.assertNotIn("actuals", {x["key"] for x in tasks()})
+            # Danger/warning can be acknowledged but still participates in the movement's next action.
+            flag = {"done": {"by": "desk"}, "severity": "danger", "by": "us", "due": TODAY}
+            self.assertIs(domain.next_action([flag, {"done": None, "severity": None, "due": TODAY, "by": "us"}]), flag)
+            book = c.post(path, json={"location": "BOSTCO", "movement_type": "BOOKOUT", "move_date": TODAY}).json()
+            self.assertFalse({"t4", "inspector", "transport", "coa", "tank"} &
+                             {x["key"] for x in book["open_actions"]})
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp(prefix="fot_todo_"))

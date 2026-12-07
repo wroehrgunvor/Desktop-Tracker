@@ -474,6 +474,53 @@ class UpgradeTest(IsolatedHome):
 class EmailFlowTest(IsolatedHome):
     """Upload an email, read it, apply the ticked changes — through the HTTP API."""
 
+    def test_stale_recap_creation_rechecks_the_exact_lifting(self):
+        from fastapi.testclient import TestClient
+        from app.api import app
+
+        trade = "ZS261198765.001"
+        body = BROKER_RECAP.replace("B* 33990001", trade).replace("Northwind", "Recap Test Trading")
+        with TestClient(app) as c:
+            doc = self.upload(c, "Lifting recap.eml", eml("Lifting recap", body, "desk@example.com"))
+            url = f"/api/documents/{doc}"
+
+            def preview():
+                return c.get(f"{url}/read", params={"kind": "recap", "movement_id": "new"}).json()
+
+            def add_move():
+                return c.post("/api/movements", json={"move_date": "2026-11-14", "movement_type": "BARGE"}).json()["id"]
+
+            def add_leg(mid, number):
+                res = c.post(f"/api/movements/{mid}/deals", json={"side": "SELL", "trade_number": number,
+                             "contract_qty": 9, "contract_unit": "KB", "counterparty": "Recap Test Trading"})
+                self.assertEqual(res.status_code, 200, res.text)
+
+            mid = add_move()
+            add_leg(mid, "ZS261198765.002")
+            self.assertTrue(preview()["allow_new"])  # same term, different lifting
+            other = add_move()
+            add_leg(other, None)  # a counterparty/date match alone must not block a new trade
+            p = preview()
+            self.assertIn(other, [m["movement_id"] for m in p["candidates"]])
+            self.assertEqual((p["allow_new"], p["target"]["mode"]), (True, "new"))
+            add_leg(mid, trade)  # another operator schedules this lifting after preview
+            p = preview()
+            self.assertEqual((p["allow_new"], p["new_movement"], p["target"]["movement_id"]), (False, None, mid))
+            before = c.get("/api/board").json()
+            r = c.post(f"{url}/apply", json={"kind": "recap", "movement_id": "new", "expected_link": None,
+                                            "new_movement": {"movement_type": "BARGE"}})
+            self.assertEqual(r.status_code, 409, r.text)
+            after = c.get("/api/board").json()
+            self.assertEqual((after["movements"], after["unassigned_docs"]), (before["movements"], before["unassigned_docs"]))
+
+            add_leg(other, trade)  # historical duplicate: require a choice between existing movements
+            p = preview()
+            self.assertEqual((p["allow_new"], p["target"]["mode"]), (False, "choose"))
+            r = c.post(f"{url}/apply", json={"kind": "recap", "movement_id": mid, "changes": ["deal.quantity"]})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual({d["trade_number"]: d["contract_qty"] for d in r.json()["movement"]["deals"]},
+                             {trade: 20, "ZS261198765.002": 9})
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -534,6 +581,7 @@ class EmailFlowTest(IsolatedHome):
             c.put(f"/api/documents/{filed['id']}", json={"movement_id": None})
             again = c.get(f"/api/documents/{doc}/read").json()
             self.assertEqual((again["target"]["mode"], again["target"]["movement_id"]), ("existing", sale_id))
+            self.assertFalse(again["allow_new"])
             c.put(f"/api/documents/{filed['id']}", json={"movement_id": sale_id})
 
             # --- 2. typed recap against a rail movement that was scheduled with other numbers
@@ -580,6 +628,8 @@ class EmailFlowTest(IsolatedHome):
                                             "t4.inspector", "t4.stage"})
             self.assertFalse(changes["t4.drop." + str(pto["tank_legs"][1]["id"])]["checked"])
             ticked = [x["id"] for x in p["changes"] if x["checked"]]
+            self.assertNotIn("t4.leg.200-7", ticked)  # differing planned volume needs explicit acceptance
+            ticked.append("t4.leg.200-7")
             m = c.post(f"/api/documents/{doc3}/apply", json={"movement_id": pto["id"], "kind": "t4",
                                                              "changes": ticked}).json()["movement"]
             self.assertEqual((m["stage"], m["t4_number"], m["inspector"]), ("Nominated", "KME-GUN-FUELOIL-119-PTO", "INSPECTORATE"))
@@ -590,8 +640,8 @@ class EmailFlowTest(IsolatedHome):
             self.assertEqual((p["target"]["movement_id"], [x["id"] for x in p["changes"] if x["checked"]]), (pto["id"], []))
 
             # --- 4. inspector's final report: found by T4 #, dates the movement when the oil moved
-            missing = next(x for x in c.get("/api/paperwork").json() if x["movement_id"] == pto["id"])["missing"]
-            self.assertEqual(missing, ["Linkage", "Actual bbl", FINAL_REPORT])
+            # A nomination isn't evidence the oil has moved, even on a past scheduled date.
+            self.assertNotIn(pto["id"], [x["movement_id"] for x in c.get("/api/paperwork").json()])
             body = "Attached is the Confirmed Final Inspection Report.\n\n11/9/2026\n\n2215 Commenced Transfer\n\n" \
                    "11/10/2026\n\n0325 Completed Transfer\n\nBranch Manager\n16025 Example Blvd. Houston, TX 77015"
             doc4 = self.upload(c, "__FINAL REPORT__ T4 Nom KME-GUN-FUELOIL-119-PTO  Ver 1_0.eml",

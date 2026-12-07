@@ -2,6 +2,7 @@
 // Shore Tank Spec Silos, Proportional Stacked Recipe Bars, Spec Bullet Gauges & Sensitivity Sweep Plot.
 
 import { h, svg, fmtNum, fmtDate } from './util.js';
+import { sensitivityDashboard } from './charybdis_sensitivity.js';
 
 export const STREAM_COLORS = [
   '#2563eb', // royal blue
@@ -14,6 +15,107 @@ export const STREAM_COLORS = [
   '#ea580c', // orange
 ];
 export const HEEL_COLOR = '#64748b';
+
+export const SEDIMENT_ASSAYS = Object.freeze({
+  tsp: 'TSP (potential)',
+  tsa: 'TSA (accelerated)',
+  tse: 'TSE (existent)',
+  sediment: 'Sediment (method unspecified)',
+});
+export const isSedimentAssay = (key) => Object.hasOwn(SEDIMENT_ASSAYS, key);
+
+export function syntheticSource(stream) {
+  return Boolean(['BLEND', 'COUNTERPARTY_AVG'].includes(stream.source_kind) || stream.source_blend_id ||
+    stream.predicted || ['predicted', 'historical_average'].includes(stream.source_evidence));
+}
+
+export function sedimentInputDisplay(stream, reading) {
+  const derived = syntheticSource(stream) || reading.evidence === 'baseline';
+  const assumed = reading._override || ['assumption', 'assumed'].includes(reading.evidence);
+  const raw = String(reading.value ?? '').trim();
+  const nd = raw.match(/^(?:n[./]?d\.?|not[\s-]+detected|non[\s-]*detect(?:ed)?|below (?:the )?detection limit)\s*\(?\s*([<≤][^()]+)\s*\)?$/i);
+  const n = (nd?.[1] || raw).trim().match(/^(<=|>=|[<>≤≥=])?\s*(\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+  const q = reading.qualifier;
+  const valid = n && Number(n[2]) <= 100 && (!q || ['<', '>', '≤', '≥', '<=', '>=', '='].includes(q) && (!n[1] || n[1] === q))
+    && ['', '%', 'wt%', '%wt', '%m/m', '%(m/m)', 'mass%', '%mass'].includes(String(reading.unit || '').toLowerCase().replace(/ /g, ''))
+    && reading.status !== 'pending' && (reading.status !== 'nondetect' || nd || /^[<≤]/.test(raw));
+  const multiple = stream.specs?.filter((s) => s.key === reading.key).length > 1;
+  const bound = Boolean((q || n?.[1]) && (q || n?.[1]) !== '=');
+  const evidence = assumed ? 'Assumed input · not measured' : !valid ? 'No usable assay result'
+    : multiple ? 'Multiple readings · no representative result'
+    : derived ? 'Planning baseline · not measured on blend'
+    : bound ? 'Reported bound' : reading.evidence || 'COA-reported input';
+  let value = n && q && !n[1] && !nd ? q + raw : raw;
+  if (['pending', 'nondetect'].includes(reading.status) && (!value || Number.isFinite(Number(value)))) value = `${reading.status}${value ? ` (${value})` : ''}`;
+  const pct = reading.coverage_mass_pct === undefined ? (derived ? 0 : 100)
+    : (typeof reading.coverage_mass_pct === 'number' || typeof reading.coverage_mass_pct === 'string' && reading.coverage_mass_pct.trim())
+      ? Number(reading.coverage_mass_pct) : 0;
+  const recognized = derived ? reading.evidence === 'baseline' : [undefined, null, '', 'measured', 'reported_bound'].includes(reading.evidence);
+  const coverage = valid && !multiple && !assumed && recognized && pct >= 0 && pct <= 100 ? pct : 0;
+  return { evidence, value, derived, coverage };
+}
+
+export function viscosityMethodLabel(basis) {
+  if (basis === 'mass') return 'ASTM D7152-style (+0.7), mass-weighted';
+  if (basis === 'linear') return 'Linear average, volume-weighted';
+  return 'Refutas VBI (+0.8), volume-weighted';
+}
+
+// A component COA is evidence about its input material, never a lab test of
+// the resulting recipe. In particular, do not infer coverage from the presence
+// of a saved blend's predicted spec or from the general volume coverage map.
+export function sedimentReadout(result, key) {
+  const assay = result?.sediment_evidence?.[key];
+  // Saved views return frozen predicted_specs alongside the current model result.
+  // A frozen point must not override today's qualified baseline (or fill a gap).
+  const hasMap = result?.sediment_evidence != null;
+  const spec = (result?.current_prediction_specs ?? result?.predicted_specs)?.find((s) => s.key === key);
+  const evaluated = result?.evaluation?.rows?.find((r) => r.key === key);
+  const pct = hasMap ? assay?.coverage_mass_pct ?? 0 : (spec?.evidence === 'baseline' ? spec.coverage_mass_pct : null) ?? evaluated?.coverage_mass_pct;
+  const coverage = typeof pct === 'number' && pct >= 0 && pct <= 100 ? pct : null;
+  // Use the qualified spec, not the numerical headline, for < / > lab bounds.
+  const raw = hasMap ? assay?.value : spec?.evidence === 'baseline' ? spec.value : null;
+  const match = raw == null ? null : String(raw).trim().match(/^(<=|>=|[<>≤≥])?\s*(\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+  const value = match && Number.isFinite(Number(match[2])) ? (match[1] ? `${match[1]}${Number(match[2])}` : Number(match[2])) : null;
+  const pctText = (n) => n > 0 && n < 0.01 ? '<0.01' : n < 100 && n > 99.99 ? '>99.99' : String(Number(n.toFixed(2)));
+  const basis = coverage == null
+    ? 'Measured input mass coverage unavailable'
+    : `${pctText(coverage)}% measured input mass · ${pctText(100 - coverage)}% without matching assay`;
+  return { value, coverage, basis };
+}
+
+export function sedimentTargets(limits = {}, profile = {}, evaluation = {}) {
+  const env = profile?.envelope || {};
+  const targets = {};
+  for (const key of Object.keys(SEDIMENT_ASSAYS)) {
+    const row = evaluation?.rows?.find((r) => r.key === key);
+    const min = limits?.[key]?.min ?? row?.lo ?? env[`${key}_min`];
+    const max = limits?.[key]?.max ?? row?.hi ?? env[`${key}_max`];
+    if (min != null || max != null) targets[key] = { min, max };
+  }
+  return targets;
+}
+
+export function savedSedimentSummary(blend) {
+  const targets = sedimentTargets(blend.custom_limits, blend.profile, blend.evaluation);
+  return Object.keys(SEDIMENT_ASSAYS).flatMap((key) => {
+    const { value, basis } = sedimentReadout(blend, key);
+    if (value == null && !(key in targets)) return [];
+    return [`${SEDIMENT_ASSAYS[key]}: ${value == null ? 'no baseline' : `${value} wt% planning baseline`} · ${basis} · blend unverified`];
+  });
+}
+
+export function blendVerdict(blend, lens = null) {
+  const own = !lens?.code || lens.code === blend.spec_profile;
+  const env = (own ? blend.profile : lens)?.envelope || {};
+  const st = (own && blend.evaluation?.status) || evaluateAgainstEnvelope(blend.headline, env);
+  const limits = own
+    ? sedimentTargets(blend.custom_limits, blend.profile, blend.evaluation)
+    : sedimentTargets({}, lens);
+  const unresolved = Object.keys(limits).length || own && (blend.status === 'unverified' ||
+    blend.evaluation?.rows?.some((r) => isSedimentAssay(r.key) && r.status === 'unverified'));
+  return st !== 'fail' && unresolved ? 'unverified' : st;
+}
 
 export function streamColor(comp, idx = 0) {
   if (comp?.source_kind === 'HEEL') return HEEL_COLOR;
@@ -69,6 +171,9 @@ export function summarizeEnvelopeLimits(env = {}) {
   }
   if (env.flash_min_f != null) parts.push(`Flash ≥ ${Math.round(env.flash_min_f)}°F`);
   if (env.alsi_max != null) parts.push(`Al+Si ≤ ${env.alsi_max} ppm`);
+  for (const [key, label] of Object.entries(SEDIMENT_ASSAYS)) {
+    if (env[`${key}_max`] != null) parts.push(`${label} ≤ ${env[`${key}_max`]} wt% (lab)`);
+  }
   return parts.join(' · ') || 'No fixed limits';
 }
 
@@ -339,7 +444,7 @@ export function renderKeyBulletStrip(blend, fallbackEnv = null) {
       fallbackLimit: env.sulfur_max != null ? `≤ ${env.sulfur_max} wt%` : '—',
     },
     {
-      title: 'Visc @ 50°C',
+      title: `Visc @ 50°C · ${viscosityMethodLabel(blend?.model_config?.visc_basis)}`,
       row: byKey.visc50 || (hl.visc50 != null ? {
         key: 'visc50',
         label: 'Viscosity @ 50°C',
@@ -534,9 +639,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
   const blendPts = (blends || [])
     .filter((b) => b.status !== 'archived' && b.headline?.sulfur != null && b.headline?.visc50 != null && b.headline.visc50 > 0)
     .map((b) => {
-      const st = profile?.code && b.spec_profile !== profile.code
-        ? evaluateAgainstEnvelope(b.headline, env)
-        : (b.evaluation?.status || evaluateAgainstEnvelope(b.headline, env));
+      const st = blendVerdict(b, profile);
       return {
         b,
         s: Number(b.headline.sulfur),
@@ -717,7 +820,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
     const off = placeLabelOffset(cx, cy, d);
     const g = svg('g', { style: 'cursor:pointer' },
       svg('title', {},
-        `${b.blend_code} · ${b.name} (${b.status})\nVolume: ${b.status === 'template' ? '100% Template' : `${fmtNum(b.total_bbl)} bbl`}\nSulfur: ${s.toFixed(3)} wt% · Visc 50°C: ${fmtNum(v, 1)} cSt\nSpec Verdict: ${st.toUpperCase()} (${profile?.short_name || b.spec_profile})\nClick to open in Charybdis App ↗`),
+        `${b.blend_code} · ${b.name} (${b.status})\nVolume: ${b.status === 'template' ? '100% Template' : `${fmtNum(b.total_bbl)} bbl`}\nSulfur: ${s.toFixed(3)} wt% · Visc 50°C: ${fmtNum(v, 1)} cSt (${viscosityMethodLabel(b.model_config?.visc_basis)})\nSpec Verdict: ${st.toUpperCase()} (${profile?.short_name || b.spec_profile})\nClick to open in Charybdis App ↗`),
       svg('polygon', {
         points: `${cx},${cy - d} ${cx + d},${cy} ${cx},${cy + d} ${cx - d},${cy}`,
         fill,
@@ -853,7 +956,7 @@ export function renderBlendFlowSvg({ draft, evalRes, onClickStream }) {
     // Metric chips inside manifold
     svg('rect', { x: manifoldX + 12, y: manifoldY + 46, width: 108, height: 28, rx: 5, fill: '#1e293b' }),
     svg('text', { x: manifoldX + 18, y: manifoldY + 57, fill: '#94a3b8', 'font-size': '8.5', 'font-weight': '700' },
-      draft.model_config?.visc_basis === 'linear' ? 'LINEAR VISC' : (draft.model_config?.visc_basis === 'mass' ? 'ASTM D7152' : 'REFUTAS VISC')),
+      (evalRes?.model_config ?? draft.model_config)?.visc_basis === 'mass' ? 'D7152-STYLE · MASS' : ((evalRes?.model_config ?? draft.model_config)?.visc_basis === 'linear' ? 'LINEAR · VOLUME' : 'REFUTAS · VOLUME')),
     svg('text', { x: manifoldX + 18, y: manifoldY + 69, fill: '#f8fafc', 'font-size': '11', 'font-weight': '800' },
       hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'),
 
@@ -983,273 +1086,8 @@ export function renderBlendFlowSvg({ draft, evalRes, onClickStream }) {
     destGroup);
 }
 
-// ---------------------------------------------------------------- Surface 2: Interactive Sensitivity Sweep Chart
-
-export function renderSensitivitySweepPanel({
-  sweep,
-  components = [],
-  profile = null,
-  metric = 'visc50',
-  compA = 0,
-  compB = 1,
-  onChangePair,
-  onChangeMetric,
-  onApplyPoint,
-  optionsHelper,
-}) {
-  if (!sweep || !sweep.points?.length || components.length < 2) {
-    return null;
-  }
-
-  const metricMeta = {
-    visc50: { short: 'Visc 50°C', label: 'Viscosity @ 50°C (cSt)', unit: 'cSt', dp: 1 },
-    sulfur: { short: 'Sulfur', label: 'Sulfur (wt%)', unit: 'wt%', dp: 3 },
-    api: { short: 'API', label: 'API Gravity (°API)', unit: '°API', dp: 2 },
-    flash_f: { short: 'Flash', label: 'Flash Point (°F)', unit: '°F', dp: 1 },
-    pour_f: { short: 'Pour', label: 'Pour Point (°F)', unit: '°F', dp: 1 },
-    cost_per_bbl: { short: '$/bbl', label: 'Blend Cost ($/bbl)', unit: '$/bbl', dp: 2 },
-  };
-  const mInfo = metricMeta[metric] || metricMeta.visc50;
-  const streamOpts = components.map((c, i) => [String(i), `${i + 1}. ${c.label || c.source_kind}`]);
-
-  const controls = h('div', { class: 'chy-chart-controls' },
-    h('span', { class: 'bar-label' }, 'Sweep Pair'),
-    h('select', {
-      onchange: (e) => {
-        const nextA = Number(e.target.value);
-        const nextB = nextA === compB ? (nextA === 0 ? 1 : 0) : compB;
-        onChangePair?.(nextA, nextB);
-      },
-    }, optionsHelper(streamOpts, String(compA))),
-    h('span', { class: 'muted' }, '↔'),
-    h('select', {
-      onchange: (e) => {
-        const nextB = Number(e.target.value);
-        const nextA = nextB === compA ? (nextB === 0 ? 1 : 0) : compA;
-        onChangePair?.(nextA, nextB);
-      },
-    }, optionsHelper(streamOpts, String(compB))));
-
-  const metricTabs = h('div', { class: 'chy-chart-tabs' },
-    Object.entries(metricMeta).map(([k, meta]) => h('button', {
-      class: `chy-prop-pill ${metric === k ? 'active' : ''}`,
-      onclick: () => onChangeMetric?.(k),
-    }, meta.short)));
-
-  const pts = sweep.points.filter((p) => p[metric] != null);
-  if (pts.length < 2) {
-    return h('div', { class: 'panel' },
-      h('h3', {}, 'Mixing-Ratio Sensitivity Sweep'),
-      controls,
-      metricTabs,
-      h('div', { class: 'empty small' }, `Selected streams do not report ${mInfo.label}.`));
-  }
-
-  // Extract active spec min/max limits for the chosen metric
-  const env = profile?.envelope || {};
-  let specLo = null;
-  let specHi = null;
-  if (metric === 'visc50') { specLo = env.visc50_min; specHi = env.visc50_max; }
-  else if (metric === 'sulfur') { specHi = env.sulfur_max; }
-  else if (metric === 'api') { specLo = env.api_min; specHi = env.api_max; }
-  else if (metric === 'flash_f') { specLo = env.flash_min_f; }
-  else if (metric === 'pour_f') { specHi = env.pour_max_f; }
-
-  const W = 540, H = 212, padL = 50, padR = 18, padT = 16, padB = 28;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-
-  const yVals = pts.map((p) => p[metric]);
-  if (metric === 'visc50') {
-    pts.forEach((p) => { if (p.visc50_linear != null) yVals.push(p.visc50_linear); });
-  }
-  const dataMin = Math.min(...yVals);
-  const dataMax = Math.max(...yVals);
-  const dataSpan = Math.max(dataMax - dataMin, Math.abs(dataMax) * 0.12, 1e-3);
-
-  // Include spec min/max in Y-axis range whenever reasonably near the curve so horizontal limit lines are visible
-  if (specLo != null && specLo >= dataMin - dataSpan * 2.2 && specLo <= dataMax + dataSpan * 2.2) {
-    yVals.push(specLo);
-  }
-  if (specHi != null && specHi >= dataMin - dataSpan * 2.2 && specHi <= dataMax + dataSpan * 2.2) {
-    yVals.push(specHi);
-  }
-
-  let yMin = Math.min(...yVals);
-  let yMax = Math.max(...yVals);
-  const span = yMax - yMin || Math.max(1, Math.abs(yMax) * 0.1);
-  yMin = Math.max(metric === 'pour_f' || metric === 'api' ? -50 : 0, yMin - span * 0.14);
-  yMax += span * 0.14;
-
-  const xOf = (pct) => padL + (pct / 100) * plotW;
-  const yOf = (val) => padT + plotH - ((val - yMin) / (yMax - yMin || 1)) * plotH;
-
-  const gridLines = [0, 0.25, 0.5, 0.75, 1].map((f) => {
-    const v = yMin + f * (yMax - yMin);
-    const y = yOf(v);
-    return [
-      svg('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: '#e2e8f0', 'stroke-width': 1 }),
-      svg('text', { x: padL - 6, y: y + 3.5, 'text-anchor': 'end', fill: '#64748b', 'font-size': '10' },
-        fmtNum(v, mInfo.dp === 3 ? 2 : mInfo.dp)),
-    ];
-  });
-
-  // Horizontal Spec Min / Max Limit Lines
-  const limitLines = [];
-  if (specHi != null) {
-    if (specHi >= yMin && specHi <= yMax) {
-      const y = yOf(specHi);
-      limitLines.push(
-        svg('rect', { x: padL, y: padT, width: plotW, height: Math.max(0, y - padT), fill: 'rgba(220, 38, 38, 0.05)' }),
-        svg('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: '#dc2626', 'stroke-width': 1.5, 'stroke-dasharray': '5 3' }),
-        svg('text', { x: W - padR - 4, y: Math.max(padT + 10, y - 4), 'text-anchor': 'end', fill: '#dc2626', 'font-size': '10', 'font-weight': '700' },
-          `Spec Max ≤ ${specHi} ${mInfo.unit}`),
-      );
-    } else if (specHi > yMax) {
-      limitLines.push(
-        svg('text', { x: W - padR - 4, y: padT + 11, 'text-anchor': 'end', fill: '#15803d', 'font-size': '9.5', 'font-weight': '700' },
-          `✓ Spec Max ≤ ${specHi} ${mInfo.unit} ↑`),
-      );
-    }
-  }
-  if (specLo != null) {
-    if (specLo >= yMin && specLo <= yMax) {
-      const y = yOf(specLo);
-      limitLines.push(
-        svg('rect', { x: padL, y, width: plotW, height: Math.max(0, padT + plotH - y), fill: 'rgba(220, 38, 38, 0.05)' }),
-        svg('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: '#dc2626', 'stroke-width': 1.5, 'stroke-dasharray': '5 3' }),
-        svg('text', { x: W - padR - 4, y: Math.min(padT + plotH - 4, y + 11), 'text-anchor': 'end', fill: '#dc2626', 'font-size': '10', 'font-weight': '700' },
-          `Spec Min ≥ ${specLo} ${mInfo.unit}`),
-      );
-    } else if (specLo < yMin) {
-      limitLines.push(
-        svg('text', { x: W - padR - 4, y: padT + plotH - 5, 'text-anchor': 'end', fill: '#15803d', 'font-size': '9.5', 'font-weight': '700' },
-          `✓ Spec Min ≥ ${specLo} ${mInfo.unit} ↓`),
-      );
-    }
-  }
-
-  const mainPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.pct_a).toFixed(1)},${yOf(p[metric]).toFixed(1)}`).join(' ');
-  const linPath = metric === 'visc50'
-    ? pts.filter((p) => p.visc50_linear != null).map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.pct_a).toFixed(1)},${yOf(p.visc50_linear).toFixed(1)}`).join(' ')
-    : null;
-
-  const curX = xOf(clamp(sweep.current_pct_a ?? 50, 0, 100));
-  const xTicks = [0, 25, 50, 75, 100].map((pct) => svg('text', {
-    x: xOf(pct), y: H - 7, 'text-anchor': 'middle', fill: '#64748b', 'font-size': '10',
-  }, `${pct}%`));
-
-  const dots = pts.map((p) => {
-    const color = statusColor(p.status);
-    const c = svg('circle', {
-      cx: xOf(p.pct_a),
-      cy: yOf(p[metric]),
-      r: 3.8,
-      fill: color,
-      stroke: '#fff',
-      'stroke-width': 1.2,
-      style: 'cursor:pointer',
-    }, svg('title', {},
-      `${p.pct_a}% ${sweep.label_a} (${fmtNum(p.vol_a_bbl)} bbl) + ${(100 - p.pct_a).toFixed(0)}% ${sweep.label_b} (${fmtNum(p.vol_b_bbl)} bbl)\n${mInfo.short}: ${fmtNum(p[metric], mInfo.dp)} ${mInfo.unit} · Overall: ${p.status.toUpperCase()}\nClick to apply this mixing ratio`));
-    c.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      onApplyPoint?.(p);
-    });
-    return c;
-  });
-
-  const hoverLine = svg('line', {
-    x1: padL, y1: padT, x2: padL, y2: padT + plotH,
-    stroke: '#64748b', 'stroke-width': 1, 'stroke-dasharray': '2 2', visibility: 'hidden',
-  });
-  const hoverLabel = svg('text', {
-    x: padL + 6, y: padT + 12,
-    fill: '#0f172a', 'font-size': '10', 'font-weight': '700', visibility: 'hidden',
-  }, '');
-
-  const chartSvg = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chy-svg', style: 'cursor:crosshair' },
-    svg('rect', { x: padL, y: padT, width: plotW, height: plotH, fill: '#ffffff' }),
-    gridLines,
-    limitLines,
-    xTicks,
-    linPath
-      ? svg('path', { d: linPath, fill: 'none', stroke: '#94a3b8', 'stroke-width': 1.6, 'stroke-dasharray': '4 3' })
-      : null,
-    svg('path', { d: mainPath, fill: 'none', stroke: '#2563eb', 'stroke-width': 2.4 }),
-    svg('line', { x1: curX, y1: padT, x2: curX, y2: padT + plotH, stroke: '#0f172a', 'stroke-width': 1.4, 'stroke-dasharray': '3 2' }),
-    hoverLine,
-    hoverLabel,
-    dots);
-
-  const poolBbl = Math.max(1, (pts[0]?.vol_a_bbl || 0) + (pts[0]?.vol_b_bbl || 0));
-  const interpAtPct = (pct) => {
-    const clamped = clamp(pct, 0, 100);
-    let lo = pts[0];
-    let hi = pts[pts.length - 1];
-    for (let i = 0; i < pts.length - 1; i += 1) {
-      if (clamped >= pts[i].pct_a && clamped <= pts[i + 1].pct_a) {
-        lo = pts[i];
-        hi = pts[i + 1];
-        break;
-      }
-    }
-    const spanPct = (hi.pct_a - lo.pct_a) || 1;
-    const t = clamp((clamped - lo.pct_a) / spanPct, 0, 1);
-    const val = lo[metric] + t * (hi[metric] - lo[metric]);
-    return {
-      pct_a: Math.round(clamped * 10) / 10,
-      vol_a_bbl: Math.round(poolBbl * (clamped / 100)),
-      vol_b_bbl: Math.round(poolBbl * (1 - clamped / 100)),
-      [metric]: val,
-    };
-  };
-
-  chartSvg.addEventListener('mousemove', (ev) => {
-    const rect = chartSvg.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-    if (svgX < padL || svgX > W - padR) {
-      hoverLine.setAttribute('visibility', 'hidden');
-      hoverLabel.setAttribute('visibility', 'hidden');
-      return;
-    }
-    const pct = clamp(((svgX - padL) / plotW) * 100, 0, 100);
-    const est = interpAtPct(pct);
-    hoverLine.setAttribute('x1', svgX.toFixed(1));
-    hoverLine.setAttribute('x2', svgX.toFixed(1));
-    hoverLine.setAttribute('visibility', 'visible');
-    const anchorEnd = svgX > padL + plotW * 0.62;
-    hoverLabel.setAttribute('x', (anchorEnd ? svgX - 6 : svgX + 6).toFixed(1));
-    hoverLabel.setAttribute('text-anchor', anchorEnd ? 'end' : 'start');
-    hoverLabel.textContent = `${est.pct_a.toFixed(1)}% A (${fmtNum(est.vol_a_bbl)} bbl) → ${fmtNum(est[metric], mInfo.dp)} ${mInfo.unit}`;
-    hoverLabel.setAttribute('visibility', 'visible');
-  });
-  chartSvg.addEventListener('mouseleave', () => {
-    hoverLine.setAttribute('visibility', 'hidden');
-    hoverLabel.setAttribute('visibility', 'hidden');
-  });
-
-  // Clicking anywhere on the plot sets exact continuous mixing ratio (0.1% precision) at pool volume
-  chartSvg.addEventListener('click', (ev) => {
-    const rect = chartSvg.getBoundingClientRect();
-    if (!rect.width) return;
-    const svgX = ((ev.clientX - rect.left) / rect.width) * W;
-    if (svgX < padL || svgX > W - padR) return;
-    const targetPct = clamp(((svgX - padL) / plotW) * 100, 0, 100);
-    onApplyPoint?.(interpAtPct(targetPct));
-  });
-
-  return h('div', { class: 'panel' },
-    h('h3', {},
-      'Mixing-Ratio Sensitivity Sweep',
-      h('span', { class: 'small muted' }, 'hover or click anywhere on curve to pick exact split')),
-    controls,
-    metricTabs,
-    h('div', { class: 'chy-chart-wrap' }, chartSvg),
-    h('div', { class: 'chy-chart-foot' },
-      h('span', {}, `0% ${sweep.label_a} (100% ${sweep.label_b})`),
-      metric === 'visc50'
-        ? h('span', {}, 'Solid blue: VBI model · Dashed grey: Naive linear')
-        : h('span', {}, `Current mix: ${sweep.current_pct_a ?? '—'}% ${sweep.label_a}`),
-      h('span', {}, `100% ${sweep.label_a}`)));
+// Surface 2: coordinated whole-recipe sensitivity preview.
+export function renderSensitivitySweepPanel(props) {
+  return sensitivityDashboard(props, { streamColor, viscosityMethodLabel, isSedimentAssay });
 }
+

@@ -8,7 +8,9 @@ import { h, setChildren, fmtNum, fmtDate, options, toast, debounce, parseNumber 
 import { confirmDialog } from './modals.js';
 import { wireDrop } from './drawer.js';
 import { postBus, onBus, hasOpenPeer } from './bus.js';
+import { sensitivitySheet } from './charybdis_sensitivity.js';
 import {
+  SEDIMENT_ASSAYS, isSedimentAssay, syntheticSource, sedimentInputDisplay, sedimentReadout, sedimentTargets, savedSedimentSummary, blendVerdict, viscosityMethodLabel,
   streamColor,
   summarizeEnvelopeLimits,
   evaluateAgainstEnvelope,
@@ -48,7 +50,9 @@ const hubState = {
   snapshotDate: '',
 };
 
-const chartState = { compA: 0, compB: 1, metric: 'visc50' };
+const chartState = { compA: 0, compB: 1 }; // pair used by Hit Target
+const sensitivitySelections = new WeakMap(); // scenario exploration is per open draft, not part of a saved recipe
+let evaluatedRecipe = null, evaluatedSeq = -1;
 const libFilter = { status: '', q: '', selected: new Set() };
 const studioUi = {
   lockTotalToTarget: true,
@@ -91,7 +95,7 @@ const optUi = {
 };
 
 const ZERO_TRACE_KEYS = new Set([
-  'sediment', 'ash', 'alsi', 'aluminium', 'silicon', 'vanadium', 'nickel',
+  'ash', 'alsi', 'aluminium', 'silicon', 'vanadium', 'nickel',
   'sodium', 'iron', 'calcium', 'zinc', 'phosphorus', 'potassium', 'copper',
   'organic_chlorides', 'chlorides', 'h2s', 'water', 'bsw',
 ]);
@@ -123,13 +127,144 @@ function normalizeTempReadingF(entry) {
   return Math.round(fVal * 10) / 10;
 }
 
+// Mirror blend_math's input qualification before either mixing or solving.
+// Temperature is a property of the sample, not the selected blending index.
+const viscosityTemp = /([-+]?\d+(?:\.\d+)?)\s*(?:°|deg(?:rees?)?\.?)?\s*(C(?:elsius)?|F(?:ahrenheit)?)\b/gi;
+const viscosityNumber = /^\s*([<>≤≥])?\s*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*$/;
+const d7152 = v => Math.log10(Math.log10(Math.max(v, .300001) + .7));
+const vbi = v => 14.534 * Math.log(Math.log(Math.max(v, .25) + .8)) + 10.975;
+const invD7152 = i => Math.max(.25, 10 ** (10 ** i) - .7);
+const viscosityBias = cfg => Math.max(-200, Math.min(200, Number(cfg.visc_bias_cst) || 0));
+function viscosityTemperature(s, issues) {
+  const temps = new Set();
+  for (const field of [s.reported_label, s.label, s.unit]) {
+    for (const [, n, scale] of String(field || '').matchAll(viscosityTemp)) {
+      temps.add(Number((/^f/i.test(scale) ? (Number(n) - 32) * 5 / 9 : Number(n)).toFixed(4)));
+    }
+  }
+  if (s.key !== 'visc') temps.add(Number(s.key.slice(4)));
+  const [t] = temps;
+  if (temps.size !== 1 || ![40, 50, 100].includes(t)) {
+    issues.push(`Viscosity at ${[...temps].sort((a,b) => a-b).map(n => `${n}°C`).join('/') || 'unstated temperature'} not used for 50°C prediction`);
+    return null;
+  }
+  const unit = String(s.unit || '').replace(viscosityTemp, '').toLowerCase().replace(/\bat\b|[\s@()^]/g, '').replaceAll('²', '2');
+  if (!['', 'cst', 'centistoke', 'centistokes', 'mm2/s', 'mm2/sec'].includes(unit)) {
+    issues.push(`Viscosity unit ${s.unit} is not kinematic cSt or mm²/s`);
+    return null;
+  }
+  return t;
+}
+
+export function viscositySource(c, cfg = {}) {
+  const issues = [], rows = new Map(), points = new Map();
+  for (const s of c.specs || []) {
+    if (!/^visc(?:\d+)?$/.test(s?.key)) continue;
+    const t = viscosityTemperature(s, issues);
+    if (t != null && (!rows.has(t) || s.key === `visc${t}`)) rows.set(t, s);
+  }
+  for (const [t, s] of rows) {
+    if (t !== 50 && rows.get(50)?._override && !s._override) continue;
+    const m = String(s.value ?? '').match(viscosityNumber), n = Number(m?.[2]?.replaceAll(',', ''));
+    if (!m || !Number.isFinite(n) || n <= 0) { issues.push(`Invalid kinematic viscosity at ${t}°C`); continue; }
+    const evidence = s._override ? 'assumption' : syntheticSource(c) && (!s.evidence || s.evidence === 'measured') ? 'predicted' : s.evidence || 'measured';
+    points.set(t, { t, n, s, op: m[1], evidence });
+  }
+  const result = (value_cst, evidence, method, samples, note = null, walther_slope = null) => ({
+    value_cst, evidence, method, source_temps_c: samples.map(v => v.t), source_values_cst: samples.map(v => v.n),
+    target_temp_c: 50, walther_slope, note,
+  });
+  const direct = points.get(50);
+  if (direct && !direct.op && direct.n > .2) {
+    const src = result(direct.n, direct.evidence, 'at_50c', [direct], direct.s.visc_note);
+    if (direct.evidence === 'predicted' || 'coverage_volume_pct' in direct.s) src.coverage_volume_pct = direct.s.coverage_volume_pct ?? null;
+    return src;
+  }
+  const samples = [points.get(40), points.get(100)].filter(v => v && !v.op && v.n > .3);
+  if (samples.length) {
+    const [a, b] = samples;
+    const setting = String(cfg.walther_slope ?? '').trim() ? Number(cfg.walther_slope) : NaN;
+    const slope = b ? (d7152(a.n) - d7152(b.n)) / Math.log10((b.t + 273.15) / (a.t + 273.15))
+      : Number.isFinite(setting) ? Math.min(8, Math.max(1, setting)) : 3.5;
+    const value = invD7152(d7152(a.n) - slope * Math.log10(323.15 / (a.t + 273.15)));
+    if (Number.isFinite(value)) return { ...result(Number(value.toFixed(2)), 'estimated', b ? 'walther_two_point' : 'walther_one_point', samples,
+      `Walther estimate from ${samples.map(v => `${v.n} cSt @ ${v.t}°C`).join(' and ')} (${b ? 'fitted' : 'assumed'} B=${Number(slope.toPrecision(5))})`, slope),
+      source_evidence: samples.map(v => v.evidence) };
+  }
+  if (direct?.op) {
+    const factor = /[<≤]/.test(direct.op) ? ({ half_limit: .5, zero: 0 }[cfg.censored_mode] ?? 1) : 1;
+    if (factor * direct.n > .2) return result(factor * direct.n, 'assumption', 'reported_bound', [direct],
+      `50°C reporting bound ${direct.s.value} cSt used as a planning assumption`);
+  }
+  for (const t of [40, 100]) if (points.get(t)?.op) issues.push(`Censored ${t}°C viscosity not used for Walther translation`);
+  return result(null, 'missing', 'unavailable', [], issues.join('; ') || 'No qualified viscosity reading');
+}
+
+function viscositySourceLabel(src) {
+  if (!src || src.value_cst == null) return src?.note || 'No qualified viscosity reading';
+  const samples = (src.source_temps_c || []).map((t, i) => `${src.source_values_cst?.[i] ?? '—'} cSt @ ${t}°C`).join(' and ');
+  return `${src.evidence} · ${src.note || samples}${src.source_evidence?.some(e => e !== 'measured') ? ` (inputs: ${src.source_evidence.join(', ')})` : ''}`;
+}
+
+// Match the backend mass weights for viscosity only; leave other planning
+// assumptions untouched. Density-only inputs derive rounded API before SG.
+function viscositySg(c) {
+  const rows = new Map((c.specs || []).filter(s => s?.key).map(s => [s.key, s]));
+  const override = ['api', 'sg', 'density'].some(k => rows.get(k)?._override);
+  const read = key => {
+    const row = rows.get(key);
+    if (override && !row?._override) return NaN;
+    const m = String(row?.value ?? '').match(viscosityNumber);
+    return m && !m[1] ? Number(m[2].replaceAll(',', '')) : NaN;
+  };
+  const sg = read('sg'), density = read('density');
+  let api = read('api');
+  if (sg > .6 && sg < 1.3) return sg;
+  if (api >= -5 && api <= 70) return Number((141.5 / (131.5 + api)).toFixed(5));
+  if ((density > 600 && density < 1300) || (density > .6 && density < 1.3)) {
+    const kg = Number((density < 2 ? density * 1000 : density).toFixed(1)), s = (kg - .378) / 999.016;
+    api = Number((141.5 / s - 131.5).toFixed(2));
+    return Number((api >= -14.9 && api <= 90 ? 141.5 / (131.5 + api) : s).toFixed(5));
+  }
+  return .955;
+}
+
+function viscosityAtVolumes(comps, sources, cfg, volumeAt) {
+  let total = 0, volume = 0, weights = 0, indices = 0, linear = 0, covered = 0;
+  let unknown = false;
+  for (const [i, c] of comps.entries()) {
+    const q = Number(volumeAt(c, i));
+    if (!(q > 0)) continue;
+    total += q;
+    const src = sources[i], v = src.value_cst;
+    if (!Number.isFinite(v)) continue;
+    const w = cfg.visc_basis === 'mass' ? q * Number(viscositySg(c).toFixed(5)) : q;
+    indices += w * (cfg.visc_basis === 'mass' ? d7152(v) : cfg.visc_basis === 'linear' ? v : vbi(v));
+    weights += w; volume += q; linear += q * v;
+    const pct = 'coverage_volume_pct' in src ? src.coverage_volume_pct : 100;
+    if (Number.isFinite(pct) && pct >= 0 && pct <= 100) covered += q * pct;
+    else unknown = true;
+  }
+  const mean = indices / weights;
+  const raw = cfg.visc_basis === 'mass' ? invD7152(mean) : cfg.visc_basis === 'linear' ? mean : Math.exp(Math.exp((mean - 10.975) / 14.534)) - .8;
+  return { visc50: weights ? Number(Math.max(.3, raw + viscosityBias(cfg)).toFixed(2)) : null,
+    visc50_linear: volume ? Number((linear / volume).toFixed(2)) : null, coverage_volume_pct: unknown ? null : total ? Math.min(100, covered / total) : 0 };
+}
+
 function extractQuickSpecMap(specs) {
   const byK = Object.fromEntries((specs || []).filter((s) => s?.key).map((s) => [s.key, s]));
   const out = {};
-  for (const k of ['api', 'visc50', 'sulfur', 'alsi']) {
+  for (const k of ['api', 'sulfur', 'alsi', 'sbn', 'in_num', 'p_value', 'spot_test']) {
     if (byK[k]?.value != null && String(byK[k].value).trim() !== '') {
       out[k] = String(byK[k].value).trim();
     }
+  }
+  const anilF = normalizeTempReadingF(byK.aniline);
+  if (anilF != null) out.aniline = String(anilF);
+  const source = viscositySource({ specs });
+  if (source.method === 'at_50c' || source.method === 'reported_bound') {
+    out.visc50 = source.method === 'at_50c' ? String(source.value_cst)
+      : String((specs || []).findLast(s => /^visc(?:\d+)?$/.test(s.key) && viscosityTemperature(s, []) === 50)?.value ?? '');
   }
   for (const tk of ['flash', 'pour']) {
     const fNum = normalizeTempReadingF(byK[tk]);
@@ -161,7 +296,8 @@ function isStreamCellEdited(comp, key, curStr) {
 function refreshStreamEditedFlag(comp) {
   ensureBaseSpecs(comp);
   const curMap = extractQuickSpecMap(comp.specs || []);
-  const edited = ['api', 'visc50', 'sulfur', 'flash', 'pour', 'alsi'].some((k) =>
+  const edited = (comp.specs || []).some((s) => isSedimentAssay(s.key) && (s._override || ['assumption', 'assumed'].includes(s.evidence))) ||
+    ['api', 'visc50', 'sulfur', 'flash', 'pour', 'alsi'].some((k) =>
     isStreamCellEdited(comp, k, curMap[k] ?? ''));
   comp._customSpecsEdited = edited;
   return edited;
@@ -195,6 +331,7 @@ function fmtCleanAimNum(v) {
 }
 
 function computeBufferedSpecBoundsJs(key, lim, headroomPct = 4) {
+  if (isSedimentAssay(key)) return {};
   const p = clampHeadroomPct(headroomPct);
   if (!lim || typeof lim !== 'object' || p <= 1e-9) return {};
   const lo = lim.min != null && lim.min !== '' && Number.isFinite(Number(lim.min)) ? Number(lim.min) : null;
@@ -255,6 +392,7 @@ function resolveEffectiveClientLimits(specProfile, customLimits) {
     const prof = (ctx?.profiles || []).find((pr) => pr.code === specProfile);
     const env = prof?.envelope;
     if (env) {
+      Object.assign(cl, sedimentTargets(cl, prof));
       if (!cl.sulfur && env.sulfur_max != null) cl.sulfur = { max: env.sulfur_max };
       if (!cl.visc50 && (env.visc50_min != null || env.visc50_max != null)) {
         cl.visc50 = {};
@@ -288,6 +426,7 @@ function computeHeadroomAimsJs(limitsObj, headroomPct = 4, specAims = {}) {
   }
   const merged = cloneObj(auto);
   for (const [k, eb] of Object.entries(specAims || {})) {
+    if (isSedimentAssay(k)) continue;
     if (!eb || typeof eb !== 'object') continue;
     const lo = eb.min != null && eb.min !== '' && Number.isFinite(Number(eb.min)) ? Number(eb.min) : null;
     const hi = eb.max != null && eb.max !== '' && Number.isFinite(Number(eb.max)) ? Number(eb.max) : null;
@@ -360,7 +499,7 @@ const TARGET_SPEC_PRESETS = {
       pour: { max: 86, scale: 'F' },
       alsi: { max: 60 },
       water: { max: 0.50 },
-      sediment: { max: 0.10 },
+      tsp: { max: 0.10 },
       ash: { max: 0.10 },
       vanadium: { max: 350 },
     },
@@ -511,6 +650,95 @@ function cloneObj(o) {
   return JSON.parse(JSON.stringify(o || {}));
 }
 
+const SOURCE_FIELDS = {
+  source_lot: 'Source lot', feedstock_origin: 'Feedstock origin', feedstock_family: 'Stated feedstock family',
+  source_ref: 'Source reference', source_evidence: 'Source evidence', source_forecast_id: 'Source forecast ID',
+  solvency_role: 'Solvency role',
+};
+const sourceFields = (row) => Object.fromEntries(Object.keys(SOURCE_FIELDS).filter((k) =>
+  row && Object.hasOwn(row, k)).map((k) => [k, row[k]]));
+function coaSourceFields(coa) {
+  const fields = sourceFields(coa);
+  if (coa?.predicted || String(coa?.lab || '').toUpperCase() === 'CHARYBDIS PREDICTED' ||
+      /^(Predicted blend quality from Charybdis|Predicted post-blend specs for )/.test(coa?.notes || '')) fields.source_evidence = 'predicted';
+  return fields;
+}
+
+// Keep raw recipe identity when the backend returns its enriched calculation rows.
+// In particular, its inferred feedstock_family is not a stated family. Existing
+// streams stay in request order; candidates come last. Labels need not be unique.
+export function restoreRecipeSources(calculated, original) {
+  const identity = (c, i) => JSON.stringify([c.source_kind || 'TANK', c.tank_id || null,
+    c.delivery_unit_id || null, c.source_blend_id || null, c.coa_id || null, c.label || `Stream ${i + 1}`]);
+  return calculated.map((c, i) => {
+    const raw = original[c.index ?? i];
+    const same = raw && identity(raw, i) === identity(c, i) && (raw.id == null || c.id == null || raw.id === c.id);
+    const { feedstock_family: inferred, ...values } = c;
+    return { ...(same ? raw : {}), ...values, modeled_feedstock_family: c.modeled_feedstock_family ?? inferred,
+      ...(same ? sourceFields(raw) : {}), specs: c.specs ?? (same ? raw.specs : null) ?? [] };
+  });
+}
+
+export function componentPayload(c) {
+  if (!syntheticSource(c)) return { ...c };
+  // Keep the type of derived source (a historical average is not a forecast).
+  // Historical synthetic readings without a tagged baseline carry no mass.
+  return { ...c, ...(c.source_evidence === 'historical_average' && c.predicted ? { predicted: false } : {}), specs: (c.specs || []).map((s) => {
+    if (!isSedimentAssay(s.key)) return s;
+    if (s._override || ['assumption', 'assumed'].includes(s.evidence)) return { ...s, _override: true, evidence: 'assumed', coverage_mass_pct: 0 };
+    return s.evidence !== 'baseline' ? { ...s, evidence: 'baseline', coverage_mass_pct: 0 } : s;
+  }) };
+}
+const draftPayload = () => ({ ...draft, components: draft.components.map(componentPayload) });
+
+// Entry is a recipe preference, not the unit of a source fact. Merely switching
+// views must never round-trip the displayed (rounded) number into the recipe.
+const entryOptions = [['BBL', 'bbl'], ['KB', 'kb'], ['MT', 'mt'], ['PCT', '%']];
+function preferredEntryUnit(recipe) {
+  if (entryOptions.some(([u]) => u === recipe.quantity_entry_unit)) return recipe.quantity_entry_unit;
+  const units = new Set((recipe.raw_components || recipe.components || []).map(c => c.input_unit || 'BBL'));
+  if (units.has('PCT')) return 'PCT';
+  return entryOptions.find(([u]) => units.size === 1 && units.has(u))?.[0] || 'BBL';
+}
+const percentBasis = () => Number(draft.target_total_bbl) > 0 ? Number(draft.target_total_bbl) : 50000;
+const railLot = c => c.source_kind === 'RAIL' || c.input_unit === 'CARS' || c.bbl_per_unit > 0;
+const quantityStateKey = () => JSON.stringify([draft.target_total_bbl, draft.quantity_entry_unit,
+  draft.components.map((c, i) => [recipeStreamKey(c, i), c.input_unit, c.input_qty, c.volume_bbl, c.bbl_per_unit])]);
+const evaluatedMassFactors = new WeakMap();
+function quantityFactor(c, unit) {
+  if (unit === 'PCT') return percentBasis() / 100;
+  if (unit === 'KB') return 1000;
+  if (unit === 'CARS') return Number(c.bbl_per_unit) || 550;
+  if (unit === 'MT') {
+    const cached = evaluatedMassFactors.get(c);
+    if (cached && cached.specs === JSON.stringify(c.specs)) return cached.factor;
+    const row = (c.specs || []).findLast(s => s.key === 'api');
+    const overridden = (c.specs || []).some(s => ['density', 'sg'].includes(s.key) && s._override);
+    const api = row && String(row.value ?? '').trim() && (!overridden || row._override) ? Number(row.value) : NaN;
+    return jsBblPerMt(Number.isFinite(api) && api >= -5 && api <= 70 ? api : Number((141.5 / viscositySg(c) - 131.5).toFixed(2)));
+  }
+  return 1;
+}
+function physicalBbl(c) {
+  return Math.max(0, c.input_qty == null ? Number(c.volume_bbl || 0) : c.input_qty * quantityFactor(c, c.input_unit));
+}
+function quantityText(c, unit) {
+  const qty = c.input_unit === unit && c.input_qty != null ? c.input_qty : physicalBbl(c) / quantityFactor(c, unit);
+  return String(Number(Number(qty).toFixed(8)));
+}
+function setQuantity(c, qty, unit) {
+  if (c.input_unit === 'CARS' && unit !== 'CARS') c.bbl_per_unit ||= 550;
+  c.input_qty = qty;
+  c.input_unit = unit;
+  c.volume_bbl = qty * quantityFactor(c, unit);
+}
+function parseEntry(text) {
+  const s = String(text).trim();
+  if (!/^(?:(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d*)?|\.\d+)$/.test(s)) return null;
+  const value = Number(s.replaceAll(',', ''));
+  return Number.isFinite(value) ? value : null;
+}
+
 function freshDraft(todayIso = '') {
   optUi.lastResult = null;
   optUi.undoStack = [];
@@ -541,7 +769,7 @@ function freshDraft(todayIso = '') {
 
 let draft = freshDraft();
 
-function savedBlendToDraft(b) {
+export function savedBlendToDraft(b) {
   return {
     id: b.id,
     blend_code: b.blend_code,
@@ -556,15 +784,21 @@ function savedBlendToDraft(b) {
     model_config: { ...DEFAULT_ASSUMPTIONS, ...(b.model_config || {}) },
     receiving_tank_id: b.receiving_tank_id || '',
     include_heel: !!b.include_heel,
-    target_total_bbl: b.target_total_bbl ?? 45000,
+    quantity_entry_unit: preferredEntryUnit(b),
+    target_total_bbl: b.target_total_bbl === undefined ? 45000 : b.target_total_bbl,
     _target_unit: 'BBL',
-    _target_qty: b.target_total_bbl ?? 45000,
+    _target_qty: b.target_total_bbl === undefined ? 45000 : b.target_total_bbl,
     sell_price_per_bbl: b.sell_price_per_bbl,
     movement_id: b.movement_id,
     move_code: b.move_code,
     notes: b.notes || '',
-    components: (b.raw_components || b.components || []).map((c) => {
+    components: (b.raw_components || b.components || []).map((c, i) => {
+      const provenance = sourceFields(c);
+      if (!b.raw_components && c.index != null && !Object.hasOwn(c, 'modeled_feedstock_family')) delete provenance.feedstock_family;
       const comp = {
+        id: c.id,
+        ...provenance,
+        ...(c.predicted ? { predicted: true } : {}),
         source_kind: c.source_kind,
         tank_id: c.tank_id,
         delivery_unit_id: c.delivery_unit_id,
@@ -572,15 +806,18 @@ function savedBlendToDraft(b) {
         coa_id: c.coa_id,
         label: c.label,
         volume_bbl: c.volume_bbl,
-        input_qty: c.input_qty ?? c.volume_bbl,
+        input_qty: c.input_qty ?? (c.input_unit && c.input_unit !== 'BBL' ? null : c.volume_bbl),
         input_unit: c.input_unit || 'BBL',
+        bbl_per_unit: c.bbl_per_unit ?? null,
         min_bbl: c.min_bbl,
         max_bbl: c.max_bbl,
         is_fixed: !!c.is_fixed,
         cost_per_bbl: c.cost_per_bbl,
-        specs: c.specs || [],
+        specs: cloneObj(c.specs || []),
         ...(c.source_kind === 'HEEL' ? { _heelBasis: 'custom' } : {}),
       };
+      const factor = b.components?.[i]?.bbl_per_mt;
+      if (factor > 0) evaluatedMassFactors.set(comp, { specs: JSON.stringify(comp.specs), factor });
       ensureBaseSpecs(comp);
       return comp;
     }),
@@ -610,8 +847,14 @@ function specsFingerprintDiffers(specsA, specsB) {
       if (!k) continue;
       const n = Number(s.value);
       const v = s.value != null && s.value !== '' && Number.isFinite(n) ? n.toFixed(4) : String(s.value ?? '').trim();
-      m[k] = `${v}|${String(s.qualifier || '').trim()}`;
+      if (isSedimentAssay(k)) {
+        (m[k] ??= []).push(JSON.stringify([v, s.unit, s.qualifier, s.status, s.evidence, s.coverage_mass_pct,
+          s.method, s.procedure, s.sample_id, s.coa_revision, s.source_document_id, s.replicate_id]));
+      } else {
+        m[k] = `${v}|${String(s.qualifier || '').trim()}`;
+      }
     }
+    for (const k of Object.keys(m).filter(isSedimentAssay)) m[k] = JSON.stringify(m[k].sort());
     return m;
   };
   const a = fp(specsA);
@@ -649,12 +892,16 @@ export function initCharybdis() {
       leftCol: h('div', { class: 'chy-col' }),
       rightCol: h('div', { class: 'chy-col' }),
       streamsPanel: h('div', { class: 'panel' }),
+      compatSlot: h('div', { class: 'chy-slot' }),
+      qualitySlot: h('div', { class: 'chy-slot' }),
       assumptionsPanel: h('div', { class: 'panel chy-assump-panel' }),
+      sensitivityRow: h('div', { class: 'chy-sensitivity-row' }),
       libWrap: h('div', { class: 'coa-view-stack hidden' }),
     };
     els.leftCol.append(els.streamsPanel, els.assumptionsPanel);
+    els.rightCol.append(els.qualitySlot, els.compatSlot);
     els.wbGrid.append(els.leftCol, els.rightCol);
-    els.wbWrap.append(els.configPanel, els.flowPanel, els.wbGrid);
+    els.wbWrap.append(els.configPanel, els.flowPanel, els.wbGrid, els.sensitivityRow);
     root().append(filePicker, els.modeBar, els.wbWrap, els.libWrap);
 
     try {
@@ -706,7 +953,7 @@ export function initCharybdis() {
       try {
         await fetchContext(draft.target_date, draft.movement_id);
       } catch { /* fallback to last ctx */ }
-      syncHeelComponent();
+      syncHeelComponent({ keepSpecsIfSaved: !!draft.id });
       fixStreamPairIndices();
       subMode = 'workbench';
       window.focus();
@@ -755,7 +1002,8 @@ function normalizeTankCoaToLastLab(tk) {
     c.api = effApi != null ? Math.round(effApi * 100) / 100 : null;
     c.sg = sgV != null ? Math.round(sgV * 10000) / 10000 : null;
     c.dens15 = effDens != null ? Math.round(effDens * 10) / 10 : null;
-    c.visc50 = numOf('visc50');
+    c.viscosity_source = viscositySource(c, draft.model_config);
+    c.visc50 = c.viscosity_source.value_cst;
     c.sulfur = numOf('sulfur');
     c.flash_f = normalizeTempReadingF(byK.flash);
     c.pour_f = normalizeTempReadingF(byK.pour);
@@ -818,7 +1066,7 @@ export async function showCharybdis() {
     if (!draft.components.length && !draft.id && ctx.tanks?.length >= 2) {
       seedStarterStreams();
     } else {
-      syncTankComponentsForDate();
+      syncTankComponentsForDate({ keepSpecsIfSaved: !!draft.id });
       fixStreamPairIndices();
     }
     renderStudioAll();
@@ -828,6 +1076,16 @@ export async function showCharybdis() {
   }
 }
 
+const editingQuantity = () => document.activeElement?.matches?.('.chy-qty-inp, .chy-car-count');
+let quietRefreshPending = false;
+function resumeQuietRefresh() {
+  if (quietRefreshPending) setTimeout(() => {
+    if (quietRefreshPending && !editingQuantity()) {
+      quietRefreshPending = false;
+      refreshContextQuietly();
+    }
+  }, 0);
+}
 async function refreshContextQuietly() {
   const popout = isCharybdisPopout();
   const dateRef = popout ? (draft.target_date || '') : (hubState.snapshotDate || '');
@@ -840,6 +1098,8 @@ async function refreshContextQuietly() {
     blendsList = libRes.blends || [];
     if (!popout) {
       renderHelmHub();
+    } else if (editingQuantity()) {
+      quietRefreshPending = true;
     } else {
       syncTankComponentsForDate({ keepSpecsIfSaved: !!draft.id });
       renderStudioTopBar();
@@ -848,6 +1108,7 @@ async function refreshContextQuietly() {
         renderStudioSetup();
         renderStudioStreams();
         renderFlowPanel();
+        runEvaluate();
       }
     }
   } catch { /* quiet */ }
@@ -869,8 +1130,7 @@ export function openOrRouteCharybdis(detail, switchTabFn) {
     applyFocusDetail(detail, false);
     return;
   }
-  switchTabFn?.('charybdis');
-  popoutCharybdis({ handoffDetail: detail });
+  if (!popoutCharybdis({ handoffDetail: detail })) switchTabFn?.('charybdis');
 }
 
 function popoutCharybdis({ handoffDraft = null, handoffDetail = null } = {}) {
@@ -953,18 +1213,9 @@ async function applyFocusDetail(detail = {}, isInitialLaunch = false) {
   await runEvaluate();
 }
 
-function routeToMainMovement(movementId) {
+function openAllocation(movementId) {
   if (!movementId) return;
-  if (isCharybdisPopout()) {
-    if (hasOpenPeer('main')) {
-      postBus('open-movement-main', { movementId }, CLIENT);
-      toast('Opened movement in Main HELM window');
-    } else {
-      window.open(`/#m${movementId}`, 'helm-main');
-    }
-    return;
-  }
-  document.dispatchEvent(new CustomEvent('open-movement', { detail: movementId }));
+  document.dispatchEvent(new CustomEvent('open-movement', { detail: { movementId, target: { key: 'tank' } } }));
 }
 
 function routeToMainAdjust(payload) {
@@ -1052,10 +1303,7 @@ function renderHelmHub() {
   const coaTanks = tanks.filter((t) => !!t.coa);
   const staleTanks = coaTanks.filter((t) => (t.coa?.freshness?.total_bbl ?? 0) > 0).length;
 
-  const evalBlendVerdicts = activeBlends.map((b) =>
-    lensObj?.code && b.spec_profile !== lensObj.code
-      ? evaluateAgainstEnvelope(b.headline, env)
-      : (b.evaluation?.status || evaluateAgainstEnvelope(b.headline, env)));
+  const evalBlendVerdicts = activeBlends.map((b) => blendVerdict(b, lensObj));
   const bOk = evalBlendVerdicts.filter((v) => v === 'ok').length;
   const bWarn = evalBlendVerdicts.filter((v) => v === 'warn' || v === 'slider').length;
   const bFail = evalBlendVerdicts.filter((v) => v === 'fail').length;
@@ -1119,18 +1367,20 @@ function renderHelmHub() {
       h('div', { class: 'chy-hkpi-val' },
         activeBlends.length
           ? `${bOk + bWarn}/${activeBlends.length} Blends Pass`
-          : `${tanksDirectOk}/${coaTanks.length} Tanks In-Spec`),
+          : `${tanksDirectOk}/${coaTanks.length} Tank Screens Without Breach`),
       renderMiniSegBar([
-        { label: `On-Spec: ${bOk}`, value: bOk || (activeBlends.length ? 0 : tanksDirectOk), color: '#16a34a' },
+        { label: `Inside shown bounds: ${bOk}`, value: bOk || (activeBlends.length ? 0 : tanksDirectOk), color: '#16a34a' },
         { label: `Guard Band: ${bWarn}`, value: bWarn, color: '#d97706' },
+        { label: 'Unverified / pending', value: evalBlendVerdicts.filter((v) => v === 'unverified' || v === 'pending').length, color: '#64748b' },
         { label: `Off-Spec: ${bFail}`, value: bFail || (activeBlends.length ? 0 : Math.max(0, coaTanks.length - tanksDirectOk)), color: '#dc2626' },
       ]),
-      h('div', { class: 'chy-hkpi-sub', title: summarizeEnvelopeLimits(env) }, summarizeEnvelopeLimits(env))),
+      h('div', { class: 'chy-hkpi-sub', title: summarizeEnvelopeLimits(env) }, summarizeEnvelopeLimits(env),
+        !activeBlends.length && Object.keys(sedimentTargets({}, lensObj)).length ? ' · sediment excluded from tank screen' : '')),
 
     h('div', { class: 'chy-hkpi' },
       h('div', { class: 'chy-hkpi-top' },
         h('span', {}, 'Post-Blend Lab Backcast'),
-        bcBlends.length ? h('span', { class: 'pill ok' }, `${bcBlends.length} lab-verified`) : h('span', { class: 'pill' }, 'Model QA')),
+        bcBlends.length ? h('span', { class: 'pill' }, `${bcBlends.length} linked labs`) : h('span', { class: 'pill' }, 'Model QA')),
       h('div', { class: 'chy-hkpi-val' },
         bcBlends.length ? `${bcBlends.length} Lab Backcast${bcBlends.length === 1 ? '' : 's'}` : '0 Linked Labs'),
       renderMiniSegBar([
@@ -1167,7 +1417,7 @@ function renderHelmHub() {
         }),
         h('div', { class: 'chy-qmap-legend' },
           h('span', {}, '● Shore Tanks (radius = pumpable bbl)'),
-          h('span', {}, '◆ Saved Blends (green pass · amber guard · red off-spec)'),
+          h('span', {}, '◆ Saved Blends (green pass · amber guard · red off-spec · grey pending)'),
           h('span', {}, 'Click any marker to launch in Charybdis ↗')))));
 
   // 4. Tracked Blends & Spec Cards Board
@@ -1221,7 +1471,7 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
     h('span', { class: 'small muted' }, `${filtered.length} blend${filtered.length === 1 ? '' : 's'}`));
 
   const cards = filtered.map((b) => {
-    const st = b.evaluation?.status || 'pending';
+    const st = blendVerdict(b);
     const checked = libFilter.selected.has(b.id);
     const econ = b.economics;
 
@@ -1259,14 +1509,14 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
         b.target_grade ? h('span', { class: `grade-tag grade-${b.target_grade}` }, b.target_grade) : null,
         h('span', { class: `platts-st ${st}` },
           b.spec_profile === 'CUSTOM'
-            ? ({ ok: 'ON TARGET', warn: 'NEAR CAP', slider: 'SLIDER', fail: 'OFF TARGET', pending: 'PENDING' }[st] || st)
-            : ({ ok: 'PASS', warn: 'GUARD', slider: 'SLIDER', fail: 'OFF-SPEC', pending: 'PENDING' }[st] || st)),
+            ? ({ ok: 'ON TARGET', warn: 'NEAR CAP', slider: 'SLIDER', fail: 'OFF TARGET', pending: 'PENDING', unverified: 'UNVERIFIED' }[st] || st)
+            : ({ ok: 'PASS', warn: 'GUARD', slider: 'SLIDER', fail: 'OFF-SPEC', pending: 'PENDING', unverified: 'UNVERIFIED' }[st] || st)),
         h('span', { class: 'small muted' },
           `${b.spec_profile === 'CUSTOM' ? summarizeCustomTargets(b) : (b.profile?.short_name || b.spec_profile)} · ${b.status === 'template' ? '100% Basis' : `${fmtNum(b.total_bbl)} bbl`}${b.receiving_tank_id ? ` → Tank ${b.receiving_tank_id}` : ''} · ${fmtDate(b.target_date, true)}${econ?.avg_cost_per_bbl != null ? ` · $${econ.avg_cost_per_bbl.toFixed(2)}/bbl` : ''}`),
         b.move_code
           ? h('button', {
               class: 'linkbtn small',
-              onclick: () => routeToMainMovement(b.movement_id),
+              onclick: () => openAllocation(b.movement_id),
             }, `${b.move_code} →`)
           : null,
         h('div', { class: 'spacer' }),
@@ -1346,6 +1596,7 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
 
       renderRecipeStack(b.components, b.total_bbl, { isTemplate: b.status === 'template' }),
       renderKeyBulletStrip(b, lensEnv),
+      savedSedimentSummary(b).map((text) => h('div', { class: 'small muted' }, text)),
 
       b.has_drift
         ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
@@ -1425,6 +1676,7 @@ function seedStarterStreams(preferredTank = null) {
 
 function makeTankComponent(tk, vol) {
   const comp = {
+    ...coaSourceFields(tk.coa),
     source_kind: 'TANK',
     tank_id: tk.id,
     coa_id: tk.coa?.id || null,
@@ -1462,25 +1714,27 @@ function syncHeelComponent({ preserveCustom = true, keepSpecsIfSaved = false } =
   if (sameTank && preserveCustom) {
     if (basis === 'crit_heel') heelVol = critBbl;
     else if (basis === 'min_circ') heelVol = circBbl;
-    else if (basis === 'custom') heelVol = Math.max(0, Math.round(prev.volume_bbl ?? projBbl));
+    else if (basis === 'custom') heelVol = physicalBbl(prev);
   }
 
-  const keepSp = sameTank && (keepSpecsIfSaved || prev._customSpecsEdited) && prev.specs?.length;
+  const keepSp = sameTank && (keepSpecsIfSaved || prev._customSpecsEdited);
   const baseSourceSpecs = cloneObj(tk.coa?.specs || []);
   const heelObj = {
     source_kind: 'HEEL',
     tank_id: tk.id,
+    ...(sameTank ? { id: prev.id } : {}),
+    ...(sameTank && (keepSp || (tk.coa?.id ?? null) === (prev.coa_id ?? null)) ? sourceFields(prev) : coaSourceFields(tk.coa)),
     coa_id: keepSp ? prev.coa_id : (tk.coa?.id || null),
     label: sameTank && prev.label ? prev.label : `Tank ${tk.id} Heel`,
     volume_bbl: heelVol,
-    input_qty: sameTank && prev.input_unit && prev.input_unit !== 'BBL' && basis === 'custom' ? prev.input_qty : heelVol,
+    input_qty: sameTank && prev.input_unit && basis === 'custom' ? prev.input_qty : heelVol,
     input_unit: sameTank && prev.input_unit && basis === 'custom' ? prev.input_unit : 'BBL',
     min_bbl: sameTank && prev.min_bbl != null ? prev.min_bbl : critBbl,
     max_bbl: Math.max(heelVol, projBbl, Math.round(tk.gross_safe_fill || 0)),
     is_fixed: sameTank ? !!prev.is_fixed : true,
     cost_per_bbl: sameTank ? prev.cost_per_bbl : null,
-    specs: keepSp ? prev.specs : baseSourceSpecs,
-    _baseSpecs: sameTank && prev._baseSpecs ? prev._baseSpecs : extractQuickSpecMap(baseSourceSpecs),
+    specs: keepSp ? prev.specs || [] : baseSourceSpecs,
+    _baseSpecs: keepSp && prev._baseSpecs ? prev._baseSpecs : extractQuickSpecMap(keepSp ? prev.specs : baseSourceSpecs),
     _heelBasis: sameTank && preserveCustom ? basis : 'projected',
     _customSpecsEdited: sameTank ? !!prev._customSpecsEdited : false,
   };
@@ -1496,14 +1750,37 @@ function syncTankComponentsForDate({ keepSpecsIfSaved = false } = {}) {
     const tk = tanksMap.get(c.tank_id);
     if (!tk) continue;
     c.max_bbl = tankDrainCap(tk);
-    if (!keepSpecsIfSaved && !c._customSpecsEdited && tk.coa?.specs?.length) {
-      c.coa_id = tk.coa.id || null;
-      c.specs = cloneObj(tk.coa.specs);
+    if (!keepSpecsIfSaved && !c._customSpecsEdited && (tk.coa || c.coa_id != null)) {
+      replaceTankCoa(c, tk.coa);
       c._baseSpecs = extractQuickSpecMap(c.specs);
     } else {
       ensureBaseSpecs(c);
     }
   }
+}
+
+function replaceTankCoa(comp, coa, previousId = comp.coa_id) {
+  if ((previousId ?? null) !== (coa?.id ?? null)) {
+    for (const k of Object.keys(SOURCE_FIELDS)) delete comp[k];
+    delete comp.predicted;
+    Object.assign(comp, coaSourceFields(coa));
+  }
+  comp.coa_id = coa?.id ?? null;
+  comp.specs = cloneObj(coa?.specs || []);
+}
+
+function editStreamSpecs(c) {
+  const previousId = c.coa_id;
+  openEditStreamSpecsModal(c, { ctx, onSpecsUpdated: () => {
+    const tk = ctx?.tanks?.find((t) => t.id === c.tank_id);
+    if (previousId !== c.coa_id && tk?.coa?.id === c.coa_id) {
+      replaceTankCoa(c, tk.coa, previousId);
+      c._baseSpecs = extractQuickSpecMap(c.specs);
+    }
+    renderStudioStreams();
+    renderStudioAssumptions();
+    runEvaluate();
+  } });
 }
 
 function addTankStream(tk) {
@@ -1519,6 +1796,7 @@ function addTankStream(tk) {
 function appendStream(comp) {
   ensureBaseSpecs(comp);
   draft.components.push(comp);
+  if (draft.components.length > 1) rebalanceStreamsForTarget(draft.components.length - 1);
   fixStreamPairIndices();
   renderStudioSetup();
   renderStudioStreams();
@@ -1539,11 +1817,21 @@ function getEffectiveSlackIdx(excludeIdx = -1) {
   return flexIndices[flexIndices.length - 1];
 }
 
-function rebalanceStreamsForTarget(changedIdx) {
+function refreshQuantityControls(i) {
+  const c = draft.components[i];
+  const card = els?.streamsPanel?.querySelector(`.chy-stream-card[data-idx="${i}"]`);
+  if (!card || !c) return;
+  for (const [selector, unit] of [['.chy-qty-inp', draft.quantity_entry_unit], ['.chy-car-count', 'CARS']]) {
+    const field = card.querySelector(selector);
+    if (field && field !== document.activeElement) field.value = quantityText(c, unit);
+  }
+  const slider = card.querySelector('.chy-vol-slider');
+  if (slider) slider.value = String(physicalBbl(c));
+}
+
+function rebalanceStreamsForTarget(changedIdx, original = null) {
   const tgt = Number(draft.target_total_bbl);
   if (!studioUi.lockTotalToTarget || !Number.isFinite(tgt) || tgt <= 0 || draft.components.length < 2) return;
-  const cChanged = draft.components[changedIdx];
-  if (!cChanged || cChanged.source_kind === 'HEEL') return;
 
   const flex = draft.components
     .map((c, i) => ({ c, i }))
@@ -1556,48 +1844,43 @@ function rebalanceStreamsForTarget(changedIdx) {
     ...flex.filter((x) => x.i !== primarySlack),
   ];
 
-  let curSum = draft.components.reduce((s, oc) => s + (Number(oc.volume_bbl) || 0), 0);
-  let delta = Math.round(tgt - curSum);
-  if (Math.abs(delta) < 1) return;
+  // Recompute partners from the start of this edit, so transient keystrokes
+  // (e.g. "1" on the way to "12.75") cannot permanently displace another row.
+  if (original) for (const { c } of ordered) {
+    const start = original.get(c);
+    if (start) Object.assign(c, start);
+  }
+  let delta = tgt - draft.components.reduce((s, c) => s + physicalBbl(c), 0);
 
   for (const { c, i } of ordered) {
-    if (Math.abs(delta) < 1) break;
-    const curV = Math.max(0, Math.round(Number(c.volume_bbl) || 0));
-    const capV = c.max_bbl != null && draft.blend_mode !== 'what_if' ? Math.max(0, Math.round(c.max_bbl)) : Infinity;
-    const nextV = Math.max(0, Math.min(capV, curV + delta));
-    const applied = nextV - curV;
-    if (applied !== 0) {
-      c.volume_bbl = nextV;
-      c.input_qty = nextV;
-      c.input_unit = 'BBL';
-      delta -= applied;
-      const partnerCard = els?.streamsPanel?.querySelector(`.chy-stream-card[data-idx="${i}"]`);
-      if (partnerCard) {
-        const qEl = partnerCard.querySelector('.chy-qty-inp');
-        const uEl = partnerCard.querySelector('.chy-unit-sel');
-        const sEl = partnerCard.querySelector('.chy-vol-slider');
-        if (qEl) qEl.value = String(nextV);
-        if (uEl) uEl.value = 'BBL';
-        if (sEl) sEl.value = String(Math.min(Number(sEl.max) || nextV, nextV));
-      }
+    if (Math.abs(delta) > 1e-8) {
+      const curV = physicalBbl(c);
+      const cap = c.max_bbl != null && draft.blend_mode !== 'what_if' ? Math.max(0, c.max_bbl) : Infinity;
+      const floor = Math.min(cap, Math.max(0, c.min_bbl || 0));
+      const v = Math.max(floor, Math.min(cap, curV + delta));
+      if (v !== curV) setQuantity(c, v, 'BBL');
+      delta -= v - curV;
     }
+    refreshQuantityControls(i);
   }
 }
 
-function solveTwoClientExact(idxA, idxB, key, targetVal) {
-  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(draft.model_config || {}) };
-  const comps = draft.components;
-  const n = comps.length;
-  const curVols = comps.map((c) => Math.max(0, Number(c.volume_bbl) || 0));
+function viscositySolveBbl(c) {
+  if (c.input_qty != null && (c.input_unit || 'BBL').toUpperCase() !== 'BBL') {
+    throw new Error('This viscosity solve needs server unit conversion; no local ratio applied.');
+  }
+  return Math.max(0, Number(c.input_qty ?? c.volume_bbl) || 0);
+}
+
+export function solveTwoClientExact(idxA, idxB, key, targetVal, recipe = draft) {
+  if (isSedimentAssay(key)) throw new Error('Sediment cannot be solved from a planning baseline.');
+  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(recipe.model_config || {}) };
+  const comps = recipe.components;
+  const curVols = comps.map(c => key === 'visc50' ? viscositySolveBbl(c) : Math.max(0, Number(c.volume_bbl) || 0));
   const fixedIndices = comps.map((_, i) => i).filter((i) => i !== idxA && i !== idxB);
   const fixedVol = fixedIndices.reduce((s, i) => s + curVols[i], 0);
-  const tgtTot = draft.target_total_bbl && draft.target_total_bbl > fixedVol
-    ? Number(draft.target_total_bbl)
-    : curVols.reduce((a, b) => a + b, 0) || 45000;
-  const pool = Math.max(1, tgtTot - fixedVol);
-
-  const vbi = (v) => 14.534 * Math.log(Math.log(Math.max(v, 0.25) + 0.8)) + 10.975;
-  const d7152 = (v) => Math.log10(Math.log10(Math.max(v, 0.21) + 0.7));
+  const tgtTot = recipe.target_total_bbl > fixedVol ? Number(recipe.target_total_bbl) : curVols.reduce((a,b) => a+b, 0);
+  const pool = key === 'visc50' ? (tgtTot > fixedVol + 1e-6 ? tgtTot - fixedVol : 40000) : Math.max(1, (tgtTot || 45000) - fixedVol);
   const flashIdx = (f, m, cx) => {
     const x = m === 'custom' && cx ? cx : (m === 'texaco' ? -0.07 : -0.06);
     return Math.pow(Math.max(f + 460, 480) / 600, 1 / x);
@@ -1615,11 +1898,11 @@ function solveTwoClientExact(idxA, idxB, key, targetVal) {
     const sg = ec.sg || (141.5 / (131.5 + api));
     const dens = ec.dens15 || jsDens15FromSg(sg);
     if (key === 'visc50') {
-      const v = parseNumber(byK.visc50?.value) ?? ec.visc50;
-      if (!Number.isFinite(v)) return null;
-      const effT = Math.max(0.3, targetVal - Number(cfg.visc_bias_cst || 0));
+      const source = viscositySource(c, cfg), v = source.value_cst;
+      if (!Number.isFinite(v) || ('coverage_volume_pct' in source && !(source.coverage_volume_pct >= 99.999999))) return null;
+      const effT = Math.max(0.3, targetVal - viscosityBias(cfg));
       if (cfg.visc_basis === 'linear') return v - effT;
-      if (cfg.visc_basis === 'mass') return sg * (d7152(v) - d7152(effT));
+      if (cfg.visc_basis === 'mass') return viscositySg(c) * (d7152(v) - d7152(effT));
       return vbi(v) - vbi(effT);
     }
     if (key === 'api') {
@@ -1657,6 +1940,7 @@ function solveTwoClientExact(idxA, idxB, key, targetVal) {
   let fixedTerm = 0;
   for (const fi of fixedIndices) {
     const cf = getStreamVal(fi);
+    if (key === 'visc50' && cf == null && curVols[fi] > 0) throw new Error('Active fixed stream lacks a fully represented temperature-qualified viscosity.');
     if (cf != null) fixedTerm += cf * curVols[fi];
   }
   const vaExact = (-fixedTerm - cb * pool) / (ca - cb);
@@ -1672,6 +1956,10 @@ function solveTwoClientExact(idxA, idxB, key, targetVal) {
 }
 
 async function solveForTargetSpec(key, targetVal, labelStr) {
+  if (isSedimentAssay(key)) {
+    toast('Sediment requires a matching lab assay of the blend.', { kind: 'warn' });
+    return;
+  }
   if (draft.components.length < 2) {
     toast('Add at least 2 streams to solve for a target spec', { kind: 'warn' });
     return;
@@ -1693,17 +1981,20 @@ async function solveForTargetSpec(key, targetVal, labelStr) {
 
   try {
     let sol = null;
+    const recipe = draft, quantities = quantityStateKey();
     try {
-      const apiSol = await post('/charybdis/calc/solve-two', {
-        components: draft.components,
+      const apiSol = await post('/charybdis/calc/solve-ratio', {
+        components: draft.components.map(componentPayload),
         comp_a_idx: idxA,
         comp_b_idx: idxB,
         target_key: key,
         target_value: targetVal,
-        total_bbl: draft.target_total_bbl,
+        target_total_bbl: draft.target_total_bbl,
         model_config: draft.model_config,
       });
-      if (evalRes?.model_config?.walther_slope !== undefined) {
+      const viscReady = key !== 'visc50' || (apiSol?.evaluation_result?.components?.every(c => c.viscosity_source) &&
+        apiSol.evaluation_result.predicted_specs?.some(s => s.key === 'visc50' && s.coverage_volume_pct >= 99.999999));
+      if (viscReady && (apiSol?.solved || apiSol?.clamped) && Number.isFinite(apiSol.vol_a_bbl) && Number.isFinite(apiSol.vol_b_bbl)) {
         sol = {
           clamped: apiSol.clamped,
           vol_a_bbl: Math.round(apiSol.vol_a_bbl),
@@ -1711,18 +2002,15 @@ async function solveForTargetSpec(key, targetVal, labelStr) {
           pct_a: Math.round((apiSol.fraction_a || 0) * 1000) / 10,
         };
       }
-    } catch { /* fall through to exact client solver */ }
+    } catch (e) { if (key === 'visc50' && e.status === 422) throw e; }
 
+    if (recipe !== draft || quantities !== quantityStateKey() || editingQuantity()) return;
     if (!sol) {
       sol = solveTwoClientExact(idxA, idxB, key, targetVal);
     }
 
-    draft.components[idxA].volume_bbl = sol.vol_a_bbl;
-    draft.components[idxA].input_qty = sol.vol_a_bbl;
-    draft.components[idxA].input_unit = 'BBL';
-    draft.components[idxB].volume_bbl = sol.vol_b_bbl;
-    draft.components[idxB].input_qty = sol.vol_b_bbl;
-    draft.components[idxB].input_unit = 'BBL';
+    setQuantity(draft.components[idxA], sol.vol_a_bbl, 'BBL');
+    setQuantity(draft.components[idxB], sol.vol_b_bbl, 'BBL');
 
     renderStudioSetup();
     renderStudioStreams();
@@ -1744,7 +2032,7 @@ function scaleStreamsToTarget() {
   if (!Number.isFinite(tgt) || tgt <= 0 || !draft.components.length) return;
   const fixedVol = draft.components
     .filter((c) => c.source_kind === 'HEEL' || c.is_fixed)
-    .reduce((s, c) => s + (Number(c.volume_bbl) || 0), 0);
+    .reduce((s, c) => s + physicalBbl(c), 0);
   const need = Math.max(0, tgt - fixedVol);
   const flex = draft.components.filter((c) => c.source_kind !== 'HEEL' && !c.is_fixed);
   if (!flex.length) {
@@ -1755,12 +2043,10 @@ function scaleStreamsToTarget() {
   let assigned = 0;
   flex.forEach((c, idx) => {
     const rawShare = curFlex > 0 ? (need * (Number(c.volume_bbl) || 0)) / curFlex : need / flex.length;
-    const desired = idx === flex.length - 1 ? Math.max(0, need - assigned) : Math.round(rawShare);
+    const desired = idx === flex.length - 1 ? Math.max(0, need - assigned) : rawShare;
     const capped = c.max_bbl != null && draft.blend_mode !== 'what_if' ? Math.min(c.max_bbl, desired) : desired;
-    c.volume_bbl = Math.max(0, Math.round(capped));
-    c.input_qty = c.volume_bbl;
-    c.input_unit = 'BBL';
-    assigned += c.volume_bbl;
+    if (Math.abs(physicalBbl(c) - capped) > 1e-8) setQuantity(c, Math.max(0, capped), 'BBL');
+    assigned += physicalBbl(c);
   });
   renderStudioSetup();
   renderStudioStreams();
@@ -1970,12 +2256,14 @@ function solveJsLinearProgram(c, aUb, bUb, aEq, bEq, bounds) {
 }
 
 function extractClientPropsForOpt(comp, cfg) {
+  const source = viscositySource(comp, cfg);
   const specs = comp.specs || [];
   const byK = {};
   for (const s of specs) {
     if (s?.key && (byK[s.key] == null || s._override)) byK[s.key] = s;
   }
   const readNum = (k) => {
+    if (k === 'visc50') return source.value_cst;
     const ent = byK[k];
     if (!ent || ent.value == null || String(ent.value).trim() === '') return null;
     const raw = String(ent.value).trim();
@@ -2008,6 +2296,8 @@ function extractClientPropsForOpt(comp, cfg) {
     sg,
     dens15: dens,
     visc50: readNum('visc50'),
+    viscosity_source: source,
+    viscSg: viscositySg(comp),
     flash_f: normalizeTempReadingF(byK.flash),
     pour_f: normalizeTempReadingF(byK.pour),
     alsi,
@@ -2019,8 +2309,6 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
   const n = props.length;
   const softSet = new Set(softSpecs || []);
   const effMissing = ['normalize', 'zero_trace', 'assume_limit'].includes(missingPolicy) ? missingPolicy : cfg.missing_spec_mode;
-  const vbi = (v) => 14.534 * Math.log(Math.log(Math.max(v, 0.25) + 0.8)) + 10.975;
-  const d7152 = (v) => Math.log10(Math.log10(Math.max(v, 0.21) + 0.7));
   const flashIdx = (f, m, cx) => {
     const x = m === 'custom' && cx ? cx : (m === 'texaco' ? -0.07 : -0.06);
     return Math.pow(Math.max(f + 460, 480) / 600, 1 / x);
@@ -2054,7 +2342,6 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
     alsi: 'Al + Si (cat fines)',
     water: 'Water',
     bsw: 'BS&W',
-    sediment: 'TSP / Sediment',
     carbon: 'Carbon residue (MCR)',
     ash: 'Ash',
     vanadium: 'Vanadium',
@@ -2080,6 +2367,7 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
   const rows = [];
   const emitMap = (limMap, isAim) => {
     for (const [k, b] of Object.entries(limMap || {})) {
+      if (isSedimentAssay(k)) continue;
       if (!b || typeof b !== 'object') continue;
       for (const bdir of ['min', 'max']) {
         if (b[bdir] == null || b[bdir] === '') continue;
@@ -2103,15 +2391,15 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
         } else if (k === 'density') {
           coeffs = props.map((p) => (bdir === 'max' ? p.dens15 - rawLim : rawLim - p.dens15));
         } else if (k === 'visc50') {
-          const eff = Math.max(0.3, rawLim - Number(cfg.visc_bias_cst || 0));
+          const eff = Math.max(0.3, rawLim - viscosityBias(cfg));
           if (cfg.visc_basis === 'linear') {
             coeffs = props.map((p) => (p.visc50 != null ? (bdir === 'max' ? p.visc50 - eff : eff - p.visc50) : null));
             wts = props.map((p) => (p.visc50 != null ? 1 : 0));
           } else if (cfg.visc_basis === 'mass') {
             const iL = d7152(eff);
             dIdx = Math.abs(d7152(eff + 1) - d7152(Math.max(0.3, eff - 1))) / 2;
-            coeffs = props.map((p) => (p.visc50 != null ? p.sg * (bdir === 'max' ? d7152(p.visc50) - iL : iL - d7152(p.visc50)) : null));
-            wts = props.map((p) => (p.visc50 != null ? p.sg : 0));
+            coeffs = props.map((p) => (p.visc50 != null ? p.viscSg * (bdir === 'max' ? d7152(p.visc50) - iL : iL - d7152(p.visc50)) : null));
+            wts = props.map((p) => (p.visc50 != null ? p.viscSg : 0));
           } else {
             const iL = vbi(eff);
             dIdx = Math.abs(vbi(eff + 1) - vbi(Math.max(0.3, eff - 1))) / 2;
@@ -2183,7 +2471,7 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
   return rows;
 }
 
-function solveClientOptimize(payload) {
+export function solveClientOptimize(payload) {
   const cfg = { ...DEFAULT_ASSUMPTIONS, ...(payload.model_config || {}) };
   const tanksMap = new Map((ctx?.tanks || []).map((t) => [t.id, t]));
   const recvTank = payload.receiving_tank_id ? tanksMap.get(payload.receiving_tank_id) : null;
@@ -2207,6 +2495,7 @@ function solveClientOptimize(payload) {
       const cap = payload.blend_mode === 'what_if' ? null : tankDrainCap(tk);
       if (cap != null && cap <= 1) continue;
       rawComps.push({
+        ...coaSourceFields(tk.coa),
         source_kind: 'TANK',
         tank_id: tid,
         coa_id: tk.coa.id || null,
@@ -2228,7 +2517,9 @@ function solveClientOptimize(payload) {
     const n = rawComps.length;
     if (!n) throw new Error('Add at least one stream (or enable Shore Tank Pool) before optimizing');
     const props = rawComps.map((c) => extractClientPropsForOpt(c, cfg));
-    const curVols = rawComps.map((c) => (c._is_candidate ? 0 : Math.max(0, Number(c.volume_bbl) || 0)));
+    const effLimits = resolveEffectiveClientLimits(p.spec_profile, p.custom_limits);
+    const viscTarget = effLimits.visc50 || p.spec_aims?.visc50 || (objName === 'min_giveaway' && p.giveaway_spec === 'visc50');
+    const curVols = rawComps.map((c) => (c._is_candidate ? 0 : viscTarget ? viscositySolveBbl(c) : Math.max(0, Number(c.volume_bbl) || 0)));
     const curSum = curVols.reduce((a, b) => a + b, 0);
     const tankCap = recvTank?.gross_safe_fill && p.blend_mode !== 'what_if' ? Number(recvTank.gross_safe_fill) : null;
     const vmode = p.volume_mode || (p.target_total_bbl > 0 ? 'exact' : 'free');
@@ -2259,7 +2550,6 @@ function solveClientOptimize(payload) {
       return [loV, hiV];
     });
     const pHeadroom = clampHeadroomPct(p.headroom_pct);
-    const effLimits = resolveEffectiveClientLimits(p.spec_profile, p.custom_limits);
     const effAims = computeHeadroomAimsJs(effLimits, pHeadroom, p.spec_aims);
     const cons = buildClientConstraintsForOpt(props, effLimits, cfg, {
       specAims: effAims,
@@ -2303,10 +2593,18 @@ function solveClientOptimize(payload) {
       cVec.fill(1);
     } else if (objName === 'min_giveaway') {
       const gk = p.giveaway_spec || 'sulfur';
+      if (isSedimentAssay(gk)) throw new Error('Sediment giveaway cannot be optimized from component results.');
       const gr = cons.find((sc) => sc.prop_key === gk && !sc.is_aim) || (gk === 'api' ? cons.find((sc) => sc.prop_key === 'density' && !sc.is_aim) : null);
       if (gr) {
         const mx = Math.max(1e-9, gr.tol_unit * gr.d_idx_d_unit, ...gr.coeffs.map(Math.abs));
         for (let i = 0; i < n; i++) cVec[i] = -gr.coeffs[i] / mx;
+      } else if (gk === 'visc50') {
+        const vs = props.map(p => p.visc50).filter(Number.isFinite);
+        if (!vs.length) throw new Error('Viscosity giveaway needs a temperature-qualified component reading.');
+        props.forEach((s, i) => {
+          if (cfg.visc_basis === 'mass') cVec[i] = s.viscSg * (d7152(Math.max(...vs)) - d7152(s.visc50 ?? Math.min(...vs)));
+          else if (s.visc50 != null) cVec[i] = cfg.visc_basis === 'linear' ? -s.visc50 : -vbi(s.visc50);
+        });
       }
     }
 
@@ -2604,7 +2902,7 @@ function solveClientOptimize(payload) {
       else if (u === 'KB') mc.input_qty = Math.round((v / 1000) * 1000) / 1000;
       else if (u === 'MT') mc.input_qty = Math.round((v / jsBblPerMt(props[i].api)) * 100) / 100;
       else if (u === 'PCT') mc.input_qty = Math.round(((100 * v) / totS) * 100) / 100;
-      else { mc.input_unit = 'BBL'; mc.input_qty = Math.round(v); }
+      else { mc.input_unit = 'BBL'; mc.input_qty = v; }
       if (orig._is_candidate && orig.tank_id) addedTanks.push(orig.tank_id);
       outComps.push(mc);
     });
@@ -2659,8 +2957,12 @@ function solveClientOptimize(payload) {
     const activeNonHeelFinal = solVols.filter((v, i) => rawComps[i].source_kind !== 'HEEL' && v > 1e-2).length;
     const hsfoInLsfoBbl = Math.round(solVols.reduce((s, v, i) => (targetGrade === 'LSFO' && streamGrades[i] === 'HSFO' && rawComps[i].source_kind !== 'HEEL' && v > 1e-2 ? s + v : s), 0));
     const lsfoInHsfoBbl = Math.round(solVols.reduce((s, v, i) => (targetGrade === 'HSFO' && streamGrades[i] === 'LSFO' && rawComps[i].source_kind !== 'HEEL' && v > 1e-2 ? s + v : s), 0));
+    const labTargets = Object.keys({ ...sedimentTargets(effLimits), ...sedimentTargets(p.spec_aims) });
+    if (viscTarget && !(viscosityAtVolumes(rawComps, props.map(x => x.viscosity_source), cfg, (_, i) => solVols[i]).coverage_volume_pct >= 99.999999)) labTargets.push('visc50');
     return {
-      status: relaxed ? 'relaxed' : 'optimal',
+      status: relaxed ? 'relaxed' : labTargets.length ? 'unverified' : 'optimal',
+      solver_status: relaxed ? 'relaxed' : 'optimal',
+      unverified_specs: labTargets,
       objective: objName,
       volume_mode: vmode,
       headroom_pct: pHeadroom,
@@ -2684,25 +2986,25 @@ function solveClientOptimize(payload) {
 
   const main = runSingle(payload.objective || 'min_change');
   const alternatives = [];
-  const sigOf = (list) => Object.fromEntries(list.filter((c) => c.volume_bbl > 1).map((c, i) => [`${c.source_kind}:${c.tank_id || c.label || i}`, c.volume_bbl]));
+  const sigOf = (list) => Object.fromEntries(list.flatMap((c, i) => c.volume_bbl > 1 ? [[recipeStreamKey(c, i), c.volume_bbl]] : []));
   const seen = [sigOf(main.components)];
   const sisters = [
     ['Closest to Current', 'min_change', {}],
     ['Lowest Cost', 'min_cost', {}],
     ['Max Sulfur (Min Giveaway)', 'min_giveaway', { giveaway_spec: 'sulfur' }],
-    ['Max On-Spec Volume', 'max_volume', { volume_mode: 'free', target_total_bbl: null }],
+    ['Max Modeled Volume', 'max_volume', { volume_mode: 'free', target_total_bbl: null }],
   ];
   for (const [lbl, sObj, ov] of sisters) {
     if (sObj === main.objective || alternatives.length >= 3) continue;
     try {
       const alt = runSingle(sObj, ov);
-      if (alt.status !== 'optimal') continue;
+      if (alt.solver_status !== 'optimal') continue;
       const aSig = sigOf(alt.components);
       const keys = new Set([...Object.keys(aSig), ...seen.flatMap(Object.keys)]);
       const distinct = seen.every((ps) => [...keys].some((k) => Math.abs((aSig[k] || 0) - (ps[k] || 0)) >= 150));
       if (!distinct) continue;
       seen.push(aSig);
-      alternatives.push({ label: lbl, objective: sObj, volume_mode: alt.volume_mode, total_bbl: alt.total_bbl, components: alt.components, added_tanks: alt.added_tanks, binding_specs: alt.binding_specs, bottlenecks: alt.bottlenecks });
+      alternatives.push({ label: lbl, status: alt.status, unverified_specs: alt.unverified_specs, objective: sObj, volume_mode: alt.volume_mode, total_bbl: alt.total_bbl, components: alt.components, added_tanks: alt.added_tanks, binding_specs: alt.binding_specs, bottlenecks: alt.bottlenecks });
     } catch { /* ignore infeasible sister */ }
   }
   return { ...main, alternatives };
@@ -2734,16 +3036,21 @@ function countActiveOptRules() {
   return n;
 }
 
+function recipeStreamKey(c, index) {
+  return JSON.stringify([c.source_kind, c.id ?? null, c.tank_id ?? null, c.delivery_unit_id ?? null, c.source_blend_id ?? null,
+    c.source_lot ?? null, c.source_ref ?? null, c.source_forecast_id ?? null, c.coa_id ?? null, c.id || c.tank_id ? null : index]);
+}
+
 function computeRecipeDeltas(beforeComps, afterComps) {
   const beforeMap = new Map();
   beforeComps.forEach((c, idx) => {
-    const k = `${c.source_kind}:${c.tank_id || c.label || idx}`;
+    const k = recipeStreamKey(c, idx);
     beforeMap.set(k, { label: c.label || c.tank_id || `Stream ${idx + 1}`, bbl: Number(c.volume_bbl || 0) });
   });
   const deltas = [];
   const seenKeys = new Set();
   afterComps.forEach((c, idx) => {
-    const k = `${c.source_kind}:${c.tank_id || c.label || idx}`;
+    const k = recipeStreamKey(c, idx);
     seenKeys.add(k);
     const prev = beforeMap.get(k);
     const afterBbl = Math.round(Number(c.volume_bbl || 0));
@@ -2762,24 +3069,26 @@ function computeRecipeDeltas(beforeComps, afterComps) {
 }
 
 async function applySolvedComponentsToDraft(solvedComps, { snapshotLabel = 'Optimize', newVolumeMode = optUi.volumeMode } = {}) {
-  const beforeSnap = cloneObj(draft.components);
-  const beforeTarget = draft.target_total_bbl;
-  optUi.undoStack.push({
-    label: snapshotLabel,
-    components: beforeSnap,
-    target_total_bbl: beforeTarget,
-  });
-  if (optUi.undoStack.length > 12) optUi.undoStack.shift();
+  const beforeSnap = rememberRecipe(snapshotLabel);
 
   draft.components = cloneObj(solvedComps).map((c) => {
     if (c.source_kind === 'HEEL' && !c.is_fixed) c._heelBasis = 'custom';
     ensureBaseSpecs(c);
     return c;
   });
-  const solvedTot = Math.round(draft.components.reduce((s, c) => s + (Number(c.volume_bbl) || 0), 0));
+  const solvedTot = draft.components.reduce((s, c) => s + (Number(c.volume_bbl) || 0), 0);
   if (newVolumeMode !== 'exact' && draft.target_total_bbl && solvedTot > 0) {
     draft.target_total_bbl = solvedTot;
+    draft._target_unit = 'BBL';
+    draft._target_qty = solvedTot;
   }
+  draft.components.forEach((c, i) => {
+    const old = beforeSnap[i];
+    if (old && recipeStreamKey(old, i) === recipeStreamKey(c, i) && Math.abs(physicalBbl(old) - c.volume_bbl) < .005) {
+      c.input_unit = old.input_unit;
+      c.input_qty = old.input_qty;
+    }
+  });
   fixStreamPairIndices();
   renderStudioSetup();
   renderStudioStreams();
@@ -2788,11 +3097,21 @@ async function applySolvedComponentsToDraft(solvedComps, { snapshotLabel = 'Opti
   return computeRecipeDeltas(beforeSnap, draft.components);
 }
 
+function rememberRecipe(label) {
+  const components = cloneObj(draft.components);
+  optUi.undoStack.push({ label, components, target_total_bbl: draft.target_total_bbl,
+    target_qty: draft._target_qty, target_unit: draft._target_unit });
+  if (optUi.undoStack.length > 12) optUi.undoStack.shift();
+  return components;
+}
+
 async function undoLastOptimize() {
   const snap = optUi.undoStack.pop();
   if (!snap) return;
   draft.components = snap.components;
   draft.target_total_bbl = snap.target_total_bbl;
+  draft._target_qty = snap.target_qty;
+  draft._target_unit = snap.target_unit;
   if (!optUi.undoStack.length) optUi.lastResult = null;
   fixStreamPairIndices();
   renderStudioSetup();
@@ -2807,14 +3126,17 @@ async function runOptimize() {
     toast('Add streams or enable "Shop Candidate Shore Tanks" in ⚙ Rules first', { kind: 'warn' });
     return;
   }
-  const hasTargets = Object.values(draft.custom_limits || {}).some((b) => b && (b.min != null || b.max != null)) || (draft.spec_profile && draft.spec_profile !== 'CUSTOM');
+  const limits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
+  const labTargets = Object.keys({ ...sedimentTargets(limits, evalRes?.profile, evalRes?.evaluation), ...sedimentTargets(optUi.specAims) });
+  const hasTargets = Object.entries(limits).some(([k, b]) => !isSedimentAssay(k) && b && (b.min != null || b.max != null)) || (draft.spec_profile && draft.spec_profile !== 'CUSTOM');
   if (!hasTargets && !['min_cost', 'max_margin', 'max_volume', 'min_volume', 'stream_priority', 'custom_weights'].includes(optUi.objective)) {
-    toast('Enter at least one Target Blend Spec above (or choose an economic / volume objective)', { kind: 'warn' });
+    toast('Enter a modeled target or choose an economic / volume objective. Sediment limits require a lab test.', { kind: 'warn' });
     return;
   }
 
   optUi.busy = true;
   renderStudioStreams();
+  const recipe = draft, quantities = quantityStateKey();
 
   const payload = {
     blend_mode: draft.blend_mode,
@@ -2824,7 +3146,13 @@ async function runOptimize() {
     spec_profile: draft.spec_profile || 'CUSTOM',
     custom_limits: draft.custom_limits || {},
     model_config: draft.model_config || DEFAULT_ASSUMPTIONS,
-    components: draft.components,
+    // The LP's target can be free/ranged (and different for each alternative).
+    // Resolve on the *recipe's* basis before branching into solves.
+    components: draft.components.map(c => {
+      const bbl = physicalBbl(c);
+      const unit = railLot(c) && c.source_kind !== 'RAIL' ? 'CARS' : 'BBL';
+      return { ...componentPayload(c), volume_bbl: bbl, input_unit: unit, input_qty: bbl / quantityFactor(c, unit) };
+    }),
     objective: optUi.objective,
     volume_mode: optUi.volumeMode,
     target_total_bbl: optUi.volumeMode === 'exact' ? draft.target_total_bbl : null,
@@ -2859,28 +3187,26 @@ async function runOptimize() {
     let apiRes = null;
     try {
       const r = await post('/charybdis/calc/optimize', payload);
-      if (r?.engine_version === 2) apiRes = r;
+      if (r?.engine_version === 2 && (!labTargets.length || r.evaluation_result?.sediment_evidence)) apiRes = r;
     } catch (apiErr) {
       // If server returned a 422 validation error from v2 engine, surface it directly
-      if (apiErr?.message && /Pinned|short of|exceeds|Target Volume/i.test(apiErr.message)) {
+      if (apiErr?.message && /Pinned|short of|exceeds|Target Volume|sediment/i.test(apiErr.message)) {
         throw apiErr;
       }
     }
 
+    if (recipe !== draft || quantities !== quantityStateKey() || editingQuantity()) {
+      optUi.busy = false;
+      if (editingQuantity()) quietRefreshPending = true;
+      else renderStudioStreams();
+      toast('Recipe changed while optimizing; the new entries were kept.', { kind: 'info' });
+      return;
+    }
     let solvedComps;
     let resMeta;
     if (apiRes) {
-      solvedComps = apiRes.evaluation_result?.components || draft.components;
-      // Preserve client-side _baseSpecs / _customSpecsEdited on existing streams
-      const prevByKey = new Map(draft.components.map((c, i) => [`${c.source_kind}:${c.tank_id || c.label || i}`, c]));
-      solvedComps = solvedComps.map((sc, i) => {
-        const prev = prevByKey.get(`${sc.source_kind}:${sc.tank_id || sc.label || i}`);
-        return {
-          ...(prev || {}),
-          ...sc,
-          specs: sc.specs || prev?.specs || [],
-        };
-      });
+      solvedComps = apiRes.evaluation_result?.components
+        ? restoreRecipeSources(apiRes.evaluation_result.components, payload.components) : payload.components;
       resMeta = apiRes;
     } else {
       const localRes = solveClientOptimize(payload);
@@ -2898,7 +3224,7 @@ async function runOptimize() {
     const covWarns = [];
     const covObj = evalRes?.coverage || {};
     for (const [k, b] of Object.entries(draft.custom_limits || {})) {
-      if (b && (b.min != null || b.max != null) && covObj[k] != null && covObj[k] < 99.5) {
+      if (!isSedimentAssay(k) && b && (b.min != null || b.max != null) && covObj[k] != null && covObj[k] < 99.5) {
         covWarns.push(`${k.toUpperCase()} (${Math.round(covObj[k])}% vol reported)`);
       }
     }
@@ -2922,20 +3248,29 @@ async function runOptimize() {
       missing_cost_streams: resMeta.missing_cost_streams || [],
       added_tanks: resMeta.added_tanks || [],
       coverage_warnings: covWarns,
+      labTargets: [...new Set([...labTargets, ...(resMeta.unverified_specs || [])])],
       alternatives: resMeta.alternatives || [],
     };
-    renderStudioStreams();
+    if (editingQuantity()) quietRefreshPending = true;
+    else renderStudioStreams();
 
     if (resMeta.status === 'relaxed') {
       toast('Target specs conflict with current stream locks/caps — applied closest achievable recipe', { kind: 'warn' });
     } else {
-      toast(`Optimized blend (${fmtNum(evalRes?.total_bbl || 0)} bbl)`);
+      toast(`Optimized modeled targets (${fmtNum(evalRes?.total_bbl || 0)} bbl)${optimizerVerification(optUi.lastResult).qualifier}`);
     }
   } catch (err) {
     optUi.busy = false;
-    renderStudioStreams();
+    if (editingQuantity()) quietRefreshPending = true;
+    else renderStudioStreams();
     toast(err.message || 'Optimization failed', { kind: 'warn' });
   }
+}
+
+export function optimizerVerification(res, fallback = []) {
+  const keys = [...new Set([...(res?.unverified_specs || []), ...(res?.labTargets || []), ...fallback])].filter(isSedimentAssay);
+  const unverified = res?.status === 'unverified' || keys.length > 0;
+  return { keys, unverified, qualifier: unverified ? ' · sediment unverified' : '' };
 }
 
 function renderOptimizerBlock() {
@@ -2949,7 +3284,7 @@ function renderOptimizerBlock() {
     ['min_cost', 'Minimize Cost ($)'],
     ['max_margin', 'Maximize Profit ($)'],
     ['stream_priority', 'Conserve / Burn Stream…'],
-    ['max_volume', 'Max On-Spec Volume'],
+    ['max_volume', 'Max Modeled Volume'],
     ['min_volume', 'Min Blend-Off Volume'],
     ['min_giveaway', 'Minimize Spec Giveaway…'],
     ['custom_weights', 'Custom Stream Weights…'],
@@ -3194,7 +3529,7 @@ function renderOptimizerBlock() {
             h('input', {
               type: 'checkbox',
               checked: !!optUi.wholeRailcars,
-              onchange: (e) => { optUi.wholeRailcars = e.target.checked; },
+              onchange: (e) => { optUi.wholeRailcars = e.target.checked; scheduleEvaluate(); },
             }),
             'Discrete whole railcars (re-solves continuous tanks around integer cars)'),
           h('div', { class: 'chy-opt-rules-hdr', style: { marginTop: '8px' } }, 'Operational Guards & Economic Sliders'),
@@ -3305,6 +3640,10 @@ function renderOptimizerBlock() {
           targetedKeys.length
             ? h('div', { class: 'chy-opt-aims-list' },
                 targetedKeys.map(([k, lim]) => {
+                  if (isSedimentAssay(k)) {
+                    return h('div', { class: 'chy-opt-aim-row' },
+                      h('b', {}, SEDIMENT_ASSAYS[k]), ` ${formatTargetBound(k, lim, 'wt%')} · lab verification only (not optimized)`);
+                  }
                   const isSoft = optUi.softSpecs.includes(k);
                   const aim = optUi.specAims[k] || {};
                   const autoBuf = computeBufferedSpecBoundsJs(k, lim, optUi.headroomPct);
@@ -3399,21 +3738,24 @@ function renderOptimizerBlock() {
 
   // Result, Bottlenecks, Undo & Sister Strategy Alternatives Banner
   const lr = optUi.lastResult;
+  const verification = optimizerVerification(lr);
   const lrExplicitMissed = (lr?.soft_missed || []).filter((sm) => !String(sm).startsWith('Buffer flexed:'));
   const lrBufFlexed = lr?.buffer_flexed?.length
     ? lr.buffer_flexed
     : (lr?.soft_missed || []).filter((sm) => String(sm).startsWith('Buffer flexed:')).map((sm) => String(sm).replace(/^Buffer flexed:\s*/, ''));
   const resultBanner = lr
-    ? h('div', { class: `chy-opt-banner ${lr.status === 'relaxed' ? 'is-warn' : 'is-ok'}` },
+    ? h('div', { class: `chy-opt-banner ${lr.status === 'relaxed' || verification.unverified ? 'is-warn' : 'is-ok'}` },
         h('div', { class: 'chy-opt-ban-top' },
-          h('span', { class: `pill ${lr.status === 'relaxed' ? 'warn' : 'ok'}` },
-            lr.status === 'relaxed' ? '⚠ Closest Achievable' : '✓ Optimal Recipe'),
+          h('span', { class: `pill ${lr.status === 'relaxed' || verification.unverified ? 'warn' : 'ok'}` },
+            lr.status === 'relaxed' ? 'Closest Achievable' : (verification.unverified ? 'Modeled targets optimized · sediment unverified' : '✓ Optimal Recipe')),
+          verification.unverified ? h('span', { class: 'chy-cov-badge' },
+            `Not optimized · ${verification.keys.map((k) => SEDIMENT_ASSAYS[k]).join(', ') || 'Sediment'} requires a matching blend lab test`) : null,
           lr.headroom_pct != null
             ? h('span', {
                 class: `chy-buf-badge ${lr.headroom_pct > 0 ? 'active' : 'zero'}`,
                 title: lr.headroom_pct > 0
-                  ? `Solved with ${lr.headroom_pct}% transfer & lab tolerance buffer inside hard spec limits`
-                  : 'Solved with 0% tolerance buffer (up to hard spec limits)',
+                  ? `Solved with ${lr.headroom_pct}% buffer on modeled limits only`
+                  : 'Solved with 0% tolerance buffer on modeled limits only',
               }, lr.headroom_pct > 0 ? `${lr.headroom_pct}% buffer active` : '0% buffer')
             : null,
           lr.streams_consolidated > 0
@@ -3425,7 +3767,7 @@ function renderOptimizerBlock() {
           lr.hsfo_in_lsfo_bbl > 10
             ? h('span', {
                 class: 'chy-buf-badge active',
-                title: `Upgraded ${fmtNum(Math.round(lr.hsfo_in_lsfo_bbl))} bbl of HSFO into this LSFO blend within spec limits`,
+                title: `Used ${fmtNum(Math.round(lr.hsfo_in_lsfo_bbl))} bbl of HSFO in this LSFO recipe`,
               }, `HSFO→LSFO: ${fmtNum(Math.round(lr.hsfo_in_lsfo_bbl))} bbl`)
             : null,
           lr.lsfo_in_hsfo_bbl > 10
@@ -3439,7 +3781,7 @@ function renderOptimizerBlock() {
               ? lr.message
               : (lr.deltas?.length
                   ? lr.deltas.map((d) => `${d.isNew ? '+ ' : ''}${d.label}: ${d.diff >= 0 ? '+' : ''}${fmtNum(d.diff)} bbl`).join(' · ')
-                  : 'Current recipe is already optimal for these targets & bounds.')),
+                  : 'Current recipe is already optimal for the modeled targets & bounds.')),
           h('div', { class: 'spacer' }),
           optUi.undoStack.length
             ? h('button', {
@@ -3479,31 +3821,41 @@ function renderOptimizerBlock() {
         lr.alternatives?.length
           ? h('div', { class: 'chy-opt-alts-row' },
               h('span', { class: 'small muted' }, 'Compare strategies:'),
-              ...lr.alternatives.map((alt) => {
+              ...lr.alternatives.filter((alt) => !/\b(tsp|tsa|tse|sediment)\b/i.test(alt.label)).map((alt) => {
+                const label = alt.objective === 'max_volume' ? 'Max Modeled Volume' : alt.label;
+                const altCheck = optimizerVerification({ ...alt, status: alt.status ?? lr.status }, verification.keys);
+                const qualifier = altCheck.qualifier;
+                const assayInfo = altCheck.keys.map((key) => {
+                  const { value, basis } = sedimentReadout(alt, key);
+                  return `${SEDIMENT_ASSAYS[key]}: ${value == null ? 'no reported baseline' : `${value} wt% baseline`} · ${basis}`;
+                }).join('\n');
                 const hlS = alt.headline?.sulfur != null ? ` · ${Number(alt.headline.sulfur).toFixed(2)}%S` : '';
                 const costS = alt.cost_per_bbl != null ? ` · $${Number(alt.cost_per_bbl).toFixed(2)}/bbl` : '';
                 return h('button', {
                   type: 'button',
                   class: 'chy-opt-alt-chip',
-                  title: `Switch to "${alt.label}" recipe (${fmtNum(alt.total_bbl)} bbl${costS}${hlS})`,
+                  title: `Switch to "${label}" recipe (${fmtNum(alt.total_bbl)} bbl${costS}${hlS})${qualifier}${assayInfo ? `\n${assayInfo}` : ''}`,
                   onclick: async () => {
                     const deltas = await applySolvedComponentsToDraft(alt.components, {
-                      snapshotLabel: alt.label,
+                      snapshotLabel: label,
                       newVolumeMode: alt.volume_mode || optUi.volumeMode,
                     });
                     optUi.lastResult = {
                       ...lr,
-                      status: 'optimal',
+                      status: alt.status || (altCheck.unverified ? 'unverified' : 'optimal'),
+                      labTargets: altCheck.keys,
                       objective: alt.objective,
+                      coverage_warnings: Object.entries(evalRes?.coverage || {}).filter(([k, v]) =>
+                        !isSedimentAssay(k) && draft.custom_limits?.[k] && v < 99.5).map(([k, v]) => `${k.toUpperCase()} (${v}% vol reported)`),
                       deltas,
                       bottlenecks: alt.bottlenecks || [],
                       added_tanks: alt.added_tanks || [],
                       alternatives: lr.alternatives.filter((a) => a !== alt),
                     };
                     renderStudioStreams();
-                    toast(`Applied "${alt.label}" strategy`);
+                    toast(`Applied "${label}" strategy${qualifier}`);
                   },
-                }, `⇄ ${alt.label} (${fmtNum(Math.round((alt.total_bbl || 0) / 100) / 10, 1)}kb${costS || hlS})`);
+                }, `⇄ ${label} (${fmtNum(Math.round((alt.total_bbl || 0) / 100) / 10, 1)}kb${costS || hlS})${qualifier}`);
               }))
           : null)
     : null;
@@ -3662,7 +4014,7 @@ async function handleSpotCoaFile(file) {
 }
 
 function applyClientAssumptionsFallback(res) {
-  // Full-parity client fallback if the running local API process has not restarted yet
+  // Support older local API versions without upgrading unqualified sediment data into evidence.
   if (!res || !res.headline || res.coverage !== undefined) return res;
   const cfg = { ...DEFAULT_ASSUMPTIONS, ...(draft.model_config || {}) };
   const hl = res.headline;
@@ -3671,23 +4023,22 @@ function applyClientAssumptionsFallback(res) {
   const totMass = activeComps.reduce((s, c) => s + (c.volume_bbl || 0) * (c.sg || 0.955), 0);
   hl.gross_bbl = Math.round(grossVol * 100) / 100;
 
-  // ASTM D7152 (+0.7) vs Linear vs Refutas
-  if (cfg.visc_basis === 'linear' && hl.visc50_linear != null) {
-    hl.visc50 = hl.visc50_linear;
-  } else if (cfg.visc_basis === 'mass') {
-    const vPts = activeComps.filter((c) => c.visc50 != null && c.visc50 > 0.2);
-    if (vPts.length) {
-      const mw = vPts.reduce((s, c) => s + c.volume_bbl * (c.sg || 0.955), 0) || 1;
-      const wIdx = vPts.reduce((s, c) => s + c.volume_bbl * (c.sg || 0.955) * Math.log10(Math.log10(c.visc50 + 0.7)), 0) / mw;
-      hl.visc50 = Math.round((Math.pow(10, Math.pow(10, wIdx)) - 0.7) * 100) / 100;
-    }
+  const comps = (res.components || []).map((c, i) => ({ ...draft.components[i], ...c,
+    specs: c.specs || draft.components[i]?.specs || [] }));
+  const sources = comps.map(c => viscositySource(c, cfg));
+  const viscosityAt = volumeAt => viscosityAtVolumes(comps, sources, cfg, volumeAt);
+  const { coverage_volume_pct: viscCov, ...viscosity } = viscosityAt(c => c.volume_bbl);
+  Object.assign(hl, viscosity);
+  for (const p of res.sweep?.points || []) {
+    Object.assign(p, viscosityAt((c, i) => i === res.sweep.comp_a_idx ? p.vol_a_bbl
+      : i === res.sweep.comp_b_idx ? p.vol_b_bbl : c.volume_bbl));
   }
+  res.model_config = cfg;
 
   // Zero-trace clean cutter dilution + coverage map
   const cov = { api: 100, sg: 100, density: 100 };
   if (grossVol > 0) {
-    const viscCov = activeComps.filter((c) => c.visc50 != null).reduce((s, c) => s + c.volume_bbl, 0);
-    if (viscCov > 0) cov.visc50 = Math.round((100 * viscCov / grossVol) * 10) / 10;
+    cov.visc50 = viscCov;
     const flashCov = activeComps.filter((c) => c.flash_f != null).reduce((s, c) => s + c.volume_bbl, 0);
     if (flashCov > 0) cov.flash = Math.round((100 * flashCov / grossVol) * 10) / 10;
     const pourCov = activeComps.filter((c) => c.pour_f != null).reduce((s, c) => s + c.volume_bbl, 0);
@@ -3695,7 +4046,7 @@ function applyClientAssumptionsFallback(res) {
     const sCov = activeComps.filter((c) => c.sulfur != null).reduce((s, c) => s + c.volume_bbl, 0);
     if (sCov > 0) cov.sulfur = Math.round((100 * sCov / grossVol) * 10) / 10;
 
-    for (const k of ['alsi', 'sediment', 'ash', 'vanadium', 'sodium', 'water']) {
+    for (const k of ['alsi', 'ash', 'vanadium', 'sodium', 'water']) {
       let repVol = 0;
       let repMassSum = 0;
       let weightedSum = 0;
@@ -3752,9 +4103,6 @@ function applyClientAssumptionsFallback(res) {
   }
 
   // Calibration Biases
-  if (cfg.visc_bias_cst && hl.visc50 != null) {
-    hl.visc50 = Math.round(Math.max(0.3, hl.visc50 + Number(cfg.visc_bias_cst)) * 100) / 100;
-  }
   if (cfg.sulfur_bias_wt && hl.sulfur != null) {
     hl.sulfur = Math.round(Math.max(0, hl.sulfur + Number(cfg.sulfur_bias_wt)) * 1000) / 1000;
   }
@@ -3804,40 +4152,113 @@ function applyClientAssumptionsFallback(res) {
   return res;
 }
 
-async function runEvaluate() {
+const evaluatedInputs = new WeakMap();
+const sedimentInputKey = (c) => JSON.stringify([c.source_kind, c.source_evidence, c.predicted, c.source_blend_id,
+  c.source_forecast_id, c.delivery_unit_id, c.coa_id, (c.specs || []).filter((s) => isSedimentAssay(s.key))]);
+function inputAssayChips(c) {
+  const cached = evaluatedInputs.get(c);
+  const input = cached?.key === sedimentInputKey(c) ? { ...c, specs: cached.specs } : c;
+  return (input.specs || []).filter((s) => isSedimentAssay(s.key)).map((s) => {
+    const { value, derived, evidence, coverage } = sedimentInputDisplay(input, s);
+    const details = [s.reported_label, s.method, s.procedure, s.sample_id, s.coa_revision].filter(Boolean).join(' · ');
+    return h('span', { class: 'chy-mini-spec', title: details || SEDIMENT_ASSAYS[s.key] },
+      `${SEDIMENT_ASSAYS[s.key]}: ${value || 'Not reported'} ${s.unit || ''} · ${evidence}${derived ? ` · ${fmtNum(coverage, 3)}% input mass covered` : ''}`);
+  });
+}
+
+let pendingMassTarget = false;
+function sensitivitySelection() {
+  if (!sensitivitySelections.has(draft)) {
+    sensitivitySelections.set(draft, { mode: 'rest', a: null, b: null, pct: null });
+  }
+  const sel = sensitivitySelections.get(draft);
+  // Follow the selected material across insertions/removals, not its old row number.
+  for (const k of ['a', 'b']) {
+    const c = sel[k];
+    if (c && (!draft.components.includes(c) || c.is_fixed || c.source_kind === 'HEEL' ||
+        (optUi.wholeRailcars && (c.source_kind === 'RAIL' || c.input_unit === 'CARS')) ||
+        Number(c.lot_bbl) > 0 || (c.max_bbl != null && c.max_bbl !== '' && Number(c.max_bbl) === Number(c.min_bbl || 0)))) {
+      sel[k] = null;
+      sel.pct = null;
+    }
+  }
+  return sel;
+}
+
+function evaluationPayload() {
+  const sel = sensitivitySelection();
+  return {
+    ...draftPayload(),
+    include_similar: true,
+    exclude_blend_id: draft.id || null,
+    forbid_h2s_scavenger: optUi.forbidH2sScavenger,
+    delivery_temp_f: optUi.deliveryTempF,
+    econ_sliders: cleanEconSlidersJs(optUi.econSliders),
+    whole_railcars: optUi.wholeRailcars,
+    sensitivity: { mode: sel.mode, comp_a_idx: sel.a ? draft.components.indexOf(sel.a) : null,
+      comp_b_idx: sel.mode === 'pair' && sel.b ? draft.components.indexOf(sel.b) : null,
+      preview_pct: sel.pct },
+  };
+}
+
+async function runEvaluate({ syncMassTarget = true } = {}) {
   if (!isCharybdisPopout()) return;
   const seq = ++evalSeq;
+  const recipe = draft;
+  const sources = draft.components.map((c) => [c, sedimentInputKey(c)]);
   try {
-    const res = await post('/charybdis/calc/evaluate', {
-      ...draft,
-      forbid_h2s_scavenger: optUi.forbidH2sScavenger,
-      delivery_temp_f: optUi.deliveryTempF,
-      econ_sliders: cleanEconSlidersJs(optUi.econSliders),
-      sweep: draft.components.length >= 2
-        ? { comp_a_idx: chartState.compA, comp_b_idx: chartState.compB }
-        : null,
-    });
-    if (seq !== evalSeq) return;
+    const res = await post('/charybdis/calc/evaluate', evaluationPayload());
+    if (seq !== evalSeq || recipe !== draft) return;
     evalRes = applyClientAssumptionsFallback(res);
+    evaluatedRecipe = recipe;
+    evaluatedSeq = seq;
+    // The server can invalidate edited/inflated forecast coverage. Display its
+    // checked readings, but never overwrite the editable recipe or a later edit.
+    evalRes.components?.forEach((c, i) => {
+      if (sources[i] && Array.isArray(c.specs)) evaluatedInputs.set(sources[i][0], { key: sources[i][1], specs: c.specs });
+      if (sources[i] && c.bbl_per_mt > 0) {
+        const row = sources[i][0];
+        evaluatedMassFactors.set(row, { specs: JSON.stringify(row.specs), factor: c.bbl_per_mt });
+        row.volume_bbl = physicalBbl(row);
+        refreshQuantityControls(i);
+      }
+    });
     // Keep MT-denominated target volume dynamically synced with live blended API
-    if (draft._target_unit === 'MT' && draft._target_qty > 0 && evalRes.headline?.api != null) {
+    if (syncMassTarget && draft._target_unit === 'MT' && draft._target_qty > 0 && evalRes.headline?.api != null) {
       const nextTgt = Math.round(draft._target_qty * jsBblPerMt(evalRes.headline.api));
-      if (Math.abs(nextTgt - (draft.target_total_bbl || 0)) > 5) {
+      if (Math.abs(nextTgt - (draft.target_total_bbl || 0)) > 5 && editingQuantity()) {
+        pendingMassTarget = true;
+      } else if (Math.abs(nextTgt - (draft.target_total_bbl || 0)) > 5) {
         draft.target_total_bbl = nextTgt;
         const eqEl = els?.configPanel?.querySelector('[data-role="mt-equiv"]');
         if (eqEl) eqEl.textContent = `≈ ${fmtNum(nextTgt)} bbl @ ${evalRes.headline.api.toFixed(1)}°`;
+        rebalanceStreamsForTarget(-1);
+        renderStudioStreams();
+        return runEvaluate({ syncMassTarget: false });
       }
     }
     updateInlineStreamShares(evalRes);
     updateLiveAllocBadge(evalRes.total_bbl);
     renderFlowPanel();
     renderStudioRight();
+    return evalRes;
   } catch (err) {
-    if (seq === evalSeq) toast(err.message, { kind: 'error' });
+    if (seq === evalSeq && recipe === draft) {
+      evalRes = null;
+      renderFlowPanel();
+      if (els?.qualitySlot) setChildren(els.qualitySlot, h('div', { class: 'panel empty' }, 'Current recipe could not be evaluated.'));
+      if (els?.compatSlot) setChildren(els.compatSlot);
+      if (els?.sensitivityRow) setChildren(els.sensitivityRow);
+      toast(err.message, { kind: 'error' });
+    }
   }
 }
 
-const scheduleEvaluate = debounce(() => runEvaluate(), 90);
+const debouncedEvaluate = debounce(() => runEvaluate(), 90);
+function scheduleEvaluate() {
+  ++evalSeq; // An older request may return before the debounce timer fires.
+  debouncedEvaluate();
+}
 
 function formatAllocSummary(totBbl) {
   const cur = Math.round(totBbl || 0);
@@ -3883,6 +4304,8 @@ function updateInlineStreamShares(res) {
     if (!card) return;
     const bblEl = card.querySelector('[data-role="bbl"]');
     const pctEl = card.querySelector('[data-role="pct"]');
+    const inputsEl = card.querySelector('[data-role="sediment-inputs"]');
+    if (inputsEl && draft.components[idx]) setChildren(inputsEl, inputAssayChips(draft.components[idx]));
     if (bblEl) bblEl.textContent = `${fmtNum(c.volume_bbl)} bbl`;
     if (pctEl) {
       const tgtShare = tgt ? `${((100 * (c.volume_bbl || 0)) / tgt).toFixed(1)}% tgt · ` : '';
@@ -3900,14 +4323,12 @@ async function saveCurrentBlend(targetStatus = null) {
     toast('Add at least one stream before saving', { kind: 'warn' });
     return;
   }
-  const payload = { ...draft };
+  const payload = draftPayload();
+  const recipe = draft, quantities = quantityStateKey();
   if (targetStatus === 'template') {
     payload.status = 'template';
-    const tot = evalRes?.total_bbl || draft.components.reduce((s, c) => s + (c.volume_bbl || 0), 0) || 1;
-    payload.components = draft.components.map((c, idx) => {
-      const pct = evalRes?.components?.[idx]?.vol_pct ?? (100 * (c.volume_bbl || 0)) / tot;
-      return { ...c, input_qty: Number(pct.toFixed(2)), input_unit: 'PCT' };
-    });
+    const tot = draft.components.reduce((s, c) => s + physicalBbl(c), 0) || 1;
+    payload.components = payload.components.map(c => ({ ...c, input_qty: 100 * physicalBbl(c) / tot, input_unit: 'PCT' }));
   } else if (targetStatus) {
     payload.status = targetStatus;
   }
@@ -3916,11 +4337,22 @@ async function saveCurrentBlend(targetStatus = null) {
     const saved = draft.id && targetStatus !== 'template'
       ? await put(`/blends/${draft.id}`, payload)
       : await post('/blends', payload);
+    if (recipe !== draft || quantities !== quantityStateKey() || editingQuantity()) {
+      if (recipe === draft && targetStatus !== 'template') {
+        draft.id = saved.id;
+        draft.blend_code = saved.blend_code;
+      }
+      await loadBlendsLibrary();
+      toast(`Saved ${saved.blend_code}; subsequent edits were kept in Studio.`);
+      return;
+    }
     draft = savedBlendToDraft(saved);
+    ++evalSeq;
     fixStreamPairIndices();
+    renderStudioAll(); // Wire inputs to the saved draft before yielding to background refresh.
+    await runEvaluate();
     await refreshBoard();
     await loadBlendsLibrary();
-    renderStudioAll();
     toast(`Saved ${saved.blend_code} (${saved.status === 'template' ? '% Template' : saved.name})`);
   } catch (err) {
     toast(err.message, { kind: 'error' });
@@ -3972,8 +4404,8 @@ function renderStudioTopBar() {
       draft.move_code
         ? h('button', {
             class: 'linkbtn small',
-            title: 'Open linked movement on HELM schedule',
-            onclick: () => routeToMainMovement(draft.movement_id),
+            title: 'Open tank allocation on the linked movement',
+            onclick: () => openAllocation(draft.movement_id),
           }, `Linked: ${draft.move_code} →`)
         : null),
 
@@ -4018,7 +4450,7 @@ function renderStudioTopBar() {
       title: 'Push as a Tank Transfer, Outbound Cargo/Parcel, or Shore Tank Allocation on HELM',
       onclick: () => openPushToScheduleModal({
         ctx,
-        draft,
+        draft: draftPayload(),
         onPushed: async (res) => {
           draft = savedBlendToDraft(res.blend);
           await fetchContext(draft.target_date, draft.movement_id).catch(() => {});
@@ -4027,7 +4459,7 @@ function renderStudioTopBar() {
           await loadBlendsLibrary();
           renderStudioAll();
         },
-        onViewMove: routeToMainMovement,
+        onViewMove: openAllocation,
       }),
     }, 'Push to HELM Schedule…'),
     h('span', {
@@ -4044,7 +4476,7 @@ const CORE_TARGET_SPEC_FIELDS = [
   { key: 'pour', label: 'Pour Point', unit: '°F', mode: 'max', scale: 'F', phMax: '86' },
   { key: 'alsi', label: 'Al + Si', unit: 'ppm', mode: 'max', phMax: '60' },
   { key: 'water', label: 'Water', unit: 'vol%', mode: 'max', phMax: '0.50' },
-  { key: 'sediment', label: 'TSP / Sediment', unit: 'wt%', mode: 'max', phMax: '0.10' },
+  { key: 'tsp', label: SEDIMENT_ASSAYS.tsp, unit: 'wt%', mode: 'max', phMax: '0.10' },
 ];
 
 function setTargetSpecBound(key, bound, rawStr, tempScale = null) {
@@ -4116,6 +4548,11 @@ function renderStudioSetup() {
       }
       updateLiveAllocBadge(evalRes?.total_bbl ?? totBbl);
       scheduleEvaluate();
+    },
+    onchange: () => {
+      rebalanceStreamsForTarget(-1);
+      renderStudioStreams();
+      runEvaluate();
     },
   });
 
@@ -4342,7 +4779,7 @@ function renderStudioSetup() {
       const curScale = draft.custom_limits?.[k]?.scale || (meta.kind === 'temp' ? 'F' : null);
       return {
         key: k,
-        label: meta.label || k,
+        label: SEDIMENT_ASSAYS[k] || meta.label || k,
         unit: meta.kind === 'temp' ? `°${curScale}` : (meta.unit || ''),
         mode: 'minmax',
         scale: curScale,
@@ -4489,7 +4926,7 @@ function renderFlowPanel() {
   const headBar = h('div', { class: 'chy-flow-head' },
     h('span', { style: { fontWeight: '700', color: '#334155' } },
       studioUi.flowCollapsed
-        ? `◎ Blend Schematic · ${fmtNum(totBbl)} bbl · S ${hl.sulfur != null ? `${hl.sulfur.toFixed(3)}%` : '—'} · Visc ${hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'} · API ${hl.api != null ? `${hl.api.toFixed(2)}°` : '—'}`
+        ? `◎ Blend Schematic · ${fmtNum(totBbl)} bbl · S ${hl.sulfur != null ? `${hl.sulfur.toFixed(3)}%` : '—'} · Visc 50°C ${hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'} (${viscosityMethodLabel((evalRes?.model_config ?? draft.model_config)?.visc_basis)}) · API ${hl.api != null ? `${hl.api.toFixed(2)}°` : '—'}`
         : '◎ Live Blend Manifold & Destination Schematic (click any stream pipe to inspect/edit COA)'),
     h('button', {
       type: 'button',
@@ -4510,7 +4947,7 @@ function renderFlowPanel() {
           evalRes,
           onClickStream: (idx) => {
             const c = draft.components[idx];
-            if (c) openEditStreamSpecsModal(c, { ctx, onSpecsUpdated: () => { refreshStreamEditedFlag(c); renderStudioStreams(); renderStudioAssumptions(); runEvaluate(); } });
+            if (c) editStreamSpecs(c);
           },
         }),
   );
@@ -4518,6 +4955,9 @@ function renderFlowPanel() {
 
 function renderStudioStreams() {
   const tanks = ctx?.tanks || [];
+  const entryUnit = draft.quantity_entry_unit = preferredEntryUnit(draft);
+  const unitLabel = entryOptions.find(([u]) => u === entryUnit)[1];
+  for (const c of draft.components) c.volume_bbl = physicalBbl(c);
   const inBlendTanks = new Set(draft.components.filter((c) => c.source_kind === 'TANK').map((c) => c.tank_id));
   const tgtVol = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
   const flexNonHeelCount = draft.components.filter((c) => c.source_kind !== 'HEEL' && !c.is_fixed).length;
@@ -4581,7 +5021,7 @@ function renderStudioStreams() {
     const locked = !!c.is_fixed;
     const isSlack = !isHeel && !locked && studioUi.lockTotalToTarget && tgtVol && flexNonHeelCount >= 3 && idx === activeSlackIdx;
     const color = streamColor(c, idx);
-    const curBbl = Math.max(0, Math.round(evalComp?.volume_bbl ?? c.volume_bbl ?? 0));
+    const curBbl = c.volume_bbl;
     const tkOnDate = (c.source_kind === 'TANK' || isHeel) && c.tank_id ? tanks.find((t) => t.id === c.tank_id) : null;
     const activeFloorCap = tkOnDate ? tankDrainCap(tkOnDate) : null;
     const overPumpOnDate = !isHeel && draft.blend_mode !== 'what_if' && tkOnDate && curBbl > (activeFloorCap || 0) + 1;
@@ -4594,57 +5034,41 @@ function renderStudioStreams() {
     const sliderMax = Math.max(capRef || 1000, tgtVol ? Math.min(tgtVol, capRef || tgtVol) : 0, curBbl, 1000);
     const sliderStep = sliderMax <= 15000 ? 100 : (sliderMax <= 60000 ? 250 : 500);
 
-    const qtyInp = h('input', {
-      type: 'text',
-      class: 'num chy-qty-inp',
-      value: c.input_qty ?? c.volume_bbl ?? 0,
-      oninput: (e) => {
-        const n = parseNumber(e.target.value);
-        if (Number.isFinite(n) && n >= 0) {
+    const entryField = (unit, cls) => {
+      let original;
+      return h('input', {
+        type: 'text', inputmode: 'decimal', class: `num ${cls}`,
+        'aria-label': `${c.label} quantity (${unit === 'PCT' ? '%' : unit.toLowerCase()})`,
+        value: quantityText(c, unit),
+        onfocus: () => { original = new Map(draft.components.map(row => [row, {
+          volume_bbl: row.volume_bbl, input_qty: row.input_qty, input_unit: row.input_unit, bbl_per_unit: row.bbl_per_unit,
+        }])); },
+        oninput: (e) => {
+          const n = parseEntry(e.target.value);
+          if (n == null) return; // A blank, "." etc. is not zero.
           if (isHeel) c._heelBasis = 'custom';
-          c.input_qty = n;
-          if ((c.input_unit || 'BBL') === 'BBL') {
-            c.volume_bbl = n;
-            sliderInp.value = String(Math.min(sliderMax, n));
-          } else if (c.input_unit === 'KB') {
-            c.volume_bbl = n * 1000;
-            sliderInp.value = String(Math.min(sliderMax, n * 1000));
-          } else if (c.input_unit === 'CARS') {
-            c.volume_bbl = Math.round(n * Number(c.bbl_per_unit || 550));
-            sliderInp.value = String(Math.min(sliderMax, c.volume_bbl));
-          } else if (c.input_unit === 'PCT' && tgtVol) {
-            c.volume_bbl = (n / 100) * tgtVol;
-            sliderInp.value = String(Math.min(sliderMax, c.volume_bbl));
-          } else if (c.input_unit === 'MT') {
-            const stApi = evalComp?.api ?? parseNumber(extractQuickSpecMap(c.specs).api) ?? 15;
-            c.volume_bbl = Math.round(n * jsBblPerMt(stApi));
-            sliderInp.value = String(Math.min(sliderMax, c.volume_bbl));
-          }
-          if (!isHeel) rebalanceStreamsForTarget(idx);
+          setQuantity(c, n, unit);
+          rebalanceStreamsForTarget(idx, original);
+          refreshQuantityControls(idx);
           scheduleEvaluate();
-        }
-      },
-    });
-
-    const unitSel = h('select', {
-      class: 'chy-unit-sel',
-      onchange: (e) => {
-        if (isHeel) c._heelBasis = 'custom';
-        c.input_unit = e.target.value;
-        scheduleEvaluate();
-      },
-    }, options([['BBL', 'bbl'], ['KB', 'kb'], ['MT', 'mt'], ['CARS', 'cars'], ['PCT', '%']], c.input_unit || 'BBL'));
+        },
+        onblur: (e) => {
+          original = null;
+          e.target.value = quantityText(c, unit);
+          resumeQuietRefresh();
+          if (pendingMassTarget) { pendingMassTarget = false; scheduleEvaluate(); }
+        },
+        onkeydown: (e) => { if (e.key === 'Enter') e.target.blur(); },
+      });
+    };
+    const qtyInp = entryField(entryUnit, 'chy-qty-inp');
 
     const applyBarrels = (bblVal, immediate = false, heelBasis = 'custom', skipRebalance = false) => {
       const v = Math.max(0, Math.round(bblVal));
       if (isHeel) c._heelBasis = heelBasis;
-      c.volume_bbl = v;
-      c.input_qty = v;
-      c.input_unit = 'BBL';
-      qtyInp.value = String(v);
-      unitSel.value = 'BBL';
-      sliderInp.value = String(Math.min(sliderMax, v));
-      if (!isHeel && !skipRebalance) rebalanceStreamsForTarget(idx);
+      setQuantity(c, v, 'BBL');
+      refreshQuantityControls(idx);
+      if (!skipRebalance || isHeel) rebalanceStreamsForTarget(idx);
       if (immediate) runEvaluate();
       else scheduleEvaluate();
     };
@@ -4702,7 +5126,8 @@ function renderStudioStreams() {
         }, lbl)));
 
     const qMap = extractQuickSpecMap(c.specs || []);
-    const chip = (lbl, val, cls = '') => (val != null && val !== '' ? h('span', { class: `chy-mini-spec ${cls}` }, `${lbl} `, h('b', {}, String(val))) : null);
+    const viscSrc = viscositySource(c, draft.model_config || {});
+    const chip = (lbl, val, cls = '', title = '') => (val != null && val !== '' ? h('span', { class: `chy-mini-spec ${cls}`, title }, `${lbl} `, h('b', {}, String(val))) : null);
     const srcBadge = c.source_kind === 'COUNTERPARTY_AVG' ? 'AVG' : (c.source_kind === 'ADHOC' ? 'SPOT' : c.source_kind);
     const srcBlend = c.source_kind === 'BLEND' && c.source_blend_id
       ? blendsList.find((b) => b.id === c.source_blend_id)
@@ -4720,7 +5145,8 @@ function renderStudioStreams() {
         h('span', { class: 'chy-swatch', style: { background: color } }),
         h('span', {
           class: `chy-src-badge chy-src-${c.source_kind}`,
-          title: srcBlend ? `Saved blend ${srcBlend.blend_code} (${srcBlend.name})` : '',
+          title: [srcBlend ? `Saved blend ${srcBlend.blend_code} (${srcBlend.name})` : '',
+            ...Object.keys(SOURCE_FIELDS).filter((k) => c[k] != null && c[k] !== '').map((k) => `${SOURCE_FIELDS[k]}: ${c[k]}`)].filter(Boolean).join('\n'),
         }, srcBadge),
         h('input', {
           type: 'text',
@@ -4735,6 +5161,8 @@ function renderStudioStreams() {
               title: `Saved blend ${srcBlend.blend_code} (${srcBlend.name}) has updated predicted specs — click to sync this input stream`,
               onclick: () => {
                 c.specs = JSON.parse(JSON.stringify(srcBlend.predicted_specs));
+                c.source_forecast_id = srcBlend.latest_forecast_id ?? null;
+                c.source_evidence = 'predicted';
                 if (c.cost_per_bbl == null && srcBlend.economics?.avg_cost_per_bbl != null) {
                   c.cost_per_bbl = Number(Number(srcBlend.economics.avg_cost_per_bbl).toFixed(2));
                 }
@@ -4756,24 +5184,31 @@ function renderStudioStreams() {
                 : 'Click to designate this stream as the Balance / Slack stream when Lock Total to Target is enabled',
               onclick: () => {
                 studioUi.slackIdx = idx;
+                rebalanceStreamsForTarget(-1);
                 renderStudioStreams();
+                runEvaluate();
               },
             }, isSlack ? '⚖ Balance' : 'Set Balance')
           : null,
         h('div', { class: 'spacer' }),
-        !isHeel && (c.source_kind === 'RAIL' || String(c.input_unit || '').toUpperCase() === 'CARS')
+        !isHeel && railLot(c) ? h('label', { class: 'chy-inline-pair', title: 'Rail lot count; component entry units above apply to the entire recipe.' },
+          'cars', entryField('CARS', 'chy-car-count chy-cost-inp')) : null,
+        !isHeel && railLot(c)
           ? h('label', { class: 'chy-inline-pair', title: 'Barrels per railcar / discrete lot (default 550 bbl/car)' },
               'bbl/car',
               h('input', {
                 type: 'text',
                 class: 'num chy-cost-inp',
                 value: c.bbl_per_unit ?? 550,
-                oninput: (e) => {
-                  const n = parseNumber(e.target.value);
-                  c.bbl_per_unit = Number.isFinite(n) && n > 0 ? n : 550;
+                onchange: (e) => {
+                  const n = parseEntry(e.target.value);
+                  if (!(n > 0)) { e.target.value = String(c.bbl_per_unit || 550); return; }
+                  c.bbl_per_unit = n;
                   if (String(c.input_unit || '').toUpperCase() === 'CARS' && c.input_qty != null) {
-                    c.volume_bbl = Math.round(Number(c.input_qty) * c.bbl_per_unit);
+                    c.volume_bbl = physicalBbl(c);
+                    rebalanceStreamsForTarget(idx);
                   }
+                  refreshQuantityControls(idx);
                   scheduleEvaluate();
                 },
               }))
@@ -4838,7 +5273,7 @@ function renderStudioStreams() {
           type: 'button',
           class: `chy-lock-btn ${locked ? 'locked' : ''}`,
           title: locked ? 'Pinned (held fixed during auto-balance & Scale to Target — click to unpin)' : 'Pin volume to hold this stream fixed',
-          onclick: () => { c.is_fixed = !c.is_fixed; renderStudioStreams(); },
+          onclick: () => { c.is_fixed = !c.is_fixed; renderStudioStreams(); scheduleEvaluate(); },
         }, locked ? '🔒' : '🔓'),
         !isHeel
           ? h('button', {
@@ -4848,6 +5283,8 @@ function renderStudioStreams() {
               onclick: () => {
                 draft.components.splice(idx, 1);
                 if (studioUi.slackIdx === idx) studioUi.slackIdx = null;
+                else if (studioUi.slackIdx > idx) studioUi.slackIdx--;
+                rebalanceStreamsForTarget(-1);
                 fixStreamPairIndices();
                 renderStudioSetup();
                 renderStudioStreams();
@@ -4873,7 +5310,7 @@ function renderStudioStreams() {
                       : h('span', {}, c.max_bbl != null
                           ? `Drainable ${fmtNum(c.max_bbl)} bbl${tkOnDate ? ` (to ${fmtNum(draft.model_config?.drain_floor_mode === 'min_circ' ? tkOnDate.min_circ : tkOnDate.critical_heel)} floor)` : ''}`
                           : `0–${fmtNum(sliderMax)} bbl`))))),
-        h('div', { class: 'chy-qty-group' }, qtyInp, unitSel),
+        h('label', { class: 'chy-qty-group' }, qtyInp, unitLabel),
         h('div', { class: 'chy-share-readout' },
           h('b', { dataset: { role: 'bbl' } }, `${fmtNum(curBbl)} bbl`),
           h('span', { dataset: { role: 'pct' } },
@@ -4883,20 +5320,50 @@ function renderStudioStreams() {
         h('div', {
           class: 'chy-stream-specs',
           title: 'Click to view or edit full COA specs on this stream',
-          onclick: () => openEditStreamSpecsModal(c, { ctx, onSpecsUpdated: () => { refreshStreamEditedFlag(c); renderStudioStreams(); renderStudioAssumptions(); runEvaluate(); } }),
+          onclick: () => editStreamSpecs(c),
         },
           (c.specs || []).length
             ? [
                 chip('API', qMap.api || evalComp?.api),
-                chip('V50', qMap.visc50 || evalComp?.visc50, evalComp?.visc_note ? 'warn' : ''),
+                chip(viscSrc.evidence === 'estimated' ? 'V50 est.' : 'V50', qMap.visc50 || viscSrc.value_cst,
+                  viscSrc.evidence === 'estimated' ? 'warn' : '', viscositySourceLabel(viscSrc)),
                 chip('S', qMap.sulfur ? `${qMap.sulfur}%` : null),
                 chip('FP', qMap.flash ? `${qMap.flash}°F` : null),
                 chip('PP', qMap.pour ? `${qMap.pour}°F` : null),
                 chip('Al+Si', qMap.alsi),
+                chip('SBN', qMap.sbn ?? evalComp?.sbn),
+                chip('IN', qMap.in_num ?? evalComp?.in_num),
+                chip('P-val', qMap.p_value ?? evalComp?.p_value, Number(qMap.p_value ?? evalComp?.p_value) <= 1.25 ? 'warn' : ''),
+                chip('Spot', (qMap.spot_test ?? evalComp?.spot_test) != null ? `#${String(qMap.spot_test ?? evalComp?.spot_test).replace(/^#/, '')}` : null,
+                  Number(String(qMap.spot_test ?? evalComp?.spot_test ?? '').replace(/^#/, '')) >= 3 ? 'warn' : ''),
+                chip('Anil', (qMap.aniline ?? evalComp?.aniline_f) != null ? `${qMap.aniline ?? evalComp?.aniline_f}°F` : null),
+                h('span', { dataset: { role: 'sediment-inputs' }, style: { display: 'contents' } }, inputAssayChips(c)),
                 c._customSpecsEdited ? h('span', { class: 'chy-mini-spec warn' }, '● COA overridden') : null,
                 h('span', { class: 'chy-mini-spec edit' }, '✎ Full COA'),
               ]
-            : h('span', { class: 'chy-mini-spec warn' }, '+ Enter COA specs…'))));
+            : h('span', { class: 'chy-mini-spec warn' }, '+ Enter COA specs…')),
+        h('label', {
+          class: 'chy-role-wrap',
+          title: 'Desk solvency role for compatibility screening (auto-inferred from COA/name when left on Auto)',
+          onclick: (e) => e.stopPropagation(),
+        },
+          h('select', {
+            class: `chy-role-sel role-${c.solvency_role || evalComp?.solvency_role_effective || 'none'}`,
+            'aria-label': `Solvency role for ${c.label || `Stream ${idx + 1}`}`,
+            onchange: (e) => {
+              c.solvency_role = e.target.value;
+              renderStudioStreams();
+              runEvaluate({ syncMassTarget: false });
+            },
+          }, options([
+            ['', evalComp?.solvency_role_source === 'inferred' && evalComp?.solvency_role_effective
+              ? `Auto (${evalComp.solvency_role_effective})`
+              : 'Role: Auto'],
+            ['stabilizer', 'Stabilizer'],
+            ['asphaltenic', 'Asphaltenic'],
+            ['neutral', 'Neutral'],
+            ['paraffinic', 'Paraffinic'],
+          ], c.solvency_role || '')))));
   });
 
   setChildren(els.streamsPanel,
@@ -4915,7 +5382,16 @@ function renderStudioStreams() {
               else renderStudioStreams();
             },
           }, studioUi.lockTotalToTarget ? `🔒 Lock Total (${fmtNum(tgtVol)} bbl)` : '🔓 Free Sliders')
-        : h('span', { class: 'small muted' }, 'set Target Volume above to enable auto-balancing sliders')),
+        : h('span', { class: 'small muted' }, 'set Target Volume above to enable auto-balancing sliders'),
+      h('label', { class: 'chy-inline-pair' }, 'Entry units (all streams)',
+        h('select', { class: 'chy-unit-sel', value: entryUnit, 'aria-label': 'Entry units (all streams)',
+          onchange: e => {
+            draft.quantity_entry_unit = e.target.value;
+            renderStudioStreams();
+          },
+        }, options(entryOptions, entryUnit))),
+      entryUnit === 'PCT' ? h('span', { class: 'small muted' },
+        tgtVol ? `% of ${fmtNum(tgtVol)} bbl target` : '% of 50,000 bbl (no target)') : null),
     palette,
     renderOptimizerBlock(),
     draft.components.length
@@ -4991,7 +5467,7 @@ function resetSingleStreamSpecsToBaseline(comp, tanksMap) {
   if ((comp.source_kind === 'TANK' || comp.source_kind === 'HEEL') && comp.tank_id) {
     const tk = tanksMap.get(comp.tank_id);
     if (tk?.coa?.specs) {
-      comp.specs = cloneObj(tk.coa.specs);
+      replaceTankCoa(comp, tk.coa);
       comp._baseSpecs = extractQuickSpecMap(comp.specs);
       comp._customSpecsEdited = false;
       return;
@@ -5045,9 +5521,7 @@ function renderStudioAssumptions() {
         h('select', {
           onchange: (e) => { cfg.visc_basis = e.target.value; renderStudioAssumptions(); runEvaluate(); },
         }, options([
-          ['vol', 'Refutas VBI (+0.8, Volumetric)'],
-          ['mass', 'ASTM D7152 (+0.7, Mass VBI)'],
-          ['linear', 'Linear Volume Average'],
+          ...['vol', 'mass', 'linear'].map((basis) => [basis, viscosityMethodLabel(basis)]),
         ], cfg.visc_basis))),
 
       h('div', { class: 'chy-f' },
@@ -5118,7 +5592,7 @@ function renderStudioAssumptions() {
             : null)),
 
       h('div', { class: 'chy-f' },
-        h('label', { title: 'How to treat trace specs (Al+Si, metals, sediment, water) when a clean cutter COA leaves them blank' }, 'Unreported Trace Specs'),
+        h('label', { title: 'How to treat missing metals, ash and water. Missing sediment assays never count as zero.' }, 'Unreported Trace Specs'),
         h('select', {
           onchange: (e) => { cfg.missing_spec_mode = e.target.value; renderStudioAssumptions(); runEvaluate(); },
         }, options([
@@ -5330,7 +5804,8 @@ function formatTargetBound(key, rawLim, unit = '') {
   return `≤ ${lim.max}${u}`;
 }
 
-function computeTargetVariance(key, numVal, rawLim, dp = 2, unit = '') {
+export function computeTargetVariance(key, numVal, rawLim, dp = 2, unit = '') {
+  if (isSedimentAssay(key)) return { text: 'Unverified · blend lab needed', cls: 'muted', over: false, solveGoal: null };
   const lim = normalizeTargetLim(key, rawLim);
   if (numVal == null || !Number.isFinite(Number(numVal)) || !lim || (lim.min == null && lim.max == null)) {
     return { text: '—', cls: 'muted', over: false, solveGoal: null };
@@ -5429,9 +5904,11 @@ function buildEffectiveChartProfile() {
 }
 
 function renderStudioRight() {
-  if (!els?.rightCol) return;
+  if (!els?.qualitySlot) return;
   if (!evalRes) {
-    setChildren(els.rightCol, h('div', { class: 'panel empty' }, 'Calculating blend properties…'));
+    setChildren(els.qualitySlot, h('div', { class: 'panel empty' }, 'Calculating blend properties…'));
+    if (els.compatSlot) setChildren(els.compatSlot);
+    if (els.sensitivityRow) setChildren(els.sensitivityRow);
     return;
   }
 
@@ -5439,8 +5916,8 @@ function renderStudioRight() {
   const cov = evalRes.coverage || {};
   const econ = evalRes.economics;
   const hyd = evalRes.hydraulics;
-  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(draft.model_config || {}) };
-  const cl = draft.custom_limits || {};
+  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(evalRes.model_config || draft.model_config || {}) };
+  const cl = { ...draft.custom_limits, ...sedimentTargets(draft.custom_limits, evalRes.profile, evalRes.evaluation) };
   const tgtBbl = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
   const canHitSolve = draft.components.filter((c) => c.source_kind !== 'HEEL' && !c.is_fixed).length >= 2 || draft.components.length >= 2;
   const blendBblPerMt = hl.api != null ? jsBblPerMt(hl.api) : null;
@@ -5468,11 +5945,7 @@ function renderStudioRight() {
     : null;
 
   const predMap = Object.fromEntries((evalRes.predicted_specs || []).map((s) => [s.key, s]));
-  const viscMethodLbl = cfg.visc_basis === 'linear'
-    ? 'Linear vol avg'
-    : (cfg.visc_basis === 'mass'
-        ? `ASTM D7152 (+0.7)${hl.visc50_linear != null ? ` · lin ${fmtNum(hl.visc50_linear, 1)}` : ''}`
-        : `Refutas VBI (+0.8)${hl.visc50_linear != null ? ` · lin ${fmtNum(hl.visc50_linear, 1)}` : ''}`);
+  const viscMethodLbl = viscosityMethodLabel(cfg.visc_basis);
   const flashMethodLbl = cfg.flash_method === 'min'
     ? 'Conservative min'
     : (cfg.flash_method === 'texaco' ? 'OMS Texaco (−0.07)' : (cfg.flash_method === 'custom' ? `OMS x=${cfg.flash_exponent}` : 'OMS Ethyl (−0.06)'));
@@ -5490,13 +5963,18 @@ function renderStudioRight() {
     { key: 'pour', label: 'Pour Point', num: hl.pour_f, disp: hl.pour_f != null ? `${hl.pour_f.toFixed(1)} °F (${hl.pour_c?.toFixed(1) ?? '—'} °C)` : '—', unit: '°F', dp: 1, basis: pourMethodLbl, solvable: true },
     { key: 'alsi', label: 'Al + Si (Cat Fines)', num: hl.alsi, disp: hl.alsi != null ? `${fmtNum(hl.alsi, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
     { key: 'water', label: 'Water', num: hl.water, disp: hl.water != null ? `${hl.water} vol%` : '—', unit: 'vol%', dp: 2, basis: cfg.missing_spec_mode === 'zero_trace' ? 'Vol-wt (0 cutter)' : 'Vol-wt', solvable: true },
-    { key: 'sediment', label: 'TSP / Sediment', num: hl.sediment, disp: hl.sediment != null ? `${hl.sediment} wt%` : '—', unit: 'wt%', dp: 2, basis: traceBasisLbl, solvable: true },
+    ...Object.entries(SEDIMENT_ASSAYS).map(([key, label]) => {
+      const { value, basis } = sedimentReadout(evalRes, key);
+      return { key, label, num: value, disp: value == null ? 'No baseline' : `${value} wt% baseline`, unit: 'wt%', basis, solvable: false };
+    }),
     { key: 'carbon', label: 'Carbon Residue (MCR)', num: hl.carbon, disp: hl.carbon != null ? `${hl.carbon} wt%` : '—', unit: 'wt%', dp: 2, basis: 'Mass-wt', solvable: true },
     { key: 'ash', label: 'Ash', num: hl.ash, disp: hl.ash != null ? `${hl.ash} wt%` : '—', unit: 'wt%', dp: 3, basis: traceBasisLbl, solvable: true },
     { key: 'vanadium', label: 'Vanadium', num: hl.vanadium, disp: hl.vanadium != null ? `${fmtNum(hl.vanadium, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
     { key: 'sodium', label: 'Sodium', num: hl.sodium, disp: hl.sodium != null ? `${fmtNum(hl.sodium, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
     { key: 'ccai', label: 'CCAI', num: hl.ccai, disp: hl.ccai != null ? `${Math.round(hl.ccai)}` : '—', unit: '', dp: 0, basis: 'ISO 8217', solvable: false },
-  ].filter((r) => r.num != null || cl[r.key] != null || ['sulfur', 'visc50', 'api', 'density', 'flash', 'pour', 'alsi'].includes(r.key));
+  ].filter((r) => r.num != null || cl[r.key] != null ||
+    (isSedimentAssay(r.key) && (predMap[r.key] || evalRes.components?.some((c) => c.volume_bbl > 0 && c.specs?.some((s) => s.key === r.key)))) ||
+    ['sulfur', 'visc50', 'api', 'density', 'flash', 'pour', 'alsi'].includes(r.key));
 
   // Include any extra custom target keys not in rowDefs
   const shownKeys = new Set([...rowDefs.map((r) => r.key), 'sg']);
@@ -5528,7 +6006,7 @@ function renderStudioRight() {
   const buildRowEl = (r) => {
     const lim = cl[r.key] || null;
     const vInfo = computeTargetVariance(r.key, r.num, lim, r.dp, r.unit);
-    const covPct = cov[r.key];
+    const covPct = isSedimentAssay(r.key) ? null : cov[r.key];
     const partialCov = covPct != null && covPct < 99.5;
 
     const hardDisp = r.key === 'sulfur' && vInfo.hardBound != null && Math.abs(vInfo.hardBound * 100 - Math.round(vInfo.hardBound * 100)) < 1e-6
@@ -5575,7 +6053,7 @@ function renderStudioRight() {
     ...monitoredRows.map(buildRowEl),
   ];
 
-  const secondarySpecs = (evalRes.predicted_specs || []).filter((s) => !shownKeys.has(s.key));
+  const secondarySpecs = (evalRes.predicted_specs || []).filter((s) => !shownKeys.has(s.key) && !isSedimentAssay(s.key));
   const physAlerts = (evalRes.evaluation?.alerts || []).filter((a) => a.code !== 'hand_blend');
 
   const qualityTablePanel = h('div', { class: 'panel' },
@@ -5608,7 +6086,7 @@ function renderStudioRight() {
             ? h('span', {
                 class: evalRes.delivery_temp_check.status === 'fail' ? 'neg' : (evalRes.delivery_temp_check.status === 'warn' ? 'warn' : 'small muted'),
                 style: { fontWeight: evalRes.delivery_temp_check.status === 'ok' ? '500' : '700' },
-                title: evalRes.delivery_temp_check.note,
+                title: `${evalRes.delivery_temp_check.note || ''} · ${viscMethodLbl}; ASTM D341 temperature shift`,
               }, `Delivery @ ${evalRes.delivery_temp_check.temp_f}°F: ${evalRes.delivery_temp_check.visc_at_temp_cst != null ? `${evalRes.delivery_temp_check.visc_at_temp_cst} cSt` : '—'}${evalRes.delivery_temp_check.pour_margin_f != null ? ` (${evalRes.delivery_temp_check.pour_margin_f >= 0 ? '+' : ''}${evalRes.delivery_temp_check.pour_margin_f}°F vs pour)` : ''}`)
             : null,
           hl.shrinkage_pct
@@ -5636,47 +6114,220 @@ function renderStudioRight() {
             `Other COA properties (${secondarySpecs.length})`),
           h('div', { class: 'coa-spec-pills', style: { marginTop: '6px' } },
             secondarySpecs.map((s) => h('span', { class: 'spec-chip' },
-              h('span', { class: 'k' }, s.label), ' ', h('b', {}, s.value), s.unit ? ` ${s.unit}` : ''))))
+              h('span', { class: 'k' }, s.label), ' ', h('b', {}, s.value), s.unit ? ` ${s.unit}` : '',
+              /^visc(40|50|100)$/.test(s.key) ? ` · ${viscMethodLbl}` : ''))))
       : null);
 
-  // Interactive 2-Stream Mixing Curve with Target Horizon Lines
+  const result = evalRes, recipe = draft, seq = evaluatedSeq;
+  const sel = sensitivitySelection();
+  const sensitivity = result.sensitivity;
+  const fresh = () => evalRes === result && evaluatedRecipe === recipe && draft === recipe && seq === evalSeq;
   const sweepPanel = renderSensitivitySweepPanel({
-    sweep: evalRes.sweep,
+    sensitivity: sensitivity || { reason: 'Restart HELM to load full-recipe sensitivity.' },
+    viscBasis: cfg.visc_basis,
+    pendingSediment: Object.keys(cl).some(isSedimentAssay),
     components: draft.components,
-    profile: buildEffectiveChartProfile(),
-    metric: chartState.metric,
-    compA: chartState.compA,
-    compB: chartState.compB,
+    profile: result.profile || buildEffectiveChartProfile(),
+    previewPct: sel.pct,
     optionsHelper: options,
-    onChangePair: (a, b) => {
-      chartState.compA = a;
-      chartState.compB = b;
-      runEvaluate();
-    },
-    onChangeMetric: (m) => {
-      chartState.metric = m;
-      renderStudioRight();
+    onChangeSettings: sensitivity && ((mode, a, b) => {
+      if (draft !== recipe) return;
+      Object.assign(sel, { mode, a: draft.components[a] ?? null, b: draft.components[b] ?? null, pct: null });
+      if (mode === 'pair' && a != null && b != null) Object.assign(chartState, { compA: a, compB: b });
+      runEvaluate({ syncMassTarget: false });
+    }),
+    onKeepPct: pct => { if (fresh()) sel.pct = pct; },
+    onRequestPct: pct => {
+      if (draft !== recipe || !Number.isFinite(pct) || pct < 0 || pct > 100) return;
+      sel.pct = pct;
+      runEvaluate({ syncMassTarget: false });
     },
     onApplyPoint: (p) => {
-      const sw = evalRes.sweep;
-      if (!sw) return;
-      if (draft.components[sw.comp_a_idx]) {
-        draft.components[sw.comp_a_idx].volume_bbl = p.vol_a_bbl;
-        draft.components[sw.comp_a_idx].input_qty = p.vol_a_bbl;
-        draft.components[sw.comp_a_idx].input_unit = 'BBL';
+      if (!fresh()) {
+        toast('The recipe changed. Review the updated preview before applying.', { kind: 'warn' });
+        return;
       }
-      if (draft.components[sw.comp_b_idx]) {
-        draft.components[sw.comp_b_idx].volume_bbl = p.vol_b_bbl;
-        draft.components[sw.comp_b_idx].input_qty = p.vol_b_bbl;
-        draft.components[sw.comp_b_idx].input_unit = 'BBL';
-      }
+      if (!sensitivity?.points.includes(p) || p.issues?.length !== 0 ||
+          p.volumes_bbl?.length !== recipe.components.length || !p.volumes_bbl.every(v => Number.isFinite(v) && v >= 0)) return;
+      const current = sensitivity.current?.volumes_bbl;
+      if (!current || p.volumes_bbl.every((v, i) => v === current[i])) return;
+      rememberRecipe('Apply sensitivity preview');
+      optUi.lastResult = null;
+      p.volumes_bbl.forEach((v, i) => {
+        // Untouched sources (including heels, rail lots and MT entries) keep their original input facts.
+        if (v !== current[i]) setQuantity(recipe.components[i], v, 'BBL');
+      });
+      sel.pct = null;
       renderStudioSetup();
       renderStudioStreams();
-      runEvaluate();
+      runEvaluate({ syncMassTarget: false });
     },
   });
 
-  setChildren(els.rightCol, qualityTablePanel, sweepPanel);
+  const compatPanel = renderCompatibilityPanel(result);
+  setChildren(els.qualitySlot, qualityTablePanel);
+  if (els.compatSlot) setChildren(els.compatSlot, compatPanel);
+  if (els.sensitivityRow) setChildren(els.sensitivityRow, sweepPanel);
+}
+
+function renderCompatibilityPanel(result) {
+  const compat = result?.compatibility;
+  const similar = result?.similar_blends || [];
+  if (!compat) return null;
+
+  const level = compat.level || 'unknown';
+  const roles = compat.roles || {};
+  const sbnIn = compat.sbn_in;
+  const sara = compat.sara;
+  const pVal = compat.p_value;
+  const sVal = compat.s_value;
+  const spot = compat.spot_test;
+  const anil = compat.aniline;
+
+  const roleSegments = [
+    ['stabilizer', 'Stabilizer', roles.stabilizer_vol_pct || 0],
+    ['neutral', 'Neutral', roles.neutral_vol_pct || 0],
+    ['asphaltenic', 'Asphaltenic', roles.asphaltenic_vol_pct || 0],
+    ['paraffinic', 'Paraffinic', roles.paraffinic_vol_pct || 0],
+    ['unspecified', 'Unspecified', roles.unspecified_vol_pct || 0],
+  ].filter(([, , pct]) => pct > 0);
+
+  const badge = (text, cls = '') => h('span', { class: `chy-compat-pill ${cls}` }, text);
+
+  const cards = [];
+
+  // 1. ASTM D7157 SBN / IN card
+  if (sbnIn) {
+    const stCls = sbnIn.status === 'incompatible' ? 'is-high'
+      : (sbnIn.status === 'borderline' || sbnIn.status === 'partial' ? 'is-watch' : 'is-low');
+    const stLbl = sbnIn.status === 'incompatible' ? 'Incompatible (<1.0)'
+      : (sbnIn.status === 'borderline' ? 'Borderline (1.0–1.3)'
+        : (sbnIn.status === 'partial' ? 'Partial coverage' : 'Compatible (≥1.3)'));
+    cards.push(h('div', { class: 'chy-compat-card' },
+      h('div', { class: 'chy-compat-card-head' },
+        h('span', {}, 'ASTM D7157 · SBN / IN'),
+        badge(stLbl, stCls)),
+      h('div', { class: 'chy-compat-big' },
+        sbnIn.ratio != null ? `${sbnIn.ratio.toFixed(2)}×` : '—',
+        sbnIn.margin != null ? h('span', { class: 'chy-compat-sub' }, ` (${sbnIn.margin >= 0 ? '+' : ''}${sbnIn.margin} margin)`) : null),
+      h('div', { class: 'chy-compat-meta' },
+        `SBN mix ${sbnIn.sbn_mix ?? '—'} (${sbnIn.sbn_coverage_vol_pct ?? 0}% vol) vs Max IN ${sbnIn.max_in ?? '—'}` +
+        (sbnIn.max_in_stream ? ` (${sbnIn.max_in_stream})` : '') +
+        ` · IN cov ${sbnIn.in_coverage_vol_pct ?? 0}%`)));
+  }
+
+  // 2. SARA / CII card
+  if (sara) {
+    const stCls = sara.status === 'unstable' ? 'is-high'
+      : (sara.status === 'borderline' || sara.status === 'incomplete' || sara.status === 'partial' ? 'is-watch' : 'is-low');
+    const stLbl = sara.status === 'unstable' ? 'Unstable (>0.90)'
+      : (sara.status === 'borderline' ? 'Borderline (0.70–0.90)'
+        : (sara.status === 'stable' ? 'Stable (<0.70)' : 'Partial SARA'));
+    cards.push(h('div', { class: 'chy-compat-card' },
+      h('div', { class: 'chy-compat-card-head' },
+        h('span', {}, `SARA · CII${sara.asphaltene_basis ? ` (${sara.asphaltene_basis})` : ''}`),
+        badge(stLbl, stCls)),
+      h('div', { class: 'chy-compat-big' },
+        sara.cii != null ? sara.cii.toFixed(2) : '—',
+        sara.resin_asphaltene_ratio != null ? h('span', { class: 'chy-compat-sub' }, ` · R/A ${sara.resin_asphaltene_ratio.toFixed(2)}`) : null),
+      h('div', { class: 'chy-compat-meta' },
+        `Sat ${sara.saturates_wt ?? '—'} · Arom ${sara.aromatics_wt ?? '—'} · Res ${sara.resins_wt ?? '—'} · Asph ${sara.asphaltenes_wt ?? '—'} wt%` +
+        (sara.cii != null ? ` (${sara.coverage_mass_pct}% mass cov)` : ''))));
+  }
+
+  // 3. P-value / S-value / Spot / Aniline card (when any of these are entered)
+  if (pVal || sVal || spot || anil) {
+    const rows = [];
+    if (pVal) {
+      rows.push(h('div', { class: 'chy-compat-kv' },
+        h('span', {}, 'Min P-value (not averaged)'),
+        h('b', { class: pVal.status === 'unstable' ? 'neg' : (pVal.status === 'borderline' ? 'warn' : '') },
+          `${pVal.min_value} (${pVal.min_stream})`)));
+    }
+    if (sVal) {
+      rows.push(h('div', { class: 'chy-compat-kv' },
+        h('span', {}, 'Min S-value (D7157)'),
+        h('b', { class: sVal.status === 'unstable' ? 'neg' : (sVal.status === 'borderline' ? 'warn' : '') },
+          `${sVal.min_value} (${sVal.min_stream})`)));
+    }
+    if (spot) {
+      rows.push(h('div', { class: 'chy-compat-kv' },
+        h('span', {}, 'Worst Input Spot (D4740)'),
+        h('b', { class: spot.status === 'fail' ? 'neg' : (spot.status === 'watch' ? 'warn' : '') },
+          `#${spot.max_rating} (${spot.worst_stream})`)));
+    }
+    if (anil) {
+      rows.push(h('div', { class: 'chy-compat-kv' },
+        h('span', {}, `Aniline blend (${anil.coverage_vol_pct}% vol)`),
+        h('b', { class: anil.spread_f >= 50 ? 'warn' : '' },
+          `${anil.blend_f}°F${anil.spread_f > 0 ? ` (Δ${anil.spread_f}°F)` : ''}`)));
+    }
+    cards.push(h('div', { class: 'chy-compat-card' },
+      h('div', { class: 'chy-compat-card-head' }, h('span', {}, 'Stability & Solvency Signals')),
+      h('div', { class: 'chy-compat-kv-list' }, rows)));
+  }
+
+  const fmtLabTag = (k, obj) => {
+    if (!obj) return null;
+    const lbl = { tsp: 'TSP', tsa: 'TSA', tse: 'TSE', sediment: 'Sed', spot_test: 'Spot', p_value: 'P-val', s_value: 'S-val' }[k] || k;
+    const valStr = k === 'spot_test' ? `#${obj.value}` : `${obj.qualifier || ''}${obj.value}${obj.unit ? ` ${obj.unit}` : ''}`;
+    const isHot = (k === 'spot_test' && Number(obj.value) >= 3) || ((k === 'tsp' || k === 'tsa' || k === 'sediment') && Number(obj.value) > 0.10) || (k === 'p_value' && Number(obj.value) <= 1.1);
+    return h('span', { class: `chy-compat-pill ${isHot ? 'is-high' : ''}` }, `${lbl} ${valStr}`);
+  };
+
+  const similarBlock = h('div', { class: 'chy-similar-box' },
+    h('div', { class: 'chy-similar-head' },
+      h('span', {}, 'Similar Past Lab Blends'),
+      h('span', { class: 'small muted' }, similar.length ? `Top ${similar.length} matched by lot, tank, family & share` : 'No matching backcast lab results yet')),
+    similar.length
+      ? h('div', { class: 'chy-similar-list' },
+          similar.map((m) => h('div', { class: 'chy-similar-row' },
+            h('div', { class: 'chy-similar-top' },
+              h('b', {}, `${m.blend_code || 'Blend'} · ${m.name}`),
+              h('span', { class: 'chy-compat-pill' }, `${m.match_score}% match`),
+              h('span', { class: 'small muted' }, [m.sample_type?.replace('_', ' '), m.sample_date].filter(Boolean).join(' · '))),
+            h('div', { class: 'chy-similar-recipe small muted' },
+              m.recipe_summary,
+              m.match_reasons?.length ? ` · (${m.match_reasons.join(', ')})` : ''),
+            h('div', { class: 'chy-similar-labs' },
+              Object.entries(m.lab_results || {}).map(([k, v]) => fmtLabTag(k, v)),
+              m.tsp_spike != null
+                ? h('span', { class: `chy-compat-pill ${m.tsp_spike >= 0.05 ? 'is-high' : (m.tsp_spike >= 0.02 ? 'is-watch' : 'is-low')}` },
+                    `TSP ${m.tsp_spike >= 0 ? '+' : ''}${m.tsp_spike.toFixed(3)} vs baseline`)
+                : null))))
+      : h('div', { class: 'small muted' },
+          'Record hand-blend Spot Tests (ASTM D4740) or lab TSP/TSA COAs in Lab Backcast on saved blends to build your desk compatibility playbook.'));
+
+  return h('div', { class: 'panel chy-compat-panel' },
+    h('div', { class: 'chy-compat-head' },
+      h('h3', {}, 'Compatibility & Sediment Stability Screen'),
+      h('span', { class: 'chy-compat-screen-tag' }, 'Screening only · lab TSP still required')),
+    h('div', { class: `chy-compat-banner is-${level}` },
+      h('div', { class: 'chy-compat-banner-top' },
+        h('b', {}, compat.label || 'Unscreened'),
+        h('span', {}, compat.summary || '')),
+      compat.recommendation ? h('div', { class: 'chy-compat-rec' }, compat.recommendation) : null),
+    roleSegments.length
+      ? h('div', { class: 'chy-role-mix' },
+          h('div', { class: 'chy-role-bar', title: roleSegments.map(([, l, p]) => `${l}: ${p}%`).join(' · ') },
+            roleSegments.map(([k, l, p]) => h('div', {
+              class: `chy-role-seg role-${k}`,
+              style: { width: `${p}%` },
+              title: `${l}: ${p}% vol`,
+            }))),
+          h('div', { class: 'chy-role-legend' },
+            roleSegments.map(([k, l, p]) => h('span', { class: 'chy-role-leg-item' },
+              h('i', { class: `chy-role-dot role-${k}` }), `${l} ${p}%`))))
+      : null,
+    cards.length
+      ? h('div', { class: 'chy-compat-grid' }, cards)
+      : h('div', { class: 'small muted', style: { marginTop: '6px' } },
+          'No D7157 (SBN/IN), SARA, P-value, or Spot Test readings on current streams — enter them on a stream’s Full COA or tag desk solvency roles on each stream card.'),
+    (compat.drivers || []).length > 1
+      ? h('ul', { class: 'chy-compat-drivers' }, compat.drivers.map((d) => h('li', {}, d)))
+      : null,
+    similarBlock,
+    h('div', { class: 'chy-compat-disclaimer' }, compat.disclaimer));
 }
 
 // ================================================================
@@ -5819,12 +6470,17 @@ function buildSheetXml(rows, widths = []) {
     + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${colsXml}<sheetData>${rowsXml}</sheetData></worksheet>`;
 }
 
-export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
+export function buildFallbackBlendXlsxBytes(options = {}) {
+  return buildStudioWorkbook({ draft, evalRes, blendsList, ctx, ...options });
+}
+
+function buildStudioWorkbook({ draft, evalRes, blendsList, ctx, hubOnly = false }) {
   const sheets = [];
-  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(draft.model_config || {}) };
+  const cfg = { ...DEFAULT_ASSUMPTIONS, ...(evalRes?.model_config || draft.model_config || {}) };
+  const viscLabel = viscosityMethodLabel(cfg.visc_basis);
   const hl = evalRes?.headline || {};
   const econ = evalRes?.economics || {};
-  const cl = draft.custom_limits || {};
+  const cl = { ...draft.custom_limits, ...sedimentTargets(draft.custom_limits, evalRes?.profile, evalRes?.evaluation) };
   const tgtBbl = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
   const totBbl = Number(evalRes?.total_bbl || 0);
   const totMt = Number(evalRes?.total_mt || 0);
@@ -5844,10 +6500,11 @@ export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
         cells: [
           '#', 'Source', 'Stream / Tank', 'Volume (bbl)', '% of Target', 'Vol %', 'Mass (mt)', 'Wt %',
           'Max Drainable (bbl)', 'Cost ($/bbl)', 'API (°API)', 'SG', 'Visc @ 50°C (cSt)', 'Sulfur (wt%)', 'Flash (°F)', 'Pour (°F)', 'Al+Si (mg/kg)',
+          ...Object.values(SOURCE_FIELDS), 'Viscosity input evidence / source temperature',
         ],
       },
     ];
-    const comps = evalRes?.components || draft.components || [];
+    const comps = evalRes?.components ? restoreRecipeSources(evalRes.components, draft.components || []) : draft.components || [];
     const firstRow = rows.length + 1;
     const totRow = firstRow + Math.max(comps.length, 1);
     if (!comps.length) {
@@ -5874,6 +6531,8 @@ export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
             c.flash_f != null ? Number(c.flash_f) : '',
             c.pour_f != null ? Number(c.pour_f) : '',
             c.alsi != null ? Number(c.alsi) : '',
+            ...Object.keys(SOURCE_FIELDS).map((k) => c[k]),
+            viscositySourceLabel(c.viscosity_source || viscositySource(c, cfg)),
           ],
         });
       });
@@ -5901,34 +6560,38 @@ export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
     });
 
     rows.push({ cells: [] }, { s: 2, cells: ['2. BLENDED QUALITY VS. TARGET SPECS'] });
-    rows.push({ s: 3, cells: ['Property', 'Blended Value', 'Unit', 'Target Min', 'Target Max', 'Margin / Variance', 'Basis'] });
+    rows.push({ s: 3, cells: ['Property', 'Blended Value', 'Unit', 'Target Min', 'Target Max', 'Margin / Verification', 'Basis', 'Measured input mass (%)', 'Input mass without matching assay (%)'] });
     const qDefs = [
       ['sulfur', 'Sulfur', hl.sulfur, 'wt%', 3, 'Mass-wt'],
-      ['visc50', 'Viscosity @ 50°C', hl.visc50, 'cSt', 1, cfg.visc_basis === 'linear' ? 'Linear Vol Avg' : (cfg.visc_basis === 'mass' ? 'ASTM D7152 Mass' : 'Refutas VBI')],
+      ['visc50', 'Viscosity @ 50°C', hl.visc50, 'cSt', 1, viscLabel],
       ['api', 'API Gravity', hl.api, '°API', 2, 'Volumetric SG'],
       ['density', 'Density @ 15°C', hl.density, 'kg/m³', 1, 'ASTM D1250'],
       ['flash', 'Flash Point', hl.flash_f, '°F', 1, `OMS (${cfg.flash_method})`],
       ['pour', 'Pour Point', hl.pour_f, '°F', 1, `OMS (${cfg.pour_method})`],
       ['alsi', 'Al + Si (Cat Fines)', hl.alsi, 'mg/kg', 1, cfg.missing_spec_mode === 'zero_trace' ? 'Mass-wt (0 cutter)' : 'Mass-wt'],
       ['water', 'Water', hl.water, 'vol%', 2, 'Vol-wt'],
-      ['sediment', 'TSP / Sediment', hl.sediment, 'wt%', 2, 'Mass-wt'],
+      ...Object.entries(SEDIMENT_ASSAYS).map(([k, label]) => {
+        const { value } = sedimentReadout(evalRes, k);
+        return [k, label, value, 'wt%', 4, value == null ? 'No matching input baseline' : 'Planning baseline on represented input mass only'];
+      }),
       ['carbon', 'Carbon Residue (MCR)', hl.carbon, 'wt%', 2, 'Mass-wt'],
       ['ccai', 'CCAI', hl.ccai, '', 0, 'ISO 8217'],
     ];
     for (const [k, lbl, val, unit, dp, basis] of qDefs) {
       const rawLim = cl[k] || {};
       const lim = normalizeTargetLim(k, rawLim) || {};
-      if (val == null && lim.min == null && lim.max == null && !['sulfur', 'visc50', 'api', 'flash', 'pour', 'alsi'].includes(k)) continue;
+      const observedInput = isSedimentAssay(k) && comps.some((c) => c.volume_bbl > 0 && c.specs?.some((s) => s.key === k));
+      if (val == null && lim.min == null && lim.max == null && !observedInput && !['sulfur', 'visc50', 'api', 'flash', 'pour', 'alsi'].includes(k)) continue;
       const vInfo = computeTargetVariance(k, val, rawLim, dp, unit);
-      rows.push({
-        cells: [lbl, val ?? '—', unit, lim.min ?? '', lim.max ?? '', vInfo.text === '—' ? '' : vInfo.text, basis],
-      });
+      const { coverage } = isSedimentAssay(k) ? sedimentReadout(evalRes, k) : {};
+      rows.push({ cells: [lbl, val ?? '—', unit, lim.min ?? '', lim.max ?? '', vInfo.text === '—' ? '' : vInfo.text, basis,
+        ...(isSedimentAssay(k) ? [coverage ?? 'Unavailable', coverage != null ? 100 - coverage : 'Unavailable'] : [])] });
     }
 
     rows.push({ cells: [] }, { s: 2, cells: ['3. BLEND ASSUMPTIONS'] });
-    rows.push({ cells: [{ v: 'Viscosity Model', s: 2 }, cfg.visc_basis, '', { v: 'Walther Slope B', s: 2 }, cfg.walther_slope] });
+    rows.push({ cells: [{ v: 'Viscosity Model', s: 2 }, viscLabel, '', { v: 'Walther Slope B', s: 2 }, cfg.walther_slope] });
     rows.push({ cells: [{ v: 'Flash Correlation', s: 2 }, cfg.flash_method, '', { v: 'Pour Correlation', s: 2 }, cfg.pour_method] });
-    rows.push({ cells: [{ v: 'Unreported Trace Specs', s: 2 }, cfg.missing_spec_mode, '', { v: 'Non-Detect (<X)', s: 2 }, cfg.censored_mode] });
+    rows.push({ cells: [{ v: 'Unreported Trace Specs (excludes sediment)', s: 2 }, cfg.missing_spec_mode, '', { v: 'Non-Detect (<X)', s: 2 }, cfg.censored_mode] });
     rows.push({ cells: [{ v: 'Volume Shrinkage (%)', s: 2 }, hl.shrinkage_pct ?? cfg.shrinkage_pct ?? 0, '', { v: 'Shore Tank Drain Floor', s: 2 }, cfg.drain_floor_mode] });
     rows.push({
       cells: [
@@ -5937,11 +6600,23 @@ export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
       ],
     });
 
-    sheets.push(['Blend Sheet', buildSheetXml(rows, [5, 11, 26, 15, 13, 10, 12, 10, 18, 12, 11, 10, 16, 13, 11, 11, 13])]);
+    sheets.push(['Blend Sheet', buildSheetXml(rows, [33, 18, 26, 15, 13, 32, 52, 23, 36, 12, 11, 10, 16, 13, 11, 11, 13, 21, 24, 28, 26, 24, 22])]);
+    const inputRows = comps.flatMap((c) => (c.specs || []).filter((s) => isSedimentAssay(s.key)).map((s) => {
+      const { value, evidence, coverage } = sedimentInputDisplay(c, s);
+      return { cells: [c.label, c.source_kind, SEDIMENT_ASSAYS[s.key], s.reported_label || s.label, value, s.unit, evidence,
+        coverage, s.method, s.procedure, s.sample_id, s.coa_revision, s.replicate_id, c.coa_id, s.source_document_id] };
+    }));
+    if (inputRows.length) sheets.push(['Sediment Inputs', buildSheetXml([{ s: 3, cells: [
+      'Stream', 'Source', 'Assay', 'Reported name', 'Reading', 'Unit', 'Evidence', 'Represented mass of this input (%)',
+      'Method', 'Procedure', 'Sample ID', 'COA revision', 'Replicate', 'COA ID', 'Source document ID',
+    ] }, ...inputRows], [30, 20, 32, 32, 18, 12, 44, 23, 24, 21, 24, 18, 16, 14, 20])]);
 
-    if (evalRes?.sweep?.points?.length) {
+    if (evalRes?.sensitivity) {
+      const { rows, widths } = sensitivitySheet(evalRes.sensitivity, comps, viscLabel);
+      sheets.push(['Blend Sensitivity', buildSheetXml(rows, widths)]);
+    } else if (evalRes?.sweep?.points?.length) {
       const swRows = [
-        { s: 3, cells: ['Stream A %', 'Stream A (bbl)', 'Stream B (bbl)', 'Visc 50 (Refutas)', 'Visc 50 (Linear)', 'Sulfur (wt%)', 'API (°API)', 'Flash (°F)', 'Pour (°F)', 'Cost ($/bbl)'] },
+        { s: 3, cells: ['Stream A %', 'Stream A (bbl)', 'Stream B (bbl)', `Visc @ 50°C (cSt) · ${viscLabel}`, 'Visc @ 50°C (cSt) · Linear volume average (unadjusted)', 'Sulfur (wt%)', 'API (°API)', 'Flash (°F)', 'Pour (°F)', 'Cost ($/bbl)'] },
         ...evalRes.sweep.points.map((p) => ({
           cells: [
             { v: (p.pct_a || 0) / 100, s: 4 },
@@ -5950,23 +6625,25 @@ export function buildFallbackBlendXlsxBytes({ hubOnly = false } = {}) {
           ],
         })),
       ];
-      sheets.push(['Mixing Curve', buildSheetXml(swRows, [13, 15, 15, 18, 18, 13, 12, 12, 12, 13])]);
+      sheets.push(['Mixing Curve', buildSheetXml(swRows, [13, 15, 15, 58, 52, 13, 12, 12, 12, 13])]);
     }
   }
 
   if (blendsList?.length && (hubOnly || blendsList.some((b) => b.status !== 'archived'))) {
     const bRows = [
-      { s: 3, cells: ['Blend Code', 'Name', 'Status', 'Mode', 'Blend Date', 'Grade', 'Receiving Tank', 'Total (bbl)', 'Total (mt)', 'API', 'Visc 50', 'Sulfur %', 'Flash °F', 'Pour °F', 'Al+Si'] },
+      { s: 3, cells: ['Blend Code', 'Name', 'Status', 'Mode', 'Blend Date', 'Grade', 'Receiving Tank', 'Total (bbl)', 'Total (mt)', 'API', 'Visc @ 50°C (cSt)', 'Sulfur %', 'Flash °F', 'Pour °F', 'Al+Si', 'Viscosity method / basis', 'Sediment planning baselines (unverified)'] },
       ...blendsList.filter((b) => b.status !== 'archived').map((b) => ({
         cells: [
           b.blend_code, b.name, b.status, b.blend_mode, b.target_date, b.target_grade || '',
           b.receiving_tank_id || '', b.total_bbl ?? '', b.total_mt ?? '',
           b.headline?.api ?? '', b.headline?.visc50 ?? '', b.headline?.sulfur ?? '',
           b.headline?.flash_f ?? '', b.headline?.pour_f ?? '', b.headline?.alsi ?? '',
+          viscosityMethodLabel(b.model_config?.visc_basis),
+          savedSedimentSummary(b).join('; '),
         ],
       })),
     ];
-    sheets.push(['Saved Blends', buildSheetXml(bRows, [14, 28, 12, 12, 12, 9, 14, 13, 11, 10, 12, 12, 11, 11, 11])]);
+    sheets.push(['Saved Blends', buildSheetXml(bRows, [14, 28, 12, 12, 12, 9, 14, 13, 11, 10, 19, 12, 11, 11, 11, 44, 80])]);
   }
 
   if (ctx?.tanks?.length) {
@@ -6056,20 +6733,18 @@ export async function exportCharybdisXlsx() {
 
   const payload = hubOnly
     ? { hub_only: true, target_date: dateRef }
-    : {
-        ...draft,
-        sweep: draft.components.length >= 2
-          ? { comp_a_idx: chartState.compA, comp_b_idx: chartState.compB }
-          : null,
-      };
+    : evaluationPayload();
 
-  const res = await fetch('/api/charybdis/calc/export.xlsx', {
+  // An older, still-running API can return HTTP 200 for a sheet that calls
+  // generic sediment "TSP" and awards headroom. Never forward that legacy sheet.
+  const legacy = !hubOnly && evalRes != null && !Object.hasOwn(evalRes, 'sediment_evidence');
+  const res = legacy ? null : await fetch('/api/charybdis/calc/export.xlsx', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-FOT-Client': CLIENT },
     body: JSON.stringify(payload),
   });
 
-  if (res.ok) {
+  if (res?.ok) {
     const named = /filename\*?=(?:utf-8'')?"?([^";]+)"?/i.exec(res.headers.get('Content-Disposition') || '');
     const fname = named ? decodeURIComponent(named[1]) : fallbackName;
     triggerBlobDownload(await res.blob(), fname);
@@ -6077,11 +6752,9 @@ export async function exportCharybdisXlsx() {
     return fname;
   }
 
-  if (res.status === 404) {
+  if (legacy || res.status === 404) {
     // Seamless client-side .xlsx generation if run_tracker.pyw has not been restarted yet
-    if (!hubOnly && !evalRes && draft.components.length) {
-      await runEvaluate();
-    }
+    if (!hubOnly && !(await runEvaluate())) throw new Error('Current recipe could not be evaluated for export.');
     const bytes = buildFallbackBlendXlsxBytes({ hubOnly });
     const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     triggerBlobDownload(blob, fallbackName);

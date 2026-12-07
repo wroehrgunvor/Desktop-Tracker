@@ -7,6 +7,7 @@ import { state, on, refreshBoard } from './state.js';
 import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, options, toast, parseNumber } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { renderOilFlowMap } from './terminal_flow_map.js';
+import { reviewSource, showImportResult } from './import_review.js';
 
 const root = () => document.getElementById('view-terminal');
 
@@ -100,10 +101,6 @@ export async function importDockSchedulerText(text, { switchToTab = false, setVi
     auto_link: true,
     apply_to_movements: true,
   });
-  toast(
-    `BOSTCO Dock Log: ${res.rows_parsed} visit(s) (+${res.rows_inserted} new, ${res.rows_updated} updated) · ${res.matched_movements} matched to HELM`,
-    { timeout: 7500 },
-  );
   await refreshBoard();
   if (switchToTab && setView) {
     subTab = 'portal';
@@ -112,6 +109,8 @@ export async function importDockSchedulerText(text, { switchToTab = false, setVi
   } else if (isTerminalPopout() || state.view === 'terminal') {
     await reloadOverview({ quiet: true });
   }
+  showImportResult('Dock log import', res.integration,
+    `${res.rows_parsed} visits: ${res.rows_inserted} new, ${res.rows_updated} updated, ${res.rows_skipped} unchanged.`);
   return res;
 }
 
@@ -182,6 +181,14 @@ function applyFocusPayload(detail) {
   reloadOverview({ quiet: true });
 }
 
+// On-map handoffs can start in a different Terminal subsection, including in the
+// detached window. Only applyFocusPayload changes these fields; the other filters stay put.
+export const terminalContext = () => ({ subTab, mapDate, selectedTankId, selectedCorridor, highlightMoveId });
+export async function restoreTerminal(ctx) {
+  ({ subTab, mapDate, selectedTankId, selectedCorridor, highlightMoveId } = ctx);
+  await reloadOverview({ quiet: true });
+}
+
 export function openOrRouteTerminal(detail, setView) {
   if (!isTerminalPopout() && hasOpenPeer('terminal')) {
     postBus('terminal-focus', detail || {});
@@ -199,14 +206,9 @@ export function showTerminal() {
   reloadOverview();
 }
 
-function routeToMovement(movementId) {
+function routeToMovement(movementId, target = { key: 'terminal' }) {
   if (!movementId) return;
-  if (isTerminalPopout()) {
-    postBus('open-movement-main', { movementId });
-    toast('Opened movement in main HELM window');
-  } else {
-    document.dispatchEvent(new CustomEvent('open-movement', { detail: movementId }));
-  }
+  document.dispatchEvent(new CustomEvent('open-movement', { detail: { movementId, target } }));
 }
 
 export async function exportTerminalXlsx() {
@@ -223,11 +225,8 @@ export async function uploadLineSegmentCsvFiles(files, { switchToTab = false, se
   for (const f of files) form.append('files', f, f.name);
   try {
     const body = await api('/bostco/line-segments/import', { method: 'POST', form });
-    toast(
-      `BOSTCO Line Segment CSV: +${body.rows_inserted} new segment(s), ${body.rows_skipped} duplicate(s) skipped`
-      + (body.auto_linked_orders ? `, ${body.auto_linked_orders} order(s) auto-linked` : ''),
-      { timeout: 7500 },
-    );
+    showImportResult('Line CSV import', body.integration,
+      `${body.rows_inserted} new segments, ${body.rows_updated} updated, ${body.rows_skipped} unchanged.`);
     await refreshBoard();
     if (switchToTab && setView) {
       subTab = 'portal';
@@ -411,10 +410,9 @@ function renderSwimlaneSchedule() {
         h('b', {}, `⚠ ${alerts.length} schedule alert${alerts.length > 1 ? 's' : ''}`),
         h('span', { class: 'muted' }, `— ${alerts[0].move_code}: ${alerts[0].title}${alerts.length > 1 ? ` (+${alerts.length - 1} more)` : ''}`)),
       h('div', { class: 'tm-inline-alerts' },
-        alerts.map((a) => h('div', {
-          class: `tm-inline-alert ${a.severity}`,
-          onclick: () => { highlightMoveId = a.movement_id; mapDate = a.move_date; render(); },
-          ondblclick: () => routeToMovement(a.movement_id),
+        alerts.map((a) => h('button', {
+          class: `tm-inline-alert ${a.severity}`, type: 'button', title: 'Open this movement at the affected field',
+          onclick: () => routeToMovement(a.movement_id, { key: 'terminal', rule: a.rule }),
         },
           h('span', { class: `pill ${a.severity === 'danger' ? 'danger' : 'warn'}` }, a.move_code),
           h('b', {}, a.title),
@@ -762,7 +760,7 @@ function renderDelaySubview() {
             style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '2px 0', fontSize: '12px' },
           },
             h('span', {}, h('b', {}, u.move_code), ` · ${u.transport || u.location} (${u.berth_wait_hours ? `Wait ${u.berth_wait_hours}h` : `Pause ${u.pause_hours}h`})`),
-            h('button', { class: 'btn xs', onclick: () => routeToMovement(u.movement_id) }, 'Log cause →')))
+            h('button', { class: 'btn xs', onclick: () => routeToMovement(u.movement_id, { key: 'log_delay' }) }, 'Log cause →')))
         : byLoc.map((l) => h('div', { class: 'tm-pareto-row' },
             h('b', {}, l.location),
             h('div', { class: 'tm-pareto-track' }, h('div', { class: 'tm-pareto-fill', style: { width: `${(l.hours / maxLocH) * 100}%` } })),
@@ -831,7 +829,7 @@ function renderDelaySubview() {
                 h('th', {}, 'Clause & Operational Summary'),
                 h('th', {}))),
               h('tbody', {}, filtered.map((d) => h('tr', {
-                onclick: d.movement_id ? () => routeToMovement(d.movement_id) : null,
+                onclick: d.movement_id ? () => routeToMovement(d.movement_id, { key: 'delays' }) : null,
               },
                 h('td', {}, h('b', {}, d.location || 'BOSTCO')),
                 h('td', {},
@@ -1020,10 +1018,11 @@ function renderPortalSubview() {
                   options(bostcoMoveChoices, e.movement_id ? String(e.movement_id) : ''));
                 linkSel.addEventListener('change', async () => {
                   try {
-                    await post(`/bostco/dock-log/${e.id}/link`, {
+                    const res = await post(`/bostco/dock-log/${e.id}/link`, {
                       movement_id: linkSel.value ? Number(linkSel.value) : null,
                       apply_to_movement: true,
                     });
+                    showImportResult('Dock visit link', res.integration, res.movement_id ? '' : 'Visit unlinked; repeat imports will keep it unlinked.');
                     await refreshBoard();
                     await reloadOverview({ quiet: true });
                   } catch (err) {
@@ -1049,7 +1048,8 @@ function renderPortalSubview() {
                       ? h('span', { class: e.berth_wait_hrs >= 6 ? 'neg' : '' }, `${fmtNum(e.berth_wait_hrs, 1)}h`)
                       : '—'),
                   h('td', { class: 'mono small' },
-                    `${shortTs(e.start_at)} → ${e.finish_missing ? `${shortTs(e.hose_off_at)}*` : shortTs(e.finish_at)}`),
+                    `${shortTs(e.start_at)} → ${e.finish_missing ? 'finish unknown' : shortTs(e.finish_at)}`,
+                    e.hose_off_at ? h('div', { class: 'small muted' }, `Hose off: ${shortTs(e.hose_off_at)}`) : null),
                   h('td', { class: 'num mono small' },
                     e.pre_pump_hrs != null
                       ? h('span', { class: e.pre_pump_hrs >= 4 ? 'neg' : '' }, `${fmtNum(e.pre_pump_hrs, 1)}h`)
@@ -1060,6 +1060,7 @@ function renderPortalSubview() {
                   h('td', {},
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
                       linkSel,
+                      h('button', { class: 'btn xs', onclick: () => reviewSource('dock', e.id) }, 'Review'),
                       e.movement_id ? h('button', {
                         class: 'btn xs',
                         title: `Open ${e.move_code} in Movement Drawer`,
@@ -1156,9 +1157,15 @@ function renderScadaAndShellElements() {
                 const linkSel = h('select', { style: { maxWidth: '210px', fontSize: '11.5px', padding: '2px 5px' } },
                   options(bostcoMoveChoices, o.movement_id ? String(o.movement_id) : ''));
                 linkSel.addEventListener('change', async () => {
-                  await post(`/bostco/orders/${o.order_nbr}/link`, { movement_id: linkSel.value ? Number(linkSel.value) : null, fill_milestones: true });
-                  await refreshBoard();
-                  await reloadOverview({ quiet: true });
+                  try {
+                    const res = await post(`/bostco/orders/${o.order_nbr}/link`, { movement_id: linkSel.value ? Number(linkSel.value) : null, fill_milestones: true });
+                    showImportResult('Line order link', res.integration, res.movement_id ? '' : 'Order unlinked; repeat imports will keep it unlinked.');
+                    await refreshBoard();
+                    await reloadOverview({ quiet: true });
+                  } catch (err) {
+                    linkSel.value = o.movement_id || '';
+                    toast(err.message, { kind: 'error' });
+                  }
                 });
                 const routingTag = o.is_jumpered && o.dock_id
                   ? h('span', { class: 'pill warn', style: { marginLeft: '4px' }, title: o.routing_note || `Jumpered to ${o.dock_id}` }, `→ ${o.dock_id} jump`)
@@ -1173,7 +1180,7 @@ function renderScadaAndShellElements() {
                   h('td', {}, h('span', { class: 'pill', title: o.routing_note || '' }, o.corridor_name || o.corridor_id), routingTag, o.containers ? ` ${o.containers}` : ''),
                   h('td', { class: 'num mono' }, fmtNum(o.total_linefill_bbl)),
                   h('td', { class: 'mono small desc', title: o.route_chain }, o.route_chain),
-                  h('td', {}, linkSel));
+                  h('td', {}, linkSel, ' ', h('button', { class: 'btn xs', onclick: () => reviewSource('line', o.order_nbr) }, 'Review')));
               })))
           : h('div', { class: 'empty' }, 'Drop Kinder Morgan Line Segment.csv above to link SCADA orders and closeout timestamps to HELM movements.'))),
   ];

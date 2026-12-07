@@ -161,6 +161,11 @@ table.coa-list td.coa-file .fname { overflow: hidden; text-overflow: ellipsis; w
 .coa-dialog .coa-file-line .fname { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }
 .coa-dialog .form-grid { margin-bottom: 14px; }
 .coa-dialog textarea { width: 100%; }
+.coa-reading-details { margin: 3px 0; color: var(--muted); font-size: 11px; }
+.coa-reading-details summary { cursor: pointer; }
+.coa-reading-details label { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+.coa-reading-details label input[type="text"] { flex: 1; min-width: 90px; }
+.coa-reading-details label input[type="checkbox"] { width: auto; }
 .unit-move-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 5px 8px; border-radius: 5px; background: #f1f5f9; border: 1px solid var(--line);
@@ -204,7 +209,7 @@ table.sub.platts-table tr.row-warn td { background: #fffbeb; }
   display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 700; white-space: nowrap;
 }
 .platts-st.ok { background: #dcfce7; color: #166534; }
-.platts-st.warn { background: #fef3c7; color: #92400e; }
+.platts-st.warn, .platts-st.unverified { background: #fef3c7; color: #92400e; }
 .platts-st.slider { background: #ede9fe; color: #5b21b6; }
 .platts-st.fail { background: #fee2e2; color: #991b1b; }
 

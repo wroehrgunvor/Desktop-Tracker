@@ -352,7 +352,8 @@ ASTM D5762 Nitrogen 2,300 ppmw
         self.assertEqual(s1["pour"], ("0", "°C"))
         self.assertEqual(s1["h2s"], ("<0.40", "mg/kg"))
         self.assertEqual(s1["h2s_vapor"], ("<5", "ppm"))
-        self.assertEqual(s1["chlorides"], ("<2", "mg/kg"))
+        self.assertEqual(s1["organic_chlorides"], ("<2", "mg/kg"))
+        self.assertNotIn("chlorides", s1)  # D4929 is not a total-chloride test
         self.assertEqual(s1["nitrogen"], ("2300", "mg/kg"))
         # Censored non-detect metals (<1, <3) are NOT summed into metals_total
         self.assertEqual(coa.metals_breakdown(r1["specs"])["metals_total"], 14.0)
@@ -378,7 +379,7 @@ ASTM D4929 Organic Chloride Concentration 8.3 ppmw
         self.assertEqual(s2["flash"], ("54.5", "°C"))
         self.assertEqual(s2["pour"], ("5.0", "°F"))
         self.assertEqual(s2["potassium"], ("7.000", "mg/kg"))
-        self.assertEqual(s2["chlorides"], ("8.3", "mg/kg"))
+        self.assertEqual(s2["organic_chlorides"], ("8.3", "mg/kg"))
 
         # 3. Bureau Veritas 2-barge Marathon HSFO ("MMLP 327 / MMLP 328", 6-line split mm / ²/ / s cell for Viscosity)
         bv_barge = """Bureau Veritas Commodities and Trade Inc.

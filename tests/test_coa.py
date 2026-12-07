@@ -161,7 +161,8 @@ Naphthalene mg/kg 6784
             "flash": (">220", "°F"),
             "pour": ("43", "°F"),
             "water": ("0.10", "vol%"),
-            "sediment": ("0.13", "wt%"),
+            "tsa": ("0.13", "wt%"),
+            "tsp": ("0.17", "wt%"),
             "ash": ("0.042", "wt%"),
             "carbon": ("4.8", "wt%"),
             "vanadium": ("13", "mg/kg"),
@@ -420,6 +421,33 @@ class CoaApiTest(unittest.TestCase):
         conn.close()
         self.assertIn("coas", tables)
         self.assertEqual(list(self.tmp.glob("**/older_before_*")), [])  # additive: no upgrade step, so no safety copy
+
+    def test_sediment_method_round_trip_tank_and_parcel(self):
+        body = ("Sample ID: HB-3\nCertificate Revision: 5\n"
+                "ASTM D4870 Potential Total Sediment Pending %m/m\n"
+                "ASTM D4870 Accelerated Total Sediment 0.11 %m/m")
+        with self.TestClient(self.app, client=("127.0.0.1", 50003)) as c:
+            doc_id = self.drop(c, "HB-3 v5.txt", body, doc_type="COA")["document_id"]
+            specs = c.get(f"/api/coas/read/{doc_id}").json()["specs"]
+            payload = {"document_id": doc_id, "specs": specs, "sample_date": "2026-11-16", "tank_id": "30-1"}
+            self.assertEqual(c.post("/api/coas", json=payload).status_code, 200)
+            saved = c.get(f"/api/coas/read/{doc_id}").json()["existing"]["specs"]
+            self.assertEqual(saved, specs)
+            self.assertEqual([(s["key"], s["value"], s["status"], s["method"], s["sample_id"], s["coa_revision"])
+                              for s in saved], [
+                ("tsp", "Pending", "pending", "ASTM D4870", "HB-3", "5"),
+                ("tsa", "0.11", "reported", "ASTM D4870", "HB-3", "5")])
+
+            move = self.movement(c, "2026-11-16", 2000, tank="30-1")
+            r = c.post(f"/api/movements/{move['id']}/units",
+                       json={"unit_type": "BARGE", "name": "HB-3", "specs": specs})
+            self.assertEqual(r.status_code, 200, r.text)
+            unit = r.json()["delivery_units"][0]
+            saved = unit["specs"]
+            saved[1].update(value="0.12", user_override=True)
+            r = c.put(f"/api/delivery-units/{unit['id']}", json={"specs": saved})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(c.get(f"/api/movements/{move['id']}").json()["delivery_units"][0]["specs"], saved)
 
 
 if __name__ == "__main__":

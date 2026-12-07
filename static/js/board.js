@@ -17,6 +17,7 @@ let els = null;
 // What each guardrail is called on screen. Order = order of the "Attention" chips.
 export const ISSUES = [
   { code: 'platts_spec', label: 'Platts spec' },
+  { code: 'platts_verify', label: 'Platts verification' },
   { code: 'bostco_tsa', label: 'TSA / H2S' },
   { code: 'bostco_lockout', label: 'Terminal blocker' },
   { code: 'tank_limit', label: 'Tank limit' },
@@ -63,6 +64,12 @@ function renderAll() {
 function applyFilters() {
   buildFilters();
   renderAll();
+}
+
+export const boardContext = () => ({ ...state.filters, stages: [...state.filters.stages] });
+export function restoreBoard(ctx) {
+  Object.assign(state.filters, ctx, { stages: new Set(ctx.stages) });
+  applyFilters();
 }
 
 // ---------------------------------------------------------------- tank strip

@@ -1,4 +1,4 @@
-import { get, post, del } from './api.js';
+import { get, post, del, download } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
 import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, parseISO, iso, toast, parseNumber, niceTicks, shortT4 } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
@@ -118,6 +118,11 @@ function buildToolbar() {
       title: gaugeDates.length ? `Show/hide month-end gauge history (latest: ${fmtDate(gaugeDates[0], true)})` : 'Show/hide month-end gauge history',
       onclick: () => { opts.gaugesOpen = !opts.gaugesOpen; buildToolbar(); renderGrid(lastGauges); if (opts.chartsOpen) renderChart(); },
     }, `Gauges (${gaugeDates.length})`),
+    h('button', {
+      class: 'btn',
+      title: 'Export an Excel snapshot (.xlsx) of each tank\'s volume and all specs from its most recent COA on a chosen date',
+      onclick: () => snapshotModal(),
+    }, '⬇ Export snapshot…'),
     h('button', { class: 'btn primary', title: 'Enter the physical month-end gauge for each tank', onclick: () => gaugeModal() }, 'Enter gauge…'));
 }
 
@@ -366,20 +371,30 @@ function renderGrid(gauges) {
       d.date === data.today ? 'today-day' : d.date < data.today ? 'past' : '',
       d.moves.length ? 'has-moves' : 'quiet',
     ].join(' ');
-    const first = d.moves[0];
+    const showDay = () => document.dispatchEvent(new CustomEvent('show-date', { detail: d.date }));
     return h('tr', {
       class: cls,
       title: d.moves.length ? `${d.moves.map((m) => `${movementById(m.id)?.t4_number || m.code}${m.potential ? ' (potential)' : ''}: ${(m.description || '').split('\n')[0]}`).join('\n')}\n\nClick to see these on the Operations Board` : '',
-      onclick: () => { if (d.moves.length) document.dispatchEvent(new CustomEvent('show-date', { detail: d.date })); },
+      onclick: () => { if (d.moves.length) showDay(); },
     },
-      h('td', { class: 'date-cell' }, h('span', { class: 'dow' }, dow(d.date)), fmtDate(d.date),
+      h('td', { class: 'date-cell' }, h('span', { class: 'dow' }, dow(d.date)),
+        d.moves.length ? h('button', {
+          class: 'btn xs', title: `Show all movements for ${fmtDate(d.date, true)} on the Operations Board`,
+          onclick: (e) => { e.stopPropagation(); showDay(); },
+        }, fmtDate(d.date)) : fmtDate(d.date),
         d.date === data.today ? h('span', { class: 'rel-tag today' }, 'Today') : null,
         d.gauges ? h('span', { class: 'g-tag', title: 'Month-end gauge entered' }, 'Gauge') : null),
       // each movement leads with its T4 number, the way it is known on the desk
-      h('td', { class: 'moves-cell' }, d.moves.map((m, i) => [
+      h('td', { class: 'moves-cell', style: { whiteSpace: 'normal' } }, d.moves.map((m, i) => [
         i ? h('span', { class: 'sep' }, '·') : null,
-        t4Of(m) ? h('span', { class: 't4-tag' }, t4Of(m)) : null,
-        h('span', { class: m.potential ? 'tentative' : '' }, (m.description || m.code).split('\n')[0]),
+        h('button', {
+          class: 'btn xs', style: { whiteSpace: 'normal', textAlign: 'left' }, title: `Open ${m.code}`,
+          onclick: (e) => {
+            e.stopPropagation();
+            document.dispatchEvent(new CustomEvent('open-movement', { detail: { movementId: m.id } }));
+          },
+        }, t4Of(m) ? h('span', { class: 't4-tag' }, t4Of(m)) : null,
+        h('span', { class: m.potential ? 'tentative' : '' }, (m.description || m.code).split('\n')[0])),
       ])),
       tanks.map((t, k) => {
         const gg = d.gauges?.[t.id];
@@ -452,6 +467,124 @@ function renderGrid(gauges) {
 function lastDayOfPrevMonth(today) {
   const d = parseISO(today);
   return iso(new Date(d.getFullYear(), d.getMonth(), 0));
+}
+
+function lastDayOfMonth(today) {
+  const d = parseISO(today);
+  return iso(new Date(d.getFullYear(), d.getMonth() + 1, 0));
+}
+
+function headlineSpecs(c) {
+  if (!c) return '';
+  const m = c.spec_map || {};
+  const parts = [];
+  if (m.api != null || c.api != null) parts.push(`API ${m.api ?? c.api}`);
+  if (m.visc50 != null) parts.push(`Visc50 ${m.visc50}`);
+  if (m.sulfur != null) parts.push(`S ${m.sulfur}%`);
+  return parts.join(' · ');
+}
+
+export async function snapshotModal(date) {
+  const today = state.meta.today;
+  let day = date || today;
+  let includePotential = opts.potential;
+  let seq = 0;
+
+  const dateInput = h('input', { type: 'date', value: day });
+  const potInput = h('input', { type: 'checkbox', checked: includePotential });
+  const summaryHost = h('div', { class: 'snap-summary' });
+  const tableHost = h('div');
+
+  const quickBtn = (label, target) => h('button', {
+    type: 'button',
+    class: 'btn xs',
+    onclick: () => {
+      day = target;
+      dateInput.value = day;
+      loadPreview();
+    },
+  }, label);
+
+  const loadPreview = async () => {
+    if (!day) return;
+    const mine = ++seq;
+    setChildren(tableHost, h('div', { class: 'empty' }, `Loading snapshot for ${fmtDate(day, true)}…`));
+    try {
+      const q = new URLSearchParams({ on: day, include_potential: String(includePotential) });
+      const snap = await get(`/projection/snapshot?${q}`);
+      if (mine !== seq) return;
+      const tot = snap.totals || {};
+      setChildren(summaryHost,
+        h('span', {}, h('b', {}, fmtDay(snap.as_of_date)), snap.is_future ? h('span', { class: 'tag', style: { marginLeft: '6px' } }, 'projected') : null),
+        h('span', { class: 'muted' }, `Total ${fmtNum(tot.total_bbl, 0)} bbl (LSFO ${fmtNum(tot.lsfo_bbl, 0)} · HSFO ${fmtNum(tot.hsfo_bbl, 0)})`),
+        h('span', { class: 'muted' }, `${tot.tanks_with_coa ?? 0} / ${tot.total_tanks ?? snap.tanks.length} tanks with COA`));
+
+      setChildren(tableHost, h('table', { class: 'sub snap-preview' },
+        h('thead', {}, h('tr', {},
+          h('th', {}, 'Tank'),
+          h('th', { class: 'num' }, 'Volume (bbl)'),
+          h('th', {}, 'Volume basis'),
+          h('th', {}, 'Most recent COA'),
+          h('th', { class: 'num' }, 'Specs'),
+          h('th', {}, 'Headline & freshness'))),
+        h('tbody', {}, snap.tanks.map((t) => {
+          const c = t.coa;
+          const rec = c?.received_since?.total_bbl || 0;
+          const volCls = t.limit_state === 'danger' ? 'neg' : t.limit_state === 'warning' ? 'warn-text' : '';
+          return h('tr', {},
+            h('td', {}, h('b', {}, t.id), ' ', h('span', { class: `grade-tag grade-${t.grade}` }, t.grade)),
+            h('td', { class: `num ${volCls}`, style: { fontWeight: '600' } }, fmtNum(t.volume_bbl, 2)),
+            h('td', { class: 'small muted' }, t.volume_basis),
+            h('td', {}, c
+              ? [fmtDate(c.sample_date, true), c.lab ? h('span', { class: 'small muted' }, ` · ${c.lab}`) : null]
+              : h('span', { class: 'muted' }, 'No COA on or before date')),
+            h('td', { class: 'num' }, c ? String(c.spec_count) : '—'),
+            h('td', { class: 'small' },
+              c ? [
+                headlineSpecs(c) ? h('span', { class: 'muted' }, headlineSpecs(c)) : h('span', { class: 'muted' }, 'No numeric headline specs'),
+                rec > 0 ? h('span', { class: 'tag after-coa', style: { marginLeft: '6px' }, title: 'Volume received after this COA sample date' }, `+${fmtNum(rec, 0)} bbl since COA`) : null,
+              ] : '—'));
+        }))));
+    } catch (err) {
+      if (mine !== seq) return;
+      setChildren(summaryHost);
+      setChildren(tableHost, h('div', { class: 'note warn' }, err.message));
+    }
+  };
+
+  dateInput.addEventListener('change', () => { day = dateInput.value; loadPreview(); });
+  potInput.addEventListener('change', () => { includePotential = potInput.checked; loadPreview(); });
+
+  openModal({
+    title: 'Export Tank Projection Snapshot (.xlsx)',
+    wide: true,
+    body: h('div', {},
+      h('div', { class: 'note' },
+        'Exports an unlocked 3-sheet Excel workbook (', h('b', {}, 'Tank Snapshot'), ', ', h('b', {}, 'Specs Matrix'), ', and ', h('b', {}, 'All COA Readings'),
+        ') with each tank\'s end-of-day volume and every spec from its most recent COA sampled on or before the selected date.'),
+      h('div', { class: 'snap-controls' },
+        h('label', {}, 'Snapshot date', dateInput),
+        h('div', { class: 'group seg' },
+          quickBtn('Today', today),
+          quickBtn('Prev month-end', lastDayOfPrevMonth(today)),
+          quickBtn('This month-end', lastDayOfMonth(today))),
+        h('label', { title: 'Include movements ticked "Potential — not yet firm" in the volume balance' }, potInput, 'Include potential')),
+      summaryHost,
+      tableHost),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: '⬇ Export Snapshot (.xlsx)', primary: true, run: async () => {
+          if (!day) throw new Error('Choose a snapshot date first.');
+          const q = new URLSearchParams({ on: day, include_potential: String(includePotential) });
+          const fallback = `Tank_Snapshot_${day}${includePotential ? '' : '_Firm'}.xlsx`;
+          const name = await download(`/projection/snapshot.xlsx?${q}`, fallback);
+          toast(`Exported ${name}`);
+        },
+      },
+    ],
+  });
+  await loadPreview();
 }
 
 export async function gaugeModal(date) {

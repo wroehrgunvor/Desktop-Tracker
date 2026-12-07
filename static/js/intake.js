@@ -5,6 +5,7 @@ import { get, post } from './api.js';
 import { state, refreshBoard } from './state.js';
 import { h, setChildren, options, toast, fmtDate, fmtDateTime, stageName } from './util.js';
 import { openModal } from './modals.js';
+import { showImportResult } from './import_review.js';
 
 const READABLE = /\.(msg|eml|pdf|txt)$/i;
 
@@ -31,7 +32,12 @@ export async function readUploaded(results, { quiet = true } = {}) {
       if (!quiet) toast(`${r.filename}: ${p.reason}`, { kind: 'warn' });
       continue;
     }
-    if (p.kind === 'unknown' || p.nothing_to_do) continue;
+    if (p.kind === 'unknown') continue;
+    if (p.nothing_to_do) {
+      await showImportResult('Document already filed', p.integration, `${p.document.filename} · ${p.target.move_code}`);
+      reviewed += 1;
+      continue;
+    }
     reviewed += 1;
     await reviewDialog(r.document_id, p);
   }
@@ -72,6 +78,7 @@ function reviewDialog(docId, first) {
   return new Promise((resolve) => {
     let p = first;
     let ticked = new Set();
+    let declined = new Set();
     let applyMilestones = true;
     let newFields = {};
     let docType = null;
@@ -81,6 +88,8 @@ function reviewDialog(docId, first) {
     const choiceOf = (x) => (x.target.mode === 'new' ? 'new' : x.target.movement_id ?? '');
     const adopt = (next, keepDocType) => {
       p = next;
+      applyMilestones = true;
+      declined = new Set();
       ticked = new Set(p.changes.filter((c) => c.checked || c.fixed).map((c) => c.id));
       newFields = { ...(p.new_movement || {}) };
       if (!keepDocType || !docType) docType = p.doc_type;
@@ -109,6 +118,10 @@ function reviewDialog(docId, first) {
       if (busy) return;
       const mode = p.target.mode;
       const payload = { kind: p.kind, doc_type: docType, changes: [...ticked], apply_milestones: applyMilestones };
+      payload.expected_link = p.document.movement_id;
+      payload.expected = Object.fromEntries(p.changes.filter((c) => c.token).map((c) => [c.id, c.token]));
+      payload.keep_tokens = [...declined];
+      if (!applyMilestones) payload.keep_tokens.push(...(p.milestone_fills || []).map((r) => r.token));
       if (mode === 'new') {
         if (!newFields.movement_type) { toast('Choose the movement type (vessel, barge, rail…)', { kind: 'warn' }); return; }
         if (!newFields.move_date) { toast('Set the movement date', { kind: 'warn' }); return; }
@@ -124,15 +137,16 @@ function reviewDialog(docId, first) {
       render();
       try {
         const r = await post(`/documents/${docId}/apply`, payload);
-        toast(r.created ? `Created ${r.move_code} from the recap — check it over`
-          : r.applied.length ? `${r.move_code} updated: ${r.applied.join(', ')}`
-          : `${p.mail.is_mail ? 'Email' : 'Document'} filed on ${r.move_code}`);
         await refreshBoard();
+        await showImportResult(r.created ? `Created ${r.move_code}` : `Filed on ${r.move_code}`, r.integration);
         close();
-        document.dispatchEvent(new CustomEvent('open-movement', { detail: r.movement_id }));
+        document.dispatchEvent(new CustomEvent('open-movement', { detail: {
+          movementId: r.movement_id, target: { key: 'documents', documentId: docId },
+        } }));
       } catch (err) {
         busy = false;
         toast(err.message, { kind: 'error', timeout: 8000 });
+        if (mode === 'new' && err.status === 409) await reload(null, p.kind);
         render();
       }
     };
@@ -176,11 +190,15 @@ function reviewDialog(docId, first) {
       }
 
       const changes = p.changes.length ? h('div', { class: 'intake-changes' },
-        h('div', { class: 'intake-h' }, mode === 'new' ? 'It will carry' : 'Changes — untick anything you do not want'),
+        h('div', { class: 'intake-h' }, mode === 'new' ? 'It will carry' : 'Apply selected changes · conflicting values are not preselected'),
         p.changes.map((c) => {
           const said = (v) => (c.id.endsWith('.stage') ? stageName(v) : v);
           const box = h('input', { type: 'checkbox', checked: ticked.has(c.id), disabled: c.fixed });
-          box.addEventListener('change', () => { box.checked ? ticked.add(c.id) : ticked.delete(c.id); renderActions(); });
+          box.addEventListener('change', () => {
+            if (box.checked) { ticked.add(c.id); declined.delete(c.token); }
+            else { ticked.delete(c.id); if (c.token) declined.add(c.token); }
+            renderActions();
+          });
           return h('label', { class: 'intake-change' }, box,
             h('span', { class: 'lbl' }, c.label),
             c.from != null ? h('span', { class: 'was' }, said(c.from)) : null,
@@ -202,6 +220,7 @@ function reviewDialog(docId, first) {
         : null;
 
       const notes = p.notes.map((n) => h('div', { class: 'note' }, n));
+      const needsReview = (p.milestone_review || []).length || p.changes.some((c) => c.conflict && !ticked.has(c.id));
       const actions = h('div', { class: 'intake-actions' });
 
       setChildren(body,
@@ -221,11 +240,15 @@ function reviewDialog(docId, first) {
               h('div', { class: 'f' }, h('label', {}, 'Read as'), kindSel),
               h('div', { class: 'f' }, h('label', {}, 'File as'), typeSel)),
             target)),
-        newForm, changes, milestoneBox, notes, actions);
+        newForm, changes, milestoneBox,
+        ...(p.milestone_review || []).map((r) => h('div', { class: 'note' },
+          `${r.label}: current ${r.current} · source ${r.incoming}. Choose which to keep in the import result.`)),
+        notes, actions);
 
       function renderActions() {
         const n = p.changes.filter((c) => !c.fixed && ticked.has(c.id)).length;
         const msCount = applyMilestones && msEntries.length ? 1 : 0;
+        const keeps = declined.size || (!applyMilestones && msEntries.length);
         let label;
         let disabled = busy;
         if (mode === 'new') label = 'Create movement';
@@ -234,8 +257,8 @@ function reviewDialog(docId, first) {
           label = n ? `Apply ${n} change${n > 1 ? 's' : ''} to ${p.target.move_code}`
             : msCount ? `File & save timestamps on ${p.target.move_code}`
             : !filedHere ? `File on ${p.target.move_code}${p.changes.length ? ' without changes' : ''}`
-            : typeChanges ? 'Save document type' : 'Nothing to change';
-          if (!n && !msCount && filedHere && !typeChanges) disabled = true;
+            : typeChanges ? 'Save document type' : keeps ? 'Save keep choices' : needsReview ? 'Review differences' : 'Nothing to change';
+          if (!n && !msCount && !keeps && filedHere && !typeChanges && !needsReview) disabled = true;
         } else { label = 'Pick a movement first'; disabled = true; }
         actions.replaceChildren(
           h('button', { class: 'btn', onclick: close }, mode === 'choose' && p.document.movement_id == null ? 'Leave in Unassigned' : 'Cancel'),

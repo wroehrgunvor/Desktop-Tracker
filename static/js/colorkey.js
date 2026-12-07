@@ -87,6 +87,7 @@ export function colorKeyBody() {
       group('Deal indicators (right of Movement)',
         h('div', { class: 'ck-chips' },
           h('span', { class: 'ind-tag platts-tag', title: 'Platts window deal' }, 'Platts'),
+          h('span', { class: 'ind-tag platts-tag warn', title: 'Matching assay has not verified the cargo; this is not a confirmed breach' }, 'Platts · TSP unverified'),
           h('span', { class: 'ind-tag platts-tag fail', title: 'Upcoming Platts outbound deal marked to go out of an off-spec tank or barge' }, 'Platts !'),
           h('span', { class: 'ind-tag adj-tag', title: 'API gravity price slider' }, 'A'),
           h('span', { class: 'ind-tag adj-tag', title: 'Viscosity price slider' }, 'V'),

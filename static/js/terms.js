@@ -1,7 +1,8 @@
 // Dedicated Term Contracts tab: contracts identified by Counterparty & Grade first, Active & Upcoming shown by
 // default (past/archived hidden), unified monthly volume & overrides, month-to-month balance rollover, deal-to-deal
 // volume shifts, movement splitting across deals/months, and pre-filled lifting scheduling.
-import { get, post, put, del } from './api.js';
+import { get, post, put, del, upload } from './api.js';
+import { readDocument } from './intake.js';
 import { state, on, refreshBoard } from './state.js';
 import { h, setChildren, fmtNum, fmtQty, fmtDate, options, toast, stageName, parseNumber, parseISO } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
@@ -28,7 +29,16 @@ function shiftMonthStr(ym, delta) {
 }
 
 const termTitle = (t) => t?.title || [t?.counterparty, t?.grade].filter(Boolean).join(' · ') || t?.display_stem || t?.term_stem || 'Term contract';
-const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
+const openMovement = (movementId, dealId) => document.dispatchEvent(new CustomEvent('open-movement', {
+  detail: { movementId, target: dealId ? { key: 'term', dealId } : null },
+}));
+export const termsContext = () => ({ month, filter, query, expanded: [...expanded], scope: [...liftScope] });
+export async function restoreTerms(ctx) {
+  month = ctx.month; filter = ctx.filter; query = ctx.query;
+  expanded.clear(); ctx.expanded.forEach(x => expanded.add(x));
+  liftScope.clear(); ctx.scope.forEach(([k,v]) => liftScope.set(k,v));
+  await showTerms();
+}
 
 function closeAllMenus() {
   for (const d of document.querySelectorAll('details.tc-more[open]')) d.removeAttribute('open');
@@ -49,6 +59,7 @@ export async function focusTerm(detail = {}) {
   if (detail?.month) month = detail.month;
   await showTerms();
   if (detail?.stem) {
+    query = '';
     expanded.add(detail.stem);
     const found = termsData.find((t) => t.term_stem === detail.stem);
     if (found && (found.period_status === 'past' || found.period_status === 'archived')) {
@@ -57,7 +68,8 @@ export async function focusTerm(detail = {}) {
       filter = 'current';
     }
     render();
-    const row = root().querySelector(`tr[data-stem="${CSS.escape(detail.stem)}"]`);
+    const row = (detail.dealId && root().querySelector(`tr[data-lifting="${Number(detail.dealId)}"]`))
+      || root().querySelector(`tr[data-stem="${CSS.escape(detail.stem)}"]`);
     row?.scrollIntoView({ block: 'nearest' });
   }
 }
@@ -685,6 +697,22 @@ async function saveDealPatch(t, dealId, body, msg) {
 }
 
 function liftingRow(t, l, shownM) {
+  const recapPicker = h('input', { type: 'file', class: 'hidden', accept: '.pdf,.msg,.eml,.txt',
+    onchange: async () => {
+      const file = recapPicker.files[0];
+      recapPicker.value = '';
+      if (!file) return;
+      try {
+        const { results } = await upload([file], { movementId: l.movement_id, docType: 'Recap' });
+        const r = results[0];
+        if (r?.status === 'duplicate' && r.linked_to !== l.move_code) {
+          toast(`This file is already on ${r.linked_to || 'another record'}; it was not moved to ${l.move_code}.`, { kind: 'warn' });
+          return;
+        }
+        if (r?.document_id) await readDocument(r.document_id);
+        await refreshBoard();
+      } catch (e) { toast(e.message, { kind: 'error' }); }
+    } });
   const moveMonth = l.move_date.slice(0, 7);
   const shiftedMonth = !!l.term_month && l.term_month !== moveMonth;
   const inMonth = l.effective_month === shownM;
@@ -800,15 +828,15 @@ function liftingRow(t, l, shownM) {
       ].filter(Boolean).join('\n')
     : 'No shore actual recorded yet';
 
-  return h('tr', { class: inMonth ? 'in-month' : 'other-month' },
+  return h('tr', { class: inMonth ? 'in-month' : 'other-month', dataset: { lifting: l.deal_id } },
     h('td', {}, liftNoInput),
     h('td', {}, tradeInput),
-    h('td', { style: { whiteSpace: 'nowrap', cursor: 'pointer' }, title: 'Open movement panel', onclick: () => openMovement(l.movement_id) },
+    h('td', { style: { whiteSpace: 'nowrap', cursor: 'pointer' }, title: 'Open lifting', onclick: () => openMovement(l.movement_id, l.deal_id) },
       fmtDate(l.move_date, true)),
     h('td', {}, qSelect),
     h('td', {}, h('span', { class: `pill stage stage-${l.stage}` }, stageName(l.stage))),
     h('td', {},
-      h('div', { class: 'lift-mv-link', title: `${l.move_code} — click to open movement`, onclick: () => openMovement(l.movement_id) },
+      h('button', { class: 'lift-mv-link linkbtn', title: `${l.move_code} — open this deal leg`, onclick: () => openMovement(l.movement_id, l.deal_id) },
         typeChip(l.movement_type),
         h('span', { class: 'mv-txt' }, (l.description || l.move_code).split('\n')[0]),
         l.transport ? h('span', { class: 'muted small' }, `· ${l.transport}`) : null)),
@@ -826,6 +854,8 @@ function liftingRow(t, l, shownM) {
     h('td', {}, h('div', { class: 'lift-note', title: l.notes || '' }, (l.notes || '').replace(/\n/g, ' · '))),
     h('td', { class: 'num' },
       h('div', { class: 'lift-row-actions' },
+        recapPicker, h('button', { class: 'btn xs', title: `File and review a recap on existing movement ${l.move_code}`,
+          onclick: () => recapPicker.click() }, 'File recap'),
         h('button', {
           class: 'btn xs',
           title: 'Shift volume from or onto another deal in this term',
@@ -1487,7 +1517,8 @@ function scheduleLiftingModal(t) {
     const qty = parseNumber(f.contract_qty.value);
     if (Number.isNaN(qty) || (qty != null && qty < 0)) throw new Error('Quantity is not a valid number');
     const liftRaw = f.lifting_no.value.trim();
-    const created = await post(`/terms/${encodeURIComponent(t.term_stem)}/schedule`, {
+    let created;
+    try { created = await post(`/terms/${encodeURIComponent(t.term_stem)}/schedule`, {
       move_date: f.move_date.value,
       term_month: f.term_month.value,
       term_lifting_no: liftRaw === '' ? null : Number(liftRaw),
@@ -1499,7 +1530,12 @@ function scheduleLiftingModal(t) {
       incoterm: f.incoterm.value || null,
       transport: f.transport.value.trim() || null,
       description: f.description.value.trim() || null,
-    });
+    }); } catch (err) {
+      const match = err.data?.detail;
+      if (!match?.movement_id) throw err;
+      toast(match.message, { kind: 'warn', action: { label: `Open ${match.move_code}`, run: () => { close(); openMovement(match.movement_id, match.deal_id); } } });
+      return true;
+    }
     const newStem = created.deals?.[0]?.term_stem || t.term_stem;
     expanded.delete(t.term_stem);
     expanded.add(newStem);
@@ -1509,9 +1545,33 @@ function scheduleLiftingModal(t) {
     else await showTerms();
   };
 
-  openModal({
+  const matches = h('div', { class: 'term-modal-preview' });
+  function showMatches() {
+    const trade = f.trade_number.value.trim().toUpperCase();
+    const no = f.lifting_no.value.trim();
+    const candidates = [];
+    for (const m of state.board?.movements || []) for (const d of m.deals || []) {
+      const exact = (trade && d.trade_number?.toUpperCase() === trade)
+        || (no && d.term_stem === t.term_stem && d.term_lifting_no === Number(no));
+      const related = (!d.term_stem || d.term_stem === t.term_stem) && m.move_date === f.move_date.value
+        && d.side === t.side && d.counterparty?.toLowerCase() === t.counterparty?.toLowerCase()
+        && d.grade && (t.grade || '').split(', ').includes(d.grade);
+      if (exact || related) candidates.push({ m, d, exact });
+    }
+    candidates.sort((a, b) => Number(!!b.exact) - Number(!!a.exact));
+    matches.hidden = !candidates.length;
+    setChildren(matches, candidates.map(({ m, d, exact }) => h('div', { class: 'pv-row' },
+      h('span', {}, `${exact ? 'Existing lifting' : 'Possible match'}: ${m.move_code} · ${fmtDate(m.move_date)} · ${d.trade_number || fmtQty(d.contract_qty, d.contract_unit)}`),
+      h('button', { class: 'btn xs', onclick: () => { close(); openMovement(m.id, d.id); } }, 'Open'),
+      !d.term_stem ? h('button', { class: 'btn xs', onclick: () => { close(); attachMovementModal(t, d.id); } }, 'Link this leg') : null)));
+  }
+  for (const el of [f.trade_number, f.lifting_no, f.move_date]) el.addEventListener('input', showMatches);
+  f.lifting_no.addEventListener('change', showMatches);
+  showMatches();
+  const close = openModal({
     title: `Schedule Lifting — ${termTitle(t)}`,
     body: h('div', {},
+      matches,
       h('div', { class: 'form-grid' },
         h('div', { class: 'f' }, h('label', {}, 'Move date'), f.move_date),
         h('div', { class: 'f' }, h('label', {}, 'Quota month'), f.term_month),
@@ -1533,7 +1593,7 @@ function scheduleLiftingModal(t) {
 }
 
 /** Attach an already-scheduled movement or unlinked deal leg on the board to this term contract. */
-function attachMovementModal(t) {
+function attachMovementModal(t, selectedDealId = null) {
   const movements = [...(state.board?.movements || [])].sort((a, b) => b.move_date.localeCompare(a.move_date));
   const candidates = [];
   const cpFirst = (t.counterparty || '').toLowerCase().split(/\s+/)[0];
@@ -1564,8 +1624,9 @@ function attachMovementModal(t) {
           key: `d:${d.id}`,
           movement_id: m.id,
           deal_id: d.id,
+          expected_term_stem: d.term_stem || null,
           move_date: m.move_date,
-          matched: cpHit || (gradeHit && d.side === t.side && !d.term_stem),
+          matched: !d.term_stem && (cpHit || (gradeHit && d.side === t.side)),
           score,
           label: [
             d.counterparty || '—',
@@ -1574,6 +1635,7 @@ function attachMovementModal(t) {
             d.contract_qty != null ? fmtQty(d.contract_qty, d.contract_unit) : 'no qty',
             `${fmtDate(m.move_date, true)} (${m.move_code})`,
             d.trade_number ? `#${d.trade_number}` : null,
+            d.term_stem ? `relink from ${d.term_stem}` : null,
           ].filter(Boolean).join(' · '),
         });
       }
@@ -1591,13 +1653,14 @@ function attachMovementModal(t) {
   const pickSel = h('select', {});
   const onlyMatchingCheck = h('input', {
     type: 'checkbox',
-    checked: candidates.some((c) => c.matched),
+    checked: !selectedDealId && candidates.some((c) => c.matched),
   });
 
   function populateCandidates() {
     const subset = onlyMatchingCheck.checked ? candidates.filter((c) => c.matched) : candidates;
     const shown = subset.length ? subset : candidates;
-    setChildren(pickSel, options(shown.map((c) => [c.key, c.label]), shown[0]?.key));
+    const chosen = shown.find((c) => c.deal_id === selectedDealId && selectedDealId != null);
+    setChildren(pickSel, options(shown.map((c) => [c.key, c.label]), chosen?.key || shown[0]?.key));
   }
   onlyMatchingCheck.addEventListener('change', populateCandidates);
   populateCandidates();
@@ -1627,6 +1690,7 @@ function attachMovementModal(t) {
           const liftRaw = liftNo.value.trim();
           const updatedMov = await post(`/terms/${encodeURIComponent(t.term_stem)}/attach`, {
             deal_id: chosen.deal_id,
+            expected_term_stem: chosen.expected_term_stem || null,
             movement_id: chosen.deal_id ? null : chosen.movement_id,
             term_lifting_no: liftRaw === '' ? null : Number(liftRaw),
             term_month: qMonth.value || null,

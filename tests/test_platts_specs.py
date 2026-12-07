@@ -140,7 +140,7 @@ class PlattsSpecsTest(unittest.TestCase):
                 {"key": "flash", "label": "Flash point", "value": "158", "unit": "°F"},
             ], doc_num=2)
 
-            # Tank 30-2: heavy on-spec LSFO (260 cSt @ 50C, 0.46% S, TSP 0.04%)
+            # Tank 30-2: heavy LSFO (260 cSt @ 50C, 0.46% S, unspecified sediment 0.04%)
             self._seed_tank_coa("30-2", "2026-11-18", [
                 {"key": "api", "label": "API gravity", "value": "14.2", "unit": "°API"},
                 {"key": "visc50", "label": "Viscosity @ 50°C", "value": "260.0", "unit": "cSt"},
@@ -212,7 +212,7 @@ class PlattsSpecsTest(unittest.TestCase):
                     {"key": "visc50", "label": "Viscosity @ 50°C", "value": "120", "unit": "cSt"},
                     {"key": "sulfur", "label": "Sulfur", "value": "0.54", "unit": "wt%"},
                     {"key": "flash", "label": "Flash point", "value": "164", "unit": "°F"},
-                    {"key": "sediment", "label": "Sediment", "value": "0.03", "unit": "wt%"},
+                    {"key": "tsp", "label": "TSP", "value": "0.03", "unit": "wt%"},
                 ],
             })
             res = c.post(f"/api/movements/{m['id']}/units", json={
@@ -222,7 +222,7 @@ class PlattsSpecsTest(unittest.TestCase):
                     {"key": "visc50", "label": "Viscosity @ 50°C", "value": "110", "unit": "cSt"},
                     {"key": "sulfur", "label": "Sulfur", "value": "0.42", "unit": "wt%"},
                     {"key": "flash", "label": "Flash point", "value": "168", "unit": "°F"},
-                    {"key": "sediment", "label": "Sediment", "value": "0.03", "unit": "wt%"},
+                    {"key": "tsp", "label": "TSP", "value": "0.03", "unit": "wt%"},
                 ],
             }).json()
 
@@ -240,10 +240,13 @@ class PlattsSpecsTest(unittest.TestCase):
                     {"key": "visc50", "label": "Viscosity @ 50°C", "value": "120", "unit": "cSt"},
                     {"key": "sulfur", "label": "Sulfur", "value": "0.46", "unit": "wt%"},
                     {"key": "flash", "label": "Flash point", "value": "164", "unit": "°F"},
-                    {"key": "sediment", "label": "Sediment", "value": "0.03", "unit": "wt%"},
+                    {"key": "tsp", "label": "TSP", "value": "0.03", "unit": "wt%"},
                 ],
             }).json()
-            self.assertEqual(res_ok["platts_check"]["status"], "ok")
+            # Both individual barges have passing TSP, but the *composite* has no blend measurement.
+            self.assertEqual(res_ok["platts_check"]["status"], "warn")
+            tsp = next(r for r in res_ok["platts_check"]["legs"][0]["rows"] if r["key"] == "tsp")
+            self.assertEqual((tsp["status"], tsp["evidence"]), ("unverified", "baseline"))
 
             # Add ULO metals (Ca 42, Zn 22) -> triggers ISO 8217 ULO breach
             res_ulo = c.put(f"/api/delivery-units/{u1_id}", json={
@@ -252,7 +255,7 @@ class PlattsSpecsTest(unittest.TestCase):
                     {"key": "visc50", "label": "Viscosity @ 50°C", "value": "120", "unit": "cSt"},
                     {"key": "sulfur", "label": "Sulfur", "value": "0.46", "unit": "wt%"},
                     {"key": "flash", "label": "Flash point", "value": "164", "unit": "°F"},
-                    {"key": "sediment", "label": "Sediment", "value": "0.03", "unit": "wt%"},
+                    {"key": "tsp", "label": "TSP", "value": "0.03", "unit": "wt%"},
                     {"key": "calcium", "label": "Calcium", "value": "42", "unit": "mg/kg"},
                     {"key": "zinc", "label": "Zinc", "value": "22", "unit": "mg/kg"},
                 ],
@@ -403,6 +406,100 @@ class PlattsSpecsTest(unittest.TestCase):
         below_112 = platts_specs.evaluate_specs([{"key": "api", "value": "11.1", "unit": "°API"}], "USGC_HSFO")
         self.assertEqual(below_112["status"], "fail")
         self.assertEqual([b["key"] for b in below_112["breaches"]], ["density_api"])
+
+    def test_7_unverified_sediment_recipe_is_returned_without_on_spec_alternatives(self):
+        body = {
+            "blend_mode": "what_if", "target_total_bbl": 2000, "spec_profile": "CUSTOM",
+            "custom_limits": {"sulfur": {"max": .5}, "tsp": {"max": .1}}, "objective": "min_cost",
+            "components": [{"source_kind": "ADHOC", "label": f"Stream {i}", "volume_bbl": 1000,
+                            "max_bbl": 3000, "cost_per_bbl": 50 + i,
+                            "specs": [{"key": "sulfur", "value": str(.1 + i * .7)},
+                                      {"key": "tsp", "value": ".04"}]} for i in range(2)],
+        }
+        with self.TestClient(self.app) as c:
+            response = c.post("/api/charybdis/calc/optimize", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["status"], "unverified")
+            self.assertEqual(result["solver_status"], "optimal")
+            self.assertTrue(result["alternatives"])
+            for other in result["alternatives"]:
+                self.assertEqual((other["solver_status"], other["status"]), ("optimal", "unverified"))
+                self.assertEqual(other["unverified_specs"], ["tsp"])
+                self.assertEqual(other["sediment_evidence"]["tsp"]["evidence"], "baseline")
+                self.assertNotIn("on-spec", other["label"].lower())
+            self.assertEqual(result["evaluation_result"]["total_bbl"], 2000)
+            self.assertEqual(result["evaluation_result"]["sediment_evidence"]["tsp"]["coverage_mass_pct"], 100)
+            failure = c.post("/api/charybdis/calc/solve-ratio", json={**body, "target_key": "tsp", "target_value": .06})
+            self.assertEqual(failure.status_code, 422)
+
+
+    def test_8_modeled_tsp_on_board_flags_todo_schedule_export_and_drawer(self):
+        from app import export_xlsx
+        from datetime import date
+
+        with self.TestClient(self.app) as c:
+            m = c.post("/api/movements", json={"move_date": "2026-12-01", "movement_type": "BARGE",
+                                               "location": "HOFTI", "description": "Platts TSP evidence test"}).json()
+            mid = m["id"]
+            c.post(f"/api/movements/{mid}/deals", json={"side": "SELL", "grade": "VLSFO", "counterparty": "Test",
+                                                        "contract_qty": 2, "contract_unit": "KB", "is_platts_window": True})
+            def parcel(name, specs, **extra):
+                reply = c.post(f"/api/movements/{mid}/units", json={"name": name, "unit_type": "BARGE",
+                               "volume_bbl": 1000, "specs": specs, **extra})
+                self.assertEqual(reply.status_code, 200, reply.text)
+                return reply.json()
+
+            def surfaces():
+                b = next(x for x in c.get("/api/board").json()["movements"] if x["id"] == mid)
+                items = [x for x in c.get("/api/todo").json()["items"] if x["movement_id"] == mid]
+                return b, items
+
+            def tsp(value, **metadata):
+                return {"key": "tsp", "label": "TSP", "unit": "wt%", "value": value, **metadata}
+
+            # A transfer forecast alone is not a cargo sample (even at 100% represented mass).
+            m = parcel("Forecast", [tsp("≤0.02", evidence="baseline", coverage_mass_pct=100)], lab="CHARYBDIS PREDICTED")
+            r = next(r for r in m["platts_check"]["legs"][0]["rows"] if r["key"] == "tsp")
+            self.assertEqual((r["loaded_status"], r["loaded_evidence"], r["loaded_coverage_mass_pct"]),
+                             ("unverified", "baseline", 100))
+            self.assertIn("≤0.02", r["loaded_reading"])
+            b, items = surfaces()
+            self.assertEqual((b["platts_status"]["status"], b["platts_status"]["unverified_assays"]), ("warn", ["TSP"]))
+            self.assertEqual([w["severity"] for w in b["warnings"] if w["code"] == "platts_verify"], ["warning"])
+            flag = next(x for x in items if x["key"] == "platts_verify")
+            self.assertEqual(flag["target"]["key"], "platts_verify")
+            self.assertIn("TSP unverified", flag["text"])
+            self.assertIn("100% mass coverage", flag["detail"])
+            with db.session() as conn:
+                sheet = export_xlsx.build_workbook(conn, date.fromisoformat(TODAY))["Schedule"]
+                warnings = next(r[-2] for r in sheet.values if r[-1] == b["move_code"])
+                self.assertIn("TSP unverified", warnings)
+            c.post("/api/todo/done", json={"movement_id": mid, "line": flag["line"]}).raise_for_status()
+            ack_board, _ = surfaces()
+            self.assertEqual(ack_board["platts_status"]["unverified_assays"], ["TSP"])
+            self.assertIn("platts_verify", [w["code"] for w in ack_board["warnings"]])
+            c.post("/api/todo/reopen", json={"movement_id": mid, "line": flag["line"]}).raise_for_status()
+
+            # Use two shore inputs, one without TSP, to check that the drawer keeps
+            # the shore baseline's own coverage when a real cargo lab supersedes it.
+            for tid, n, rows in [("30-1", 81, [tsp("0.04")]), ("30-2", 82, [])]:
+                self._seed_tank_coa(tid, "2026-11-30", [{"key": "sg", "value": "0.95"}, *rows], n)
+                c.post(f"/api/movements/{mid}/tank-legs", json={"tank_id": tid, "planned_bbl": -1000}).raise_for_status()
+            m = parcel("Measured A", [tsp("0.04")], lab="Lab", sample_date=TODAY)
+            r = next(r for r in m["platts_check"]["legs"][0]["rows"] if r["key"] == "tsp")
+            self.assertEqual((r["shore_evidence"], r["shore_status"], r["shore_coverage_mass_pct"]), ("baseline", "unverified", 50))
+            self.assertEqual((r["loaded_evidence"], r["loaded_status"], r["status"]), ("measured", "ok", "ok"))
+            b, items = surfaces()
+            self.assertEqual(b["platts_status"]["status"], "ok")
+            self.assertNotIn("platts_verify", [x["key"] for x in items])
+
+            # Two real samples form a modeled composite; another parameter's proven failure must stay red.
+            m = parcel("Measured B", [tsp("0.06"), {"key": "sulfur", "value": "0.8", "unit": "wt%"}], lab="Lab", sample_date=TODAY)
+            b, items = surfaces()
+            self.assertEqual(b["platts_status"]["status"], "fail")
+            self.assertEqual({x["key"]: x["severity"] for x in items if x["key"].startswith("platts")},
+                             {"platts_verify": "warning", "platts_spec": "danger"})
 
 
 if __name__ == "__main__":

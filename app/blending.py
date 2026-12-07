@@ -19,17 +19,25 @@ import math
 from typing import Any
 
 from . import coa
+from .blend_math import (
+    PLANNING_SG_FALLBACK, SEDIMENT_LABELS, _cst_from_d7152, _cst_from_vbi, _d7152_index, _vbi_from_cst,
+    DEFAULT_WALTHER_SLOPE, blend_viscosity, clean_walther_slope, sediment_baselines,
+    synthetic_viscosity_specs, viscosity_at_50, viscosity_blend_spec, walther_visc_at_temp,
+)
 from .constants import API_MAX, API_MIN, api_from_sg, bbl_per_mt, default_bbl_per_unit, sg_from_api
 from .platts_specs import (
     PLATTS_PROFILES,
     _c_to_f,
     _check_bounds,
-    _cst_from_vbi,
     _extract_normalized,
     _f_to_c,
     _format_limit,
     _parse_specs_list,
-    _vbi_from_cst,
+    _sediment_rule_row,
+    _unverified_sediment_alert,
+    _viscosity_row,
+    _viscosity_scorecard,
+    component_sediment_specs,
     dens15_from_sg60,
     sg60_from_dens15,
 )
@@ -58,7 +66,7 @@ EXTRA_PROFILES: dict[str, dict] = {
             {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg", "max": 80.0, "guard_max": 72.0, "short": "Al+Si"},
             {"key": "water", "label": "Water", "unit": "vol%", "max": 0.50, "guard_max": 0.40, "short": "Water"},
             {"key": "bsw", "label": "BS&W", "unit": "vol%", "max": 1.00, "guard_max": 0.85, "short": "BS&W"},
-            {"key": "sediment", "label": "Total Sediment", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "TSP"},
+            {"key": "sediment", "label": "Total Sediment (method unspecified)", "unit": "wt%", "max": 0.10, "guard_max": 0.08, "short": "Sed"},
             {"key": "ash", "label": "Ash", "unit": "wt%", "max": 0.10, "guard_max": 0.085, "short": "Ash"},
             {"key": "vanadium", "label": "Vanadium", "unit": "mg/kg", "max": 150.0, "guard_max": 135.0, "short": "V"},
             {"key": "sodium", "label": "Sodium", "unit": "mg/kg", "max": 60.0, "guard_max": 52.0, "short": "Na"},
@@ -276,6 +284,10 @@ def _profile_envelope(p: dict) -> dict:
             env["pour_max_f"] = round(r["max_c"] * 9.0 / 5.0 + 32.0, 1)
         elif k == "alsi":
             env["alsi_max"] = r.get("max")
+        elif k in SEDIMENT_LABELS:
+            for bound in ("min", "max"):
+                if r.get(bound) is not None:
+                    env[f"{k}_{bound}"] = r[bound]
     return env
 
 
@@ -295,7 +307,7 @@ BLEND_PROFILE_META = [
 
 DEFAULT_MODEL_CONFIG = {
     "visc_basis": "vol",             # 'vol' (Classic Refutas / OMS) | 'mass' (ASTM D7152) | 'linear' (Linear Vol Avg)
-    "walther_slope": 3.5,            # ASTM D341 slope B when extrapolating Visc 40°C / 100°C -> 50°C
+    "walther_slope": DEFAULT_WALTHER_SLOPE,  # Assumed B for a one-point temperature translation
     "flash_method": "ethyl",         # 'ethyl' (x=-0.06) | 'texaco' (x=-0.07) | 'min' | 'custom'
     "flash_exponent": -0.06,         # Custom Rankine exponent when flash_method == 'custom'
     "pour_method": "ethyl",          # 'ethyl' (x=0.08) | 'generic' (1/12.8852) | 'max' | 'custom'
@@ -326,7 +338,8 @@ CUSTOM_RULE_CATALOG = {
     "alsi": {"label": "Al + Si (cat fines)", "unit": "mg/kg", "short": "Al+Si"},
     "water": {"label": "Water", "unit": "vol%", "short": "Water"},
     "bsw": {"label": "BS&W", "unit": "vol%", "short": "BS&W"},
-    "sediment": {"label": "TSP / Sediment", "unit": "wt%", "short": "TSP"},
+    **{k: {"label": label, "unit": "wt%", "short": "Sed" if k == "sediment" else k.upper()}
+       for k, label in SEDIMENT_LABELS.items()},
     "carbon": {"label": "Carbon residue (MCR)", "unit": "wt%", "short": "MCR"},
     "ash": {"label": "Ash", "unit": "wt%", "short": "Ash"},
     "vanadium": {"label": "Vanadium", "unit": "mg/kg", "short": "V"},
@@ -367,7 +380,7 @@ def clean_model_config(raw: Any) -> dict:
     out = dict(DEFAULT_MODEL_CONFIG)
     if raw.get("visc_basis") in ("vol", "mass", "linear"):
         out["visc_basis"] = raw["visc_basis"]
-    out["walther_slope"] = _clean_float(raw.get("walther_slope"), 3.5, 1.0, 8.0)
+    out["walther_slope"] = clean_walther_slope(raw.get("walther_slope"))
     if raw.get("flash_method") in ("ethyl", "texaco", "min", "custom"):
         out["flash_method"] = raw["flash_method"]
     out["flash_exponent"] = _clean_float(raw.get("flash_exponent"), -0.06, -0.50, -0.01)
@@ -463,44 +476,6 @@ def build_effective_profile(profile_code: str | None, custom_limits: dict | None
 
 # --------------------------------------------------------------------------- Physics & Quality Index Helpers
 
-def _d7152_index(v: float) -> float:
-    """ASTM D7152 MacCoull viscosity blending transform W = log10(log10(v + 0.7))."""
-    return math.log10(math.log10(max(float(v), 0.21) + 0.7))
-
-
-def _cst_from_d7152(w_idx: float) -> float:
-    """Inverse ASTM D7152 viscosity blending transform v = 10^(10^W) - 0.7."""
-    return max(0.25, (10.0 ** (10.0 ** float(w_idx))) - 0.7)
-
-
-def walther_visc_at_temp(
-    v1: float,
-    t1_c: float,
-    t_target_c: float,
-    v2: float | None = None,
-    t2_c: float | None = None,
-    default_slope: float = 3.5,
-) -> float:
-    """ASTM D341 Walther viscosity-temperature equation: log10(log10(v + 0.7)) = A - B * log10(T_K)."""
-    def w(v: float) -> float:
-        return math.log10(math.log10(max(v, 0.21) + 0.7))
-
-    def inv_w(w_val: float) -> float:
-        return max(0.25, (10.0 ** (10.0 ** w_val)) - 0.7)
-
-    tk1 = t1_c + 273.15
-    tkt = t_target_c + 273.15
-    w1 = w(v1)
-    if v2 is not None and t2_c is not None and abs(t2_c - t1_c) > 1.0:
-        tk2 = t2_c + 273.15
-        w2 = w(v2)
-        b_slope = (w1 - w2) / (math.log10(tk2) - math.log10(tk1))
-    else:
-        b_slope = default_slope
-    wt = w1 - b_slope * (math.log10(tkt) - math.log10(tk1))
-    return inv_w(wt)
-
-
 def flash_index(flash_f: float, method: str = "ethyl", custom_exp: float | None = None) -> float:
     """OMS Scaled Rankine Flash Point Index (pp. 34-35). Scale = 600 °R prevents float underflow."""
     if method == "custom" and custom_exp is not None:
@@ -557,7 +532,7 @@ def _reading_num(norm: dict, key: str, censored_mode: str = "at_limit") -> float
     return val
 
 
-def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walther_slope: float = 3.5) -> dict:
+def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walther_slope: float = DEFAULT_WALTHER_SLOPE) -> dict:
     """Normalize a stream's COA specs and derive SG, API, Density@15C, Visc@50C (with Walther fallback), Flash & Pour."""
     specs = _parse_specs_list(specs_raw)
     norm = _extract_normalized(specs)
@@ -580,31 +555,18 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walth
     if sg is None and dens is not None:
         sg = round(sg60_from_dens15(dens), 5)
     if sg is None:
-        sg = 0.955  # fallback fuel-oil SG if completely untyped
+        sg = PLANNING_SG_FALLBACK  # fallback fuel-oil SG if completely untyped
     if api is None:
         api = round(api_from_sg(sg), 2)
     if dens is None:
         dens = round(dens15_from_sg60(sg), 1)
 
     # Viscosity resolution at 50°C
-    v50 = _reading_num(norm, "visc50", censored_mode)
-    v40 = _reading_num(norm, "visc40", censored_mode)
-    v100 = _reading_num(norm, "visc100", censored_mode)
-    v_generic = _reading_num(norm, "visc", censored_mode)
-    visc_note = None
-    if v50 is None or v50 <= 0.2:
-        if v40 and v40 > 0.2 and v100 and v100 > 0.2:
-            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0, v100, 100.0, default_slope=walther_slope), 2)
-            visc_note = f"Walther exact from 40°C ({v40:g}) & 100°C ({v100:g})"
-        elif v40 and v40 > 0.2:
-            v50 = round(walther_visc_at_temp(v40, 40.0, 50.0, default_slope=walther_slope), 2)
-            visc_note = f"Walther est. from 40°C ({v40:g} cSt, B={walther_slope:g})"
-        elif v100 and v100 > 0.2:
-            v50 = round(walther_visc_at_temp(v100, 100.0, 50.0, default_slope=walther_slope), 2)
-            visc_note = f"Walther est. from 100°C ({v100:g} cSt, B={walther_slope:g})"
-        elif v_generic and v_generic > 0.2:
-            v50 = v_generic
-            visc_note = "Assumed @ 50°C"
+    visc_source = viscosity_at_50(norm, walther_slope, censored_mode)
+    # A reporting bound is not a second point on a Walther curve, including
+    # when synthetic other-temperature rows are later reused as a component.
+    v40 = norm["visc40"]["num"] if "visc40" in norm and not norm["visc40"]["op"] else None
+    v100 = norm["visc100"]["num"] if "visc100" in norm and not norm["visc100"]["op"] else None
 
     return {
         "specs": specs,
@@ -612,10 +574,11 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walth
         "sg": sg,
         "api": api,
         "dens15": dens,
-        "visc50": v50 if (v50 and v50 > 0.2) else None,
+        "visc50": visc_source["value_cst"],
         "visc40": v40 if (v40 and v40 > 0.2) else None,
         "visc100": v100 if (v100 and v100 > 0.2) else None,
-        "visc_note": visc_note,
+        "visc_note": visc_source["note"],
+        "viscosity_source": visc_source,
         "flash_f": norm["flash"]["f_num"] if "flash" in norm and "f_num" in norm["flash"] else None,
         "pour_f": norm["pour"]["f_num"] if "pour" in norm and "f_num" in norm["pour"] else None,
         "cloud_f": norm["cloud"]["f_num"] if "cloud" in norm and "f_num" in norm["cloud"] else None,
@@ -640,6 +603,10 @@ def resolve_component_bbl(comp: dict, props: dict, target_total_bbl: float | Non
         )
         return qty * car_bbl
     if unit == "MT":
+        # An evaluated component retains the exact conversion used by the model;
+        # its displayed API and volume have already been rounded.
+        if props.get("bbl_per_mt") is not None:
+            return qty * props["bbl_per_mt"]
         api_v = max(API_MIN, min(API_MAX, float(props["api"])))
         return qty * bbl_per_mt(api_v)
     if unit == "PCT":
@@ -652,7 +619,6 @@ def resolve_component_bbl(comp: dict, props: dict, target_total_bbl: float | Non
 
 MASS_SPEC_DEFS = (
     ("sulfur", "Sulfur", "wt%", 3),
-    ("sediment", "Sediment", "wt%", 2),
     ("carbon", "Carbon residue", "wt%", 2),
     ("ash", "Ash", "wt%", 3),
     ("alsi", "Aluminium + silicon", "mg/kg", 1),
@@ -681,7 +647,8 @@ VOL_SPEC_DEFS = (
 )
 
 
-def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | None = None) -> dict:
+def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | None = None, *,
+                           model_config: dict | None = None) -> dict:
     """Evaluate a COA-shaped `specs` list against an effective profile dict (Platts or Custom)."""
     sliders = sliders or {}
     norm = _extract_normalized(specs)
@@ -696,11 +663,20 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
             tr["display"] = f"{tr['f_num']:g} °F ({tr['c_num']:g} °C)"
 
     spec_count = sum(1 for k in norm if not k.startswith("_"))
+    _viscosity_scorecard(norm, model_config)
     rows: list[dict] = []
     extra_alerts: list[dict] = []
 
-    for rule in profile.get("rules", []):
+    rules = profile.get("rules", [])
+    for rule in rules:
+        if (rule["key"] == "sediment" and profile.get("require_tsp")
+                and not any(r["key"] == "tsp" for r in rules)):
+            # Callers may still pass the historical profile shape.
+            rule = {**rule, "key": "tsp", "label": SEDIMENT_LABELS["tsp"], "short": "TSP"}
         rkey = rule["key"]
+        if rkey in SEDIMENT_LABELS:
+            rows.append(_sediment_rule_row(rule, norm))
+            continue
         slider_field = rule.get("slider")
         has_slider = bool(slider_field and sliders.get(slider_field))
         limit_str = _format_limit(rule)
@@ -763,6 +739,9 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
             else:
                 tr = norm.get(rkey)
                 if not tr:
+                    if rkey == "visc50" and norm["_viscosity_issues"]:
+                        extra_alerts.append({"severity": "warning", "code": "visc_temp", "short": "Visc temp",
+                                             "text": "; ".join(norm["_viscosity_issues"])})
                     continue
                 op, num_val = tr["op"], tr["num"]
                 u = rule.get("unit") or tr["unit"]
@@ -789,7 +768,7 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
         elif st == "warn":
             note = f"Inside guard band ({limit_str})"
 
-        rows.append({
+        rows.append(_viscosity_row({
             "key": rkey,
             "label": rule["label"],
             "short": rule["short"],
@@ -802,7 +781,7 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
             "limit": limit_str,
             "status": st,
             "note": note,
-        })
+        }, norm))
 
     if profile.get("check_ulo"):
         ca = norm.get("calcium")
@@ -827,7 +806,11 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
     breaches = [r for r in rows if r["status"] == "fail"]
     warns = [r for r in rows if r["status"] == "warn"]
     slider_rows = [r for r in rows if r["status"] == "slider"]
-    overall = "fail" if breaches else ("warn" if warns else ("ok" if rows else "pending"))
+    unverified = [r for r in rows if r["status"] == "unverified"]
+    extra_alerts.extend(_unverified_sediment_alert(r) for r in unverified if r["key"] in SEDIMENT_LABELS)
+    extra_alerts.extend({"severity": "warning", "code": "visc_temp", "short": "Visc temp", "text": r["note"]}
+                        for r in unverified if r["key"] == "visc50")
+    overall = "fail" if breaches else ("warn" if warns or unverified or extra_alerts else ("ok" if rows else "pending"))
 
     return {
         "status": overall,
@@ -836,6 +819,7 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
         "by_key": {r["key"]: r for r in rows},
         "breaches": breaches,
         "warnings": warns,
+        "unverified": unverified,
         "slider_rows": slider_rows,
         "alerts": extra_alerts,
     }
@@ -861,6 +845,427 @@ def _clean_econ_sliders(raw: Any) -> dict:
     return out
 
 
+SOLVENCY_ROLES = {
+    "": "Auto / Unspecified",
+    "stabilizer": "Stabilizer (aromatic)",
+    "asphaltenic": "Asphaltenic (cracked)",
+    "neutral": "Neutral (straight-run)",
+    "paraffinic": "Paraffinic (waxy)",
+}
+
+
+def clean_solvency_role(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    aliases = {
+        "aromatic": "stabilizer",
+        "solvent": "stabilizer",
+        "peptizer": "stabilizer",
+        "cracked": "asphaltenic",
+        "asphaltene": "asphaltenic",
+        "waxy": "paraffinic",
+        "paraffin": "paraffinic",
+        "straight_run": "neutral",
+        "straight-run": "neutral",
+    }
+    s = aliases.get(s, s)
+    return s if s in SOLVENCY_ROLES else ""
+
+
+def _resolve_solvency_role(comp: dict, props: dict, censored_mode: str) -> tuple[str, str]:
+    """Return `(effective_role, source)` where source is 'stated', 'inferred', or 'unspecified'."""
+    stated = clean_solvency_role(comp.get("solvency_role"))
+    if stated:
+        return stated, "stated"
+    norm = props["norm"]
+    sbn = _reading_num(norm, "sbn", censored_mode)
+    in_num = _reading_num(norm, "in_num", censored_mode)
+    arom = _reading_num(norm, "aromatics", censored_mode)
+    sat = _reading_num(norm, "saturates", censored_mode)
+    npar = _reading_num(norm, "n_paraffins", censored_mode)
+    an_f = props.get("aniline_f")
+    asph_vals = [
+        v for k in ("asphaltenes_c7", "asphaltenes", "asphaltenes_c5")
+        if (v := _reading_num(norm, k, censored_mode)) is not None
+    ]
+    asph_max = max(asph_vals) if asph_vals else None
+
+    if sbn is not None and sbn >= 85.0 and (in_num is None or in_num <= 35.0):
+        return "stabilizer", "inferred"
+    if (arom is not None and arom >= 50.0) or (an_f is not None and an_f <= 125.0):
+        return "stabilizer", "inferred"
+    if (in_num is not None and in_num >= 45.0) or (asph_max is not None and asph_max >= 5.0):
+        return "asphaltenic", "inferred"
+    if (an_f is not None and an_f >= 175.0) or (sat is not None and sat >= 65.0) or (npar is not None and npar >= 20.0):
+        return "paraffinic", "inferred"
+
+    fam = str(comp.get("feedstock_family") or "").upper()
+    txt = f"{comp.get('label') or ''} {comp.get('grade') or ''}".upper()
+    if any(tok in txt for tok in ("LCO", "HCO", "CLARIFIED", "DECANT", "CSO", "AROMATIC")) or fam == "SLURRY":
+        return "stabilizer", "inferred"
+    if any(tok in txt for tok in ("PITCH", "VTB", "VISBROKEN", "CRACKED")) or fam == "PITCH":
+        return "asphaltenic", "inferred"
+    if fam in ("ATB", "LSSR") or any(tok in txt for tok in ("WAXY", "PARAFFIN", "ULSD", "MGO", "DIESEL", "VGO")):
+        return "paraffinic", "inferred"
+    return "", "unspecified"
+
+
+def _compute_compatibility(active: list[dict], gross_vol: float, total_mass: float, censored_mode: str) -> dict:
+    """Compute ASTM D7157 SBN/IN, Shell P-value / D7157 S-value, SARA CII, Spot Test, Aniline, and Desk Solvency Risk.
+
+    All outputs are compatibility/stability screening indicators only — never a numerical TSP forecast
+    or verification of a contractual TSP/TSA/TSE limit.
+    """
+    disclaimer = (
+        "Compatibility screen only — does not predict exact TSP wt% or verify contractual TSP/TSA/TSE limits. "
+        "Confirm borderline or high-risk blends with a lab hand-blend (ASTM D4740 spot test / ISO 10307-2 TSP)."
+    )
+    if not active or gross_vol <= 0:
+        return {
+            "level": "unknown",
+            "label": "No active streams",
+            "summary": "Add active streams to screen blend compatibility and solvency balance.",
+            "drivers": [],
+            "recommendation": "",
+            "disclaimer": disclaimer,
+            "sbn_in": None,
+            "p_value": None,
+            "s_value": None,
+            "sara": None,
+            "spot_test": None,
+            "aniline": None,
+            "roles": {
+                "stabilizer_vol_pct": 0.0,
+                "asphaltenic_vol_pct": 0.0,
+                "neutral_vol_pct": 0.0,
+                "paraffinic_vol_pct": 0.0,
+                "unspecified_vol_pct": 0.0,
+                "streams": [],
+            },
+        }
+
+    # --- 1. ASTM D7157 SBN / IN ---
+    sbn_pts = [(c["label"], c["volume_bbl"], c["sbn"]) for c in active if c.get("sbn") is not None]
+    in_pts = [(c["label"], c["volume_bbl"], c["in_num"]) for c in active if c.get("in_num") is not None]
+    sbn_in = None
+    if sbn_pts or in_pts:
+        sbn_vol = sum(v for _, v, _ in sbn_pts)
+        in_vol = sum(v for _, v, _ in in_pts)
+        sbn_cov = round(100.0 * sbn_vol / gross_vol, 1)
+        in_cov = round(100.0 * in_vol / gross_vol, 1)
+        sbn_mix = round(sum(v * val for _, v, val in sbn_pts) / sbn_vol, 1) if sbn_vol > 0 else None
+        max_in_row = max(in_pts, key=lambda x: x[2]) if in_pts else None
+        max_in = round(max_in_row[2], 1) if max_in_row else None
+        max_in_stream = max_in_row[0] if max_in_row else None
+        ratio = round(sbn_mix / max_in, 2) if (sbn_mix is not None and max_in is not None and max_in > 0) else None
+        margin = round(sbn_mix - max_in, 1) if (sbn_mix is not None and max_in is not None) else None
+        if ratio is not None:
+            if ratio < 1.0:
+                d_status = "incompatible"
+            elif ratio < 1.3:
+                d_status = "borderline"
+            elif sbn_cov >= 99.9 and in_cov >= 99.9:
+                d_status = "compatible"
+            elif sbn_cov >= 99.9:
+                d_status = "compatible_partial_in"
+            else:
+                d_status = "partial"
+        elif sbn_mix is not None and max_in == 0.0:
+            d_status = "compatible" if sbn_cov >= 99.9 else "partial"
+        else:
+            d_status = "partial"
+        sbn_in = {
+            "sbn_mix": sbn_mix,
+            "sbn_coverage_vol_pct": sbn_cov,
+            "max_in": max_in,
+            "max_in_stream": max_in_stream,
+            "in_coverage_vol_pct": in_cov,
+            "ratio": ratio,
+            "margin": margin,
+            "complete": sbn_cov >= 99.9 and in_cov >= 99.9,
+            "status": d_status,
+        }
+
+    # --- 2. P-value & S-value (never linearly averaged as a guaranteed blend value) ---
+    p_pts = [
+        {"label": c["label"], "value": c["p_value"], "vol_pct": c["vol_pct"], "vol": c["volume_bbl"]}
+        for c in active if c.get("p_value") is not None
+    ]
+    p_summary = None
+    if p_pts:
+        worst_p = min(p_pts, key=lambda x: x["value"])
+        p_cov = round(100.0 * sum(x["vol"] for x in p_pts) / gross_vol, 1)
+        p_summary = {
+            "min_value": worst_p["value"],
+            "min_stream": worst_p["label"],
+            "coverage_vol_pct": p_cov,
+            "status": "unstable" if worst_p["value"] <= 1.1 else ("borderline" if worst_p["value"] <= 1.25 else "ok"),
+            "streams": [{"label": x["label"], "value": x["value"], "vol_pct": x["vol_pct"]} for x in p_pts],
+        }
+
+    s_pts = [
+        {"label": c["label"], "value": c["s_value"], "vol_pct": c["vol_pct"], "vol": c["volume_bbl"]}
+        for c in active if c.get("s_value") is not None
+    ]
+    s_summary = None
+    if s_pts:
+        worst_s = min(s_pts, key=lambda x: x["value"])
+        s_cov = round(100.0 * sum(x["vol"] for x in s_pts) / gross_vol, 1)
+        s_summary = {
+            "min_value": worst_s["value"],
+            "min_stream": worst_s["label"],
+            "coverage_vol_pct": s_cov,
+            "status": "unstable" if worst_s["value"] < 1.0 else ("borderline" if worst_s["value"] < 1.3 else "ok"),
+            "streams": [{"label": x["label"], "value": x["value"], "vol_pct": x["vol_pct"]} for x in s_pts],
+        }
+
+    # --- 3. SARA & Colloidal Instability Index (CII) ---
+    # Strict rules: never substitute n_paraffins for total saturates; never mix C5 & C7 asphaltenes.
+    def _mass_avg_key(spec_key: str) -> tuple[float | None, float]:
+        pts = [
+            (c["volume_bbl"] * c["sg"], _reading_num(c["_props"]["norm"], spec_key, censored_mode))
+            for c in active
+        ]
+        pts = [(m, v) for m, v in pts if v is not None]
+        if not pts or total_mass <= 0:
+            return None, 0.0
+        m_sum = sum(m for m, _ in pts)
+        return round(sum(m * v for m, v in pts) / m_sum, 2), round(100.0 * m_sum / total_mass, 1)
+
+    sat_val, sat_cov = _mass_avg_key("saturates")
+    arom_val, arom_cov = _mass_avg_key("aromatics")
+    res_val, res_cov = _mass_avg_key("resins")
+    asph_candidates = []
+    for akey, albl in (("asphaltenes_c7", "C7"), ("asphaltenes", "Unspecified"), ("asphaltenes_c5", "C5")):
+        av, ac = _mass_avg_key(akey)
+        if av is not None:
+            asph_candidates.append((akey, albl, av, ac))
+    # Prefer C7 when tied or highest coverage; never combine across different asphaltene methods.
+    asph_basis = None
+    asph_val, asph_cov = None, 0.0
+    asph_mixed = False
+    if asph_candidates:
+        asph_candidates.sort(key=lambda x: (x[3], 1 if x[0] == "asphaltenes_c7" else (0.5 if x[0] == "asphaltenes" else 0)), reverse=True)
+        asph_key, asph_basis, asph_val, asph_cov = asph_candidates[0]
+        if len(asph_candidates) > 1 and asph_cov < 99.9:
+            asph_mixed = True
+
+    sara = None
+    if any(v is not None for v in (sat_val, arom_val, res_val, asph_val)):
+        cii = None
+        ra_ratio = None
+        cii_cov = 0.0
+        cii_status = "incomplete"
+        if all(v is not None for v in (sat_val, arom_val, res_val, asph_val)):
+            cii_cov = round(min(sat_cov, arom_cov, res_cov, asph_cov), 1)
+            denom = arom_val + res_val
+            if denom > 0:
+                cii = round((sat_val + asph_val) / denom, 2)
+                if cii > 0.9:
+                    cii_status = "unstable"
+                elif cii >= 0.7:
+                    cii_status = "borderline"
+                else:
+                    cii_status = "stable" if cii_cov >= 99.9 else "partial"
+            if asph_val > 0:
+                ra_ratio = round(res_val / asph_val, 2)
+        sara = {
+            "saturates_wt": sat_val,
+            "saturates_cov_pct": sat_cov,
+            "aromatics_wt": arom_val,
+            "aromatics_cov_pct": arom_cov,
+            "resins_wt": res_val,
+            "resins_cov_pct": res_cov,
+            "asphaltenes_wt": asph_val,
+            "asphaltenes_cov_pct": asph_cov,
+            "asphaltene_basis": asph_basis,
+            "asphaltene_method_mixed": asph_mixed,
+            "cii": cii,
+            "resin_asphaltene_ratio": ra_ratio,
+            "coverage_mass_pct": cii_cov,
+            "complete": cii is not None and cii_cov >= 99.9,
+            "status": cii_status,
+        }
+
+    # --- 4. Input Spot Test (ASTM D4740) & Aniline Point ---
+    spot_pts = [
+        {"label": c["label"], "value": c["spot_test"], "vol_pct": c["vol_pct"], "vol": c["volume_bbl"]}
+        for c in active if c.get("spot_test") is not None
+    ]
+    spot_summary = None
+    if spot_pts:
+        worst_spot = max(spot_pts, key=lambda x: x["value"])
+        spot_cov = round(100.0 * sum(x["vol"] for x in spot_pts) / gross_vol, 1)
+        spot_summary = {
+            "max_rating": worst_spot["value"],
+            "worst_stream": worst_spot["label"],
+            "coverage_vol_pct": spot_cov,
+            "status": "fail" if worst_spot["value"] >= 3.0 else ("watch" if worst_spot["value"] >= 2.0 else "pass"),
+            "streams": [{"label": x["label"], "value": x["value"], "vol_pct": x["vol_pct"]} for x in spot_pts],
+        }
+
+    an_pts = [(c["label"], c["volume_bbl"], c["aniline_f"]) for c in active if c.get("aniline_f") is not None]
+    aniline_summary = None
+    if an_pts:
+        an_vol = sum(v for _, v, _ in an_pts)
+        an_avg = round(sum(v * val for _, v, val in an_pts) / an_vol, 1)
+        an_vals = [val for _, _, val in an_pts]
+        aniline_summary = {
+            "blend_f": an_avg,
+            "min_f": round(min(an_vals), 1),
+            "max_f": round(max(an_vals), 1),
+            "spread_f": round(max(an_vals) - min(an_vals), 1) if len(an_vals) >= 2 else 0.0,
+            "coverage_vol_pct": round(100.0 * an_vol / gross_vol, 1),
+        }
+
+    # --- 5. Desk Solvency Roles ---
+    role_vol = {"stabilizer": 0.0, "asphaltenic": 0.0, "neutral": 0.0, "paraffinic": 0.0, "": 0.0}
+    role_streams = []
+    for c in active:
+        eff_r = c.get("solvency_role_effective") or ""
+        role_vol[eff_r] = role_vol.get(eff_r, 0.0) + c["volume_bbl"]
+        role_streams.append({
+            "label": c["label"],
+            "role": eff_r,
+            "source": c.get("solvency_role_source") or "unspecified",
+            "vol_pct": c["vol_pct"],
+        })
+    stab_pct = round(100.0 * role_vol["stabilizer"] / gross_vol, 1)
+    asph_pct = round(100.0 * role_vol["asphaltenic"] / gross_vol, 1)
+    neut_pct = round(100.0 * role_vol["neutral"] / gross_vol, 1)
+    para_pct = round(100.0 * role_vol["paraffinic"] / gross_vol, 1)
+    unsp_pct = round(100.0 * role_vol[""] / gross_vol, 1)
+
+    # --- 6. Combined Risk Classification & Drivers ---
+    high_drivers: list[str] = []
+    watch_drivers: list[str] = []
+    good_drivers: list[str] = []
+
+    if sbn_in:
+        if sbn_in["ratio"] is not None:
+            if sbn_in["ratio"] < 1.0:
+                high_drivers.append(
+                    f"ASTM D7157 incompatible: SBN mix {sbn_in['sbn_mix']:g} < max IN {sbn_in['max_in']:g} "
+                    f"({sbn_in['max_in_stream']}, ratio {sbn_in['ratio']:.2f} < 1.0)"
+                )
+            elif sbn_in["ratio"] < 1.3:
+                watch_drivers.append(
+                    f"Tight D7157 margin: SBN/IN ratio {sbn_in['ratio']:.2f} "
+                    f"(SBN mix {sbn_in['sbn_mix']:g} vs max IN {sbn_in['max_in']:g}; target ≥1.30)"
+                )
+            else:
+                good_drivers.append(
+                    f"D7157 SBN/IN ratio {sbn_in['ratio']:.2f} "
+                    f"(SBN mix {sbn_in['sbn_mix']:g} vs max IN {sbn_in['max_in']:g})"
+                )
+        if not sbn_in["complete"]:
+            watch_drivers.append(
+                f"Partial D7157 coverage (SBN {sbn_in['sbn_coverage_vol_pct']:g}%, IN {sbn_in['in_coverage_vol_pct']:g}% vol)"
+            )
+
+    if sara and sara["cii"] is not None:
+        if sara["cii"] > 0.9:
+            high_drivers.append(
+                f"SARA CII {sara['cii']:.2f} (> 0.90 unstable zone; {sara['coverage_mass_pct']:g}% mass coverage)"
+            )
+        elif sara["cii"] >= 0.7:
+            watch_drivers.append(
+                f"SARA CII {sara['cii']:.2f} (0.70–0.90 borderline zone; {sara['coverage_mass_pct']:g}% mass coverage)"
+            )
+        else:
+            good_drivers.append(f"SARA CII {sara['cii']:.2f} (< 0.70 stable zone)")
+        if not sara["complete"]:
+            watch_drivers.append(f"Partial SARA coverage ({sara['coverage_mass_pct']:g}% mass)")
+    elif sara and sara["asphaltene_method_mixed"]:
+        watch_drivers.append("Mixed C5/C7 asphaltene methods across streams — not combined in CII")
+
+    if p_summary:
+        if p_summary["min_value"] <= 1.1:
+            high_drivers.append(f"Low component P-value {p_summary['min_value']:g} on {p_summary['min_stream']} (≤ 1.10 peptization limit)")
+        elif p_summary["min_value"] <= 1.25:
+            watch_drivers.append(f"Tight component P-value {p_summary['min_value']:g} on {p_summary['min_stream']} (≤ 1.25)")
+        else:
+            good_drivers.append(f"Min component P-value {p_summary['min_value']:g}")
+
+    if s_summary:
+        if s_summary["min_value"] < 1.0:
+            high_drivers.append(f"Component S-value {s_summary['min_value']:g} < 1.0 on {s_summary['min_stream']}")
+        elif s_summary["min_value"] < 1.3:
+            watch_drivers.append(f"Tight component S-value {s_summary['min_value']:g} on {s_summary['min_stream']}")
+
+    if spot_summary:
+        if spot_summary["max_rating"] >= 3.0:
+            high_drivers.append(f"Component Spot Test #{spot_summary['max_rating']:g} on {spot_summary['worst_stream']} (ASTM D4740 ≥3 unstable)")
+        elif spot_summary["max_rating"] >= 2.0:
+            watch_drivers.append(f"Component Spot Test #{spot_summary['max_rating']:g} on {spot_summary['worst_stream']}")
+
+    if len(active) >= 2 and asph_pct >= 10.0 and para_pct >= 15.0:
+        if stab_pct < 10.0:
+            high_drivers.append(
+                f"Asphaltenic ({asph_pct:g}%) + Paraffinic ({para_pct:g}%) clash with low aromatic stabilizer ({stab_pct:g}%)"
+            )
+        else:
+            watch_drivers.append(
+                f"Asphaltenic ({asph_pct:g}%) + Paraffinic ({para_pct:g}%) present alongside {stab_pct:g}% aromatic stabilizer"
+            )
+    elif len(active) >= 2 and asph_pct > 0.0 and para_pct >= 10.0:
+        watch_drivers.append(
+            f"Paraffinic ({para_pct:g}%) mixed with asphaltenic ({asph_pct:g}%) stock — watch aromatic solvency"
+        )
+
+    if aniline_summary and aniline_summary["spread_f"] >= 50.0:
+        watch_drivers.append(
+            f"Wide aniline point spread ({aniline_summary['min_f']:g}–{aniline_summary['max_f']:g}°F, Δ{aniline_summary['spread_f']:g}°F)"
+        )
+
+    has_measured = bool(sbn_in or (sara and sara["cii"] is not None) or p_summary or s_summary or spot_summary)
+    if high_drivers:
+        level = "high"
+        label = "High Compatibility Risk"
+        summary = high_drivers[0]
+        rec = "Run an ASTM D4740 hand-blend spot test (or D7157 SBN/IN check) before tank blending; consider adding an aromatic stabilizer or cutting paraffinic share."
+    elif watch_drivers:
+        level = "watch"
+        label = "Watch / Borderline"
+        summary = watch_drivers[0]
+        rec = "Screen with a quick lab hand-blend spot test before committing full tank volume, and check similar past lab blends."
+    elif len(active) >= 2 and not has_measured and unsp_pct >= 50.0:
+        level = "unknown"
+        label = "Unscreened"
+        summary = f"{unsp_pct:g}% of blend volume has no solvency tag or compatibility chemistry (SBN/IN, P-value, SARA, Aniline)."
+        rec = "Tag each stream's solvency role (Stabilizer / Asphaltenic / Neutral / Paraffinic) or add SBN/IN, P-value, or SARA on the COA."
+    else:
+        level = "low"
+        label = "Low Apparent Risk"
+        summary = good_drivers[0] if good_drivers else (
+            "Single-stream recipe with no adverse stability readings." if len(active) == 1
+            else f"No solvency clash detected ({stab_pct:g}% stabilizer, {asph_pct:g}% asphaltenic, {para_pct:g}% paraffinic)."
+        )
+        rec = "No red flags in the screening inputs; still verify contractual TSP/TSA/TSE via lab COA on the final composite."
+
+    return {
+        "level": level,
+        "label": label,
+        "summary": summary,
+        "drivers": high_drivers + watch_drivers + good_drivers,
+        "recommendation": rec,
+        "disclaimer": disclaimer,
+        "sbn_in": sbn_in,
+        "p_value": p_summary,
+        "s_value": s_summary,
+        "sara": sara,
+        "spot_test": spot_summary,
+        "aniline": aniline_summary,
+        "roles": {
+            "stabilizer_vol_pct": stab_pct,
+            "asphaltenic_vol_pct": asph_pct,
+            "neutral_vol_pct": neut_pct,
+            "paraffinic_vol_pct": para_pct,
+            "unspecified_vol_pct": unsp_pct,
+            "streams": role_streams,
+        },
+    }
+
+
 def _infer_feedstock_family(comp: dict, props: dict, censored_mode: str) -> str:
     """Infer commercial feedstock family (ATB, LSSR, SLURRY, PITCH, CUTTER, HSFO, LSFO) from tag/label/specs."""
     explicit = str(comp.get("feedstock_family") or "").strip().upper()
@@ -877,10 +1282,7 @@ def _infer_feedstock_family(comp: dict, props: dict, censored_mode: str) -> str:
         return "LSSR"
     if any(tok in txt for tok in ("CUTTER", "LCO", "MGO", "ULSD", "DIESEL", "VGO")):
         return "CUTTER"
-    if props["api"] <= 5.0:
-        return "SLURRY"
-    if props["api"] >= 22.0 or (props["visc50"] is not None and props["visc50"] < 30.0):
-        return "CUTTER"
+    # Gravity and viscosity alone do not identify a process stream or its chemistry.
     sv = _reading_num(props["norm"], "sulfur", censored_mode)
     if sv is not None:
         return "HSFO" if sv > 0.55 else "LSFO"
@@ -910,6 +1312,12 @@ def predict_blend(
     enriched = []
     for idx, comp in enumerate(components or []):
         raw_specs_list = _parse_specs_list(comp.get("specs") if comp.get("specs") is not None else comp.get("specs_snapshot"))
+        synthetic = (str(comp.get("source_kind") or "").upper() in ("BLEND", "COUNTERPARTY_AVG")
+                     or comp.get("source_evidence") in ("predicted", "historical_average")
+                     or comp.get("source_blend_id") or comp.get("predicted"))
+        raw_specs_list = component_sediment_specs(raw_specs_list, synthetic=synthetic)
+        if synthetic:
+            raw_specs_list = synthetic_viscosity_specs(raw_specs_list)
         props = _extract_stream_props(raw_specs_list, cfg["censored_mode"], walther_slope=cfg["walther_slope"])
         vol = resolve_component_bbl(comp, props, target_total_bbl)
         api_clamped = max(API_MIN, min(API_MAX, float(props["api"])))
@@ -918,6 +1326,9 @@ def predict_blend(
         lbl_str = comp.get("label") or f"Stream {idx + 1}"
         scav_flag = bool(comp.get("h2s_scavenger_treated")) or ("SCAVENGER" in lbl_str.upper())
         family = _infer_feedstock_family(comp, props, cfg["censored_mode"])
+        comp_for_role = {**comp, "feedstock_family": family, "label": lbl_str}
+        eff_role, role_src = _resolve_solvency_role(comp_for_role, props, cfg["censored_mode"])
+        stated_role = clean_solvency_role(comp.get("solvency_role"))
         enriched.append({
             "index": idx,
             "id": comp.get("id"),
@@ -935,19 +1346,33 @@ def predict_blend(
             "is_fixed": bool(comp.get("is_fixed")),
             "h2s_scavenger_treated": scav_flag,
             "feedstock_family": family,
+            "solvency_role": stated_role,
+            "solvency_role_effective": eff_role,
+            "solvency_role_source": role_src,
             "cost_per_bbl": cost_rate,
             "cost_total": round(vol * cost_rate, 2) if cost_rate is not None else None,
             "mass_mt": round(mt, 2),
+            "bbl_per_mt": bbl_per_mt(api_clamped),
             "sg": round(props["sg"], 5),
             "api": round(props["api"], 2),
             "dens15": round(props["dens15"], 1),
             "visc50": props["visc50"],
             "visc_note": props["visc_note"],
+            "viscosity_source": props["viscosity_source"],
             "vbi50": round(_vbi_from_cst(props["visc50"]), 3) if props["visc50"] else None,
             "sulfur": _reading_num(props["norm"], "sulfur", cfg["censored_mode"]),
             "flash_f": props["flash_f"],
             "pour_f": props["pour_f"],
+            "aniline_f": props["aniline_f"],
             "alsi": _reading_num(props["norm"], "alsi", cfg["censored_mode"]),
+            "sbn": _reading_num(props["norm"], "sbn", cfg["censored_mode"]),
+            "in_num": _reading_num(props["norm"], "in_num", cfg["censored_mode"]),
+            "p_value": _reading_num(props["norm"], "p_value", cfg["censored_mode"]),
+            "s_value": _reading_num(props["norm"], "s_value", cfg["censored_mode"]),
+            "spot_test": _reading_num(props["norm"], "spot_test", cfg["censored_mode"]),
+            "saturates": _reading_num(props["norm"], "saturates", cfg["censored_mode"]),
+            "aromatics": _reading_num(props["norm"], "aromatics", cfg["censored_mode"]),
+            "resins": _reading_num(props["norm"], "resins", cfg["censored_mode"]),
             "specs": raw_specs_list,
             "drift": comp.get("drift"),
             "_props": props,
@@ -972,6 +1397,7 @@ def predict_blend(
             "total_mt": 0.0,
             "components": enriched,
             "predicted_specs": [],
+            "sediment_evidence": {},
             "headline": {},
             "evaluation": {
                 "status": "pending",
@@ -983,11 +1409,12 @@ def predict_blend(
             },
             "economics": None,
             "hydraulics": None,
+            "compatibility": _compute_compatibility([], 0.0, 0.0, cfg["censored_mode"]),
             "coverage": {},
             "profile": {
-            **{k: profile[k] for k in ("code", "name", "short_name", "symbols", "basis")},
-            "envelope": _profile_envelope(profile),
-        },
+                **{k: profile[k] for k in ("code", "name", "short_name", "symbols", "basis")},
+                "envelope": _profile_envelope(profile),
+            },
             "model_config": cfg,
         }
 
@@ -1038,48 +1465,36 @@ def predict_blend(
     b_visc50_linear = None
     if visc_streams:
         vv_sum = sum(c["volume_bbl"] for c in visc_streams) or 1.0
-        coverage["visc50"] = round(100.0 * vv_sum / gross_vol, 1)
         b_visc50_linear = round(sum(c["volume_bbl"] * c["visc50"] for c in visc_streams) / vv_sum, 2)
-        if cfg["visc_basis"] == "mass":
-            mw_sum = sum(c["volume_bbl"] * c["sg"] for c in visc_streams) or 1.0
-            w_idx = sum((c["volume_bbl"] * c["sg"]) * _d7152_index(c["visc50"]) for c in visc_streams) / mw_sum
-            raw_v50 = _cst_from_d7152(w_idx)
-            b_vbi50 = _vbi_from_cst(raw_v50)
-        elif cfg["visc_basis"] == "linear":
-            b_vbi50 = sum(c["volume_bbl"] * _vbi_from_cst(c["visc50"]) for c in visc_streams) / vv_sum
-            raw_v50 = b_visc50_linear
-        else:
-            b_vbi50 = sum(c["volume_bbl"] * _vbi_from_cst(c["visc50"]) for c in visc_streams) / vv_sum
-            raw_v50 = _cst_from_vbi(b_vbi50)
+        raw_v50 = blend_viscosity(((c["volume_bbl"], c["sg"], c["visc50"]) for c in visc_streams), cfg["visc_basis"])
+        b_vbi50 = (_vbi_from_cst(raw_v50) if cfg["visc_basis"] != "linear" else
+                   sum(c["volume_bbl"] * _vbi_from_cst(c["visc50"]) for c in visc_streams) / vv_sum)
         b_visc50 = round(max(0.3, raw_v50 + float(cfg["visc_bias_cst"] or 0.0)), 2)
-        blended_specs.append({"key": "visc50", "label": "Viscosity @ 50°C", "value": f"{round(b_visc50, 1):g}", "unit": "cSt"})
+        vr = viscosity_blend_spec(b_visc50, cfg["visc_basis"],
+                                  ((c["label"], c["volume_bbl"], c["viscosity_source"]) for c in active))
+        if vr["coverage_volume_pct"] is not None:
+            coverage["visc50"] = round(vr["coverage_volume_pct"], 1)
+        blended_specs.append(vr)
 
     for vkey, vlbl in (("visc40", "Viscosity @ 40°C"), ("visc100", "Viscosity @ 100°C")):
         v_sub = [c for c in active if c["_props"][vkey] is not None]
         if v_sub and len(v_sub) == len(active):
-            if cfg["visc_basis"] == "mass":
-                ms = sum(c["volume_bbl"] * c["sg"] for c in v_sub) or 1.0
-                bv = round(_cst_from_d7152(sum((c["volume_bbl"] * c["sg"]) * _d7152_index(c["_props"][vkey]) for c in v_sub) / ms), 2)
-            elif cfg["visc_basis"] == "linear":
-                vs = sum(c["volume_bbl"] for c in v_sub) or 1.0
-                bv = round(sum(c["volume_bbl"] * c["_props"][vkey] for c in v_sub) / vs, 2)
-            else:
-                vs = sum(c["volume_bbl"] for c in v_sub) or 1.0
-                bv = round(_cst_from_vbi(sum(c["volume_bbl"] * _vbi_from_cst(c["_props"][vkey]) for c in v_sub) / vs), 2)
-            blended_specs.append({"key": vkey, "label": vlbl, "value": f"{bv:g}", "unit": "cSt"})
+            bv = round(blend_viscosity(((c["volume_bbl"], c["sg"], c["_props"][vkey]) for c in v_sub),
+                                      cfg["visc_basis"]), 2)
+            blended_specs.append({"key": vkey, "label": vlbl, "value": f"{bv:g}", "unit": "cSt", "evidence": "predicted"})
 
     for c in active:
         if c["visc_note"]:
             alerts.append({
                 "severity": "info",
-                "code": "visc_walther",
-                "short": f"{c['label']} Walther",
-                "text": f"{c['label']}: 50°C viscosity ({c['visc50']:g} cSt) derived via {c['visc_note']}",
+                "code": "visc_walther" if c["viscosity_source"]["method"].startswith("walther") else "visc_source",
+                "short": f"{c['label']} viscosity",
+                "text": f"{c['label']}: {c['visc_note']}",
             })
 
     # 3. Gravimetric (mass-weighted) properties
     zero_trace_keys = {
-        "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+        "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
         "organic_chlorides", "chlorides", "h2s",
     }
@@ -1094,6 +1509,15 @@ def predict_blend(
         "shrinkage_pct": round(eff_shrink_pct, 3),
         "shrinkage_bbl": round(gross_vol - total_vol, 2),
     }
+    sed_rows = sediment_baselines((mass, c["_props"]["norm"]) for mass, c in zip(masses, active))
+    sediment_evidence = {row["key"]: row for row in sed_rows}
+    blended_specs.extend(sed_rows)
+    for row in sed_rows:
+        key = row["key"]
+        coverage[key] = row["coverage_mass_pct"]
+        # Scalar-only callers must not silently plot a bound as an exact concentration.
+        if row["bound_kind"] == "point":
+            headline_vals[key] = float(row["value"])
     for k, lbl, unit, dp in MASS_SPEC_DEFS:
         raw_pts = [
             (c["volume_bbl"], c["volume_bbl"] * c["sg"], _reading_num(c["_props"]["norm"], k, cfg["censored_mode"]))
@@ -1206,19 +1630,21 @@ def predict_blend(
             "code": "feedstock_compatibility",
             "short": "ATB/LSSR + Slurry/Pitch risk",
             "text": (
-                f"Feedstock compatibility caution: mixing paraffinic resid ({', '.join(c['label'] for c in paraffinic_named)}) "
-                f"with cracked aromatic heavy ({', '.join(c['label'] for c in cracked_named)}) carries high non-linear TSP / "
-                "asphaltene precipitation risk — run a lab ASTM D4740 Spot Test or hot-filtration TSP before in-tank blending."
+                f"Compatibility screen: ATB/LSSR ({', '.join(c['label'] for c in paraffinic_named)}) "
+                f"with slurry/pitch ({', '.join(c['label'] for c in cracked_named)}). These source labels "
+                "are not measured composition or a numerical TSP prediction. A spot test can screen compatibility; a contractual TSP limit "
+                "requires the specified test on a representative blend sample."
             ),
         })
-    elif paraffinic_vol / total_vol >= 0.15 and cracked_asph:
+    elif len(active) > 1 and paraffinic_vol / total_vol >= 0.15 and cracked_asph:
         p_pct = round(100.0 * paraffinic_vol / total_vol, 1)
         alerts.append({
             "severity": "warning",
             "code": "asphaltene_stability",
             "short": "TSP stability risk",
-            "text": (f"Compatibility caution: {p_pct:g}% high-API / paraffinic stock mixed with heavy cracked resid "
-                     f"({', '.join(c['label'] for c in cracked_asph)}) risks asphaltene flocculation and >0.10 wt% TSP sediment dropout."),
+            "text": (f"Compatibility screen: {p_pct:g}% of input volume meets the gravity, aniline-point or family "
+                     f"screen; {', '.join(c['label'] for c in cracked_asph)} meets the heavy-stock screen. "
+                     "These indicators do not measure paraffin content or predict how much sediment will form."),
         })
 
     # 8a2. Wide API spread / viscosity ratio physics hints (especially Pitch/Slurry + Cutterstock)
@@ -1385,7 +1811,7 @@ def predict_blend(
                 ),
             })
 
-    eval_res = evaluate_profile_specs(blended_specs, profile, sliders=sliders)
+    eval_res = evaluate_profile_specs(blended_specs, profile, sliders=sliders, model_config=cfg)
     eval_res["alerts"] = [*alerts, *eval_res["alerts"]]
     if any(a["severity"] == "danger" for a in eval_res["alerts"]):
         eval_res["status"] = "fail"
@@ -1447,6 +1873,8 @@ def predict_blend(
             "margin_total_usd": round(margin_total, 2) if margin_total is not None else None,
         }
 
+    compatibility = _compute_compatibility(active, gross_vol, total_mass, cfg["censored_mode"])
+
     for c in enriched:
         c.pop("_props", None)
 
@@ -1455,8 +1883,10 @@ def predict_blend(
         "total_mt": round(total_mt, 2),
         "components": enriched,
         "predicted_specs": blended_specs,
+        "sediment_evidence": sediment_evidence,
         "headline": headline_vals,
         "coverage": coverage,
+        "compatibility": compatibility,
         "evaluation": eval_res,
         "economics": economics,
         "hydraulics": hydraulics,
@@ -1487,6 +1917,9 @@ def solve_two_component_target(
     n = len(components)
     if not (0 <= comp_a_idx < n and 0 <= comp_b_idx < n and comp_a_idx != comp_b_idx):
         raise ValueError("Choose two distinct blend streams")
+    key = target_key.strip().lower()
+    if key in SEDIMENT_LABELS:
+        raise ValueError("Sediment is a planning baseline only; a ratio cannot verify a sediment target.")
 
     props = [
         _extract_stream_props(c.get("specs") or c.get("specs_snapshot") or [], cfg["censored_mode"], walther_slope=cfg["walther_slope"])
@@ -1501,9 +1934,8 @@ def solve_two_component_target(
         desired_total = fixed_vol + 40000.0
     var_pool_vol = desired_total - fixed_vol
 
-    key = target_key.strip().lower()
     zero_trace_keys = {
-        "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+        "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
         "organic_chlorides", "chlorides", "h2s",
     }
@@ -1545,7 +1977,7 @@ def solve_two_component_target(
             if val is None and cfg["missing_spec_mode"] == "zero_trace":
                 val = 0.0
             return (val - float(target_value)) if val is not None else None
-        # Gravimetric specs: sulfur, alsi, vanadium, sodium, carbon, ash, sediment, asphaltenes, tan, h2s
+        # Gravimetric concentration targets (sediment excluded above).
         val = _reading_num(p["norm"], key, cfg["censored_mode"])
         if val is None and cfg["missing_spec_mode"] == "zero_trace" and key in zero_trace_keys:
             val = 0.0
@@ -1562,6 +1994,9 @@ def solve_two_component_target(
         cf = stream_coeff(fi)
         if cf is not None:
             fixed_term += cf * cur_vols[fi]
+        elif key == "visc50" and cur_vols[fi] > 0:
+            raise ValueError("An active fixed stream lacks a temperature-qualified viscosity; "
+                             "the requested 50°C ratio is not determined.")
 
     denom = ca - cb
     if abs(denom) < 1e-12:
@@ -1668,6 +2103,317 @@ def sweep_two_components(
         "current_pct_a": cur_share_a,
         "points": points,
     }
+
+
+# --------------------------------------------------------------------------- Studio full-recipe sensitivity
+
+_CHART_SPECS = {
+    "visc50": "visc50", "sulfur": "sulfur", "api": "api", "flash_f": "flash",
+    "pour_f": "pour", "alsi": "alsi", "water": "water", "density": "density",
+    "bsw": "bsw", "ash": "ash", "carbon": "carbon", "visc40": "visc40", "visc100": "visc100",
+}
+_MASS_SPEC_KEYS = {key for key, *_ in MASS_SPEC_DEFS}
+
+
+def _chart_metrics(limits):
+    """Only add a trace-property trend when the active contract actually targets it."""
+    specs = dict(_CHART_SPECS)
+    meta = {key: {"label": CUSTOM_RULE_CATALOG[spec]["label"], "unit": CUSTOM_RULE_CATALOG[spec].get("unit", "°F")}
+            for key, spec in specs.items()}
+    meta["alsi"]["label"], meta["carbon"]["label"] = "Al + Si", "Carbon residue"
+    meta["ccai"] = {"label": "CCAI", "unit": "index"}
+    for key, label in (("cost_per_bbl", "Blend cost"), ("margin_per_bbl", "Margin"),
+                       ("net_sell_per_bbl", "Net sale price"), ("slider_adj_per_bbl", "Price adjustment")):
+        meta[key] = {"label": label, "unit": "$/bbl"}
+    for key, label, unit, _ in MASS_SPEC_DEFS:
+        if key not in specs and any(bound is not None for bound in limits.get(key, ())):
+            specs[key] = key
+            meta[key] = {"label": label, "unit": unit}
+    return specs, meta
+
+
+def _chart_limits(profile):
+    """Keep limits even when the evaluator (correctly) has no reading to score."""
+    limits = {}
+    for r in profile["rules"]:
+        key = r["key"]
+        if key == "density_api":
+            limits[key] = (r.get("min_api"), r.get("max_density"))
+        elif r.get("kind") == "temp":
+            limits[key] = tuple(round(_c_to_f(r[k]), 1) if r.get(k) is not None else None
+                                for k in ("min_c", "max_c"))
+        else:
+            limits[key] = (r.get("min"), r.get("max"))
+    return limits
+
+
+def _quantity_issues(components, volumes, pred, blend_mode):
+    """Only physical limits block copying quantities. Scorecard failures are separate."""
+    issues = []
+    if not pred["headline"].get("gross_bbl"):
+        issues.append("No input barrels remain at the model's 0.01 bbl per-stream precision.")
+    tank_draws = {}
+    for i, (c, vol) in enumerate(zip(components, volumes)):
+        label = c.get("label") or f"Stream {i + 1}"
+        lo, hi = c.get("min_bbl"), c.get("max_bbl")
+        if lo not in (None, "") and vol < float(lo) - 1e-6:
+            issues.append(f"{label}: {vol:,.2f} bbl below minimum {float(lo):,.2f} bbl.")
+        if hi not in (None, "") and vol > float(hi) + 1e-6:
+            issues.append(f"{label}: {vol:,.2f} bbl exceeds maximum {float(hi):,.2f} bbl.")
+        if blend_mode == "what_if":
+            continue
+        avail = c.get("available_bbl")
+        if avail not in (None, "") and vol > float(avail) + 1e-6:
+            issues.append(f"{label}: {vol:,.2f} bbl exceeds available stock {float(avail):,.2f} bbl.")
+        if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id"):
+            min_circ = pred["model_config"]["drain_floor_mode"] == "min_circ"
+            cap = c.get("_above_min_circ_bbl" if min_circ else "_pumpable_bbl")
+            if cap is not None:
+                # Multiple source rows may draw from the same physical tank.
+                tid = c["tank_id"]
+                used, _ = tank_draws.get(tid, (0.0, cap))
+                tank_draws[tid] = (used + vol, cap)
+    for tid, (used, cap) in tank_draws.items():
+        if used > cap + 1e-6:
+            floor = "minimum circulation" if pred["model_config"]["drain_floor_mode"] == "min_circ" else "critical heel"
+            issues.append(f"Tank {tid}: {used:,.2f} bbl exceeds {cap:,.2f} bbl available above {floor}.")
+    if blend_mode != "what_if":
+        issues.extend(a["text"] for a in pred["evaluation"]["alerts"] if a["code"] == "over_safe_fill")
+    return issues
+
+
+def _sensitivity_point(pct, volumes, pred, components, normalized, limits, chart_specs, blend_mode, price_inputs):
+    headline, evaluation = pred["headline"], pred["evaluation"]
+    rows = evaluation.get("by_key", {})
+    gross = sum(volumes)
+    active = [(i, v) for i, v in enumerate(volumes) if v > 0]
+    values, by_key = {}, {}
+    predicted_specs = {r["key"]: r for r in pred["predicted_specs"]}
+    assumed_mass_weights = len(active) > 1 and any(
+        normalized[i].get("_sg_val") is None or "api" in normalized[i]["_assumed_keys"] for i, _ in active)
+
+    def share(predicate):
+        covered = [v for i, v in active if predicate(i)]
+        if len(covered) == len(active):
+            return 100.0
+        return min(math.nextafter(100., 0.), 100 * (sum(covered) / gross))
+
+    for key, spec in chart_specs.items():
+        value = headline.get(key)
+        lo, hi = limits.get(spec, (None, None))
+        status = rows.get(spec, {}).get("status", "modeled")
+        if spec in ("api", "density") and "density_api" in limits:
+            # A counterparty API cap may coexist with a base profile's density/API floor.
+            floor, ceiling = limits["density_api"]
+            if spec == "api" and floor is not None:
+                lo = floor if lo is None else max(floor, lo)
+            elif spec == "density" and ceiling is not None:
+                hi = ceiling if hi is None else min(ceiling, hi)
+            gravity_status = rows.get("density_api", {}).get("status", "modeled")
+            severity = ("modeled", "ok", "slider", "warn", "unverified", "fail")
+            status = max((status, gravity_status), key=severity.index)
+        if spec == "visc50":
+            # Use exact gross input volumes (including sub-centibarrel amounts);
+            # the physics/COA model rounds component barrels for its calculations.
+            sources = [(v, pred["components"][i]["viscosity_source"]) for i, v in active]
+            coverage = [(v, src.get("coverage_volume_pct", 100) if src["value_cst"] is not None else 0)
+                        for v, src in sources]
+            if any(type(part) not in (int, float) or not 0 <= part <= 100 for _, part in coverage):
+                cov = None
+            elif all(part == 100 for _, part in coverage):
+                cov = 100.0
+            else:
+                cov = min(math.nextafter(100., 0.), sum((v / gross) * part for v, part in coverage))
+            if any(src["evidence"] in ("estimated", "assumption", "assumed") for _, src in sources):
+                status = "unverified"
+        else:
+            # The physical model can use a planning SG fallback or zero-trace
+            # dilution. Neither supplies a missing source assay for the chart.
+            if spec in ("api", "density"):
+                cov = share(lambda i: normalized[i].get("_sg_val") is not None)
+            else:
+                cov = share(lambda i: spec in normalized[i] and not (spec == "alsi" and normalized[i]["_partial_alsi"]))
+                if any(normalized[i].get(spec, {}).get("op") for i, _ in active):
+                    status = "unverified"
+                if spec in ("visc40", "visc100") and spec in predicted_specs:
+                    value = float(predicted_specs[spec]["value"])
+            if cov == 0:
+                value = None
+        if (value is None or cov is None or cov < 100 or
+                any(spec in normalized[i]["_assumed_keys"] for i, _ in active)):
+            status = "unverified"
+        mass_weighted = spec in _MASS_SPEC_KEYS or (
+            spec.startswith("visc") and pred["model_config"]["visc_basis"] == "mass")
+        if mass_weighted and assumed_mass_weights:
+            status = "unverified"
+        values[key] = value
+        by_key[key] = {"status": status, "lo": lo, "hi": hi, "coverage_pct": cov}
+
+    # CCAI needs both viscosity and gravity. Do not invent a joint input
+    # coverage percentage from two independently incomplete assays.
+    ccai = headline.get("ccai") if values["api"] is not None and values["visc50"] is not None else None
+    lo, hi = limits.get("ccai", (None, None))
+    values["ccai"] = ccai
+    by_key["ccai"] = {"status": rows.get("ccai", {}).get("status", "modeled")
+                      if ccai is not None and all(by_key[k]["status"] != "unverified" for k in ("api", "visc50"))
+                      else "unverified", "lo": lo, "hi": hi}
+
+    for key in SEDIMENT_LABELS:
+        if key in limits or key in pred["sediment_evidence"]:
+            lo, hi = limits.get(key, (None, None))
+            values[key] = headline.get(key)  # qualified/bounded baselines are not scalar points
+            by_key[key] = {"status": "unverified", "lo": lo, "hi": hi,
+                           "coverage_pct": pred["coverage"].get(key, 0), "coverage_basis": "mass"}
+
+    econ = pred.get("economics") or {}
+
+    def priced(i):
+        return components[i].get("cost_per_bbl") not in (None, "")
+
+    all_priced = all(priced(i) for i, _ in active)
+    price_cov = share(priced)
+    for key, source in (("cost_per_bbl", "avg_cost_per_bbl"), ("margin_per_bbl", "margin_per_bbl"),
+                        ("net_sell_per_bbl", "net_sell_per_bbl"), ("slider_adj_per_bbl", "slider_adj_per_bbl")):
+        needs_cost = key in ("cost_per_bbl", "margin_per_bbl")
+        value = econ.get(source) if all_priced or not needs_cost else None
+        depends_on_slider = key != "cost_per_bbl"
+        if ((key == "slider_adj_per_bbl" and not price_inputs) or
+                (depends_on_slider and any(values[k] is None for k in price_inputs))):
+            value = None
+        values[key] = value
+        verified_inputs = not depends_on_slider or all(by_key[k]["status"] != "unverified" for k in price_inputs)
+        by_key[key] = {"status": "modeled" if value is not None and verified_inputs else "unverified",
+                       "lo": None, "hi": None}
+        if needs_cost:
+            by_key[key]["coverage_pct"] = price_cov
+
+    status = evaluation["status"]
+    unverified_target = any(r["status"] == "unverified" and (r["lo"] is not None or r["hi"] is not None)
+                            for r in by_key.values())
+    # A contractual rule need not have its own trend card. The ordinary
+    # scorecard can omit an absent reading (or score a normalized partial
+    # blend); neither case establishes a whole-blend pass or breach.
+    def supported(spec):
+        return (not (spec in _MASS_SPEC_KEYS and assumed_mass_weights)
+                and all(spec in normalized[i] and not normalized[i][spec].get("op")
+                        and spec not in normalized[i]["_assumed_keys"] for i, _ in active))
+
+    other_rules = limits.keys() - set(chart_specs.values()) - set(SEDIMENT_LABELS) - {"density_api", "ccai"}
+    other_unverified = [spec for spec in other_rules if spec not in rows or not supported(spec)]
+    if "ulo" in rows:
+        # A partial metals average can trigger the ULO fingerprint. Reuse its
+        # actual Ca + (Zn OR P) rule on supported inputs only, so a missing
+        # alternative marker neither proves nor conceals a breach.
+        markers = [predicted_specs[k] for k in ("calcium", "zinc", "phosphorus") if k in predicted_specs and supported(k)]
+        if not evaluate_profile_specs(markers, {"rules": [], "check_ulo": True})["breaches"]:
+            other_unverified.append("ulo")
+    # A fail computed solely from an incomplete assay is a screen, not proof.
+    chart_key = {"density_api": "density", "flash": "flash_f", "pour": "pour_f"}
+    confirmed_breach = any(r["key"] not in other_unverified and
+                           by_key.get(chart_key.get(r["key"], r["key"]), {}).get("status") != "unverified"
+                           for r in evaluation["breaches"])
+    if (unverified_target or other_unverified) and not confirmed_breach and not evaluation.get("fail_count"):
+        status = "unverified"
+    return {"pct": pct, "volumes_bbl": volumes, "gross_bbl": gross, "net_bbl": pred["total_bbl"],
+            "values": values, "by_key": by_key, "status": status,
+            "other_unverified_targets": sorted(other_unverified),
+            "issues": _quantity_issues(components, volumes, pred, blend_mode)}
+
+
+def recipe_sensitivity(components, request, *, current_prediction, whole_railcars=True, **settings):
+    """Model a continuous exchange inside the current variable pool, not the target cargo size."""
+    mode = request.get("mode", "rest")
+    base = current_prediction["components"]
+    original = [resolve_component_bbl(c, b, settings.get("target_total_bbl")) for c, b in zip(components, base)]
+    adjustable = []
+    for i, c in enumerate(components):
+        kind = str(c.get("source_kind") or "").strip().upper()
+        rail = kind == "RAIL" or str(c.get("input_unit") or "").strip().upper() == "CARS"
+        lo, hi = base[i]["min_bbl"], base[i]["max_bbl"]
+        pinned = hi is not None and hi == (lo or 0)
+        if not (c.get("is_fixed") or pinned or kind == "HEEL" or (rail and whole_railcars) or float(c.get("lot_bbl") or 0) > 0):
+            adjustable.append(i)
+    b = request.get("comp_b_idx") if mode == "pair" else None
+    a = request.get("comp_a_idx")
+
+    def default_partner(exclude):
+        eligible = [i for i in adjustable if i != exclude]
+        return next((i for i in eligible if original[i] > 0), next(iter(eligible), None))
+
+    if a is None or (type(a) is int and not 0 <= a < len(components) and type(b) is int and b in adjustable):
+        a = default_partner(b)
+    if b is None and mode == "pair":
+        b = default_partner(a)
+    limits = _chart_limits(build_effective_profile(settings.get("spec_profile"), settings.get("custom_limits")))
+    chart_specs, metric_meta = _chart_metrics(limits)
+    result = {"mode": mode, "comp_a_idx": a, "comp_b_idx": b, "adjustable_indices": adjustable,
+              "current_pct": None, "pool_bbl": 0.0, "total_bbl": sum(original), "current": None, "points": [],
+              "x_label": "Stream A share of variable pool (% of gross input barrels)", "metric_meta": metric_meta}
+    if mode not in ("rest", "pair"):
+        return {**result, "reason": "Choose rest or pair sensitivity mode."}
+    if len(adjustable) < 2:
+        return {**result, "reason": "Need two adjustable streams; fixed streams, heels and whole lots stay unchanged."}
+    if type(a) is not int or a not in adjustable:
+        return {**result, "reason": "Select an adjustable Stream A; fixed streams, heels and whole lots cannot vary."}
+    if mode == "pair" and (type(b) is not int or b not in adjustable or a == b):
+        return {**result, "reason": "Select two different adjustable streams for pair mode."}
+    rest = [b] if mode == "pair" else [i for i in adjustable if i != a and original[i] > 0]
+    other_vol = sum(original[i] for i in rest)
+    pool = original[a] + other_vol
+    result["pool_bbl"] = pool
+    if pool <= 0 or not current_prediction["headline"].get("gross_bbl"):
+        return {**result, "reason": "The variable pool has no modeled barrels. Enter physical quantities first."}
+    current_pct = 100 * (original[a] / pool)
+    result["current_pct"] = current_pct
+    if mode == "rest" and not rest:
+        return {**result, "reason": "No active balancing stream. Add volume to another adjustable stream or choose a pair."}
+
+    exact = {current_pct}
+    preview = request.get("preview_pct")
+    if preview is not None:
+        if type(preview) not in (int, float) or not 0 <= preview <= 100:
+            return {**result, "reason": "Preview percentage must be a number from 0 to 100."}
+        result["preview_pct"] = preview
+        exact.add(preview)
+    samples = exact | {p for p in range(0, 101, 5) if all(abs(p - e) > 1e-10 for e in exact)}
+    normalized = []
+    for c in base:
+        specs = c["specs"]
+        norm = _extract_normalized(specs)
+        assumed = {r.get("key") for r in specs if r.get("_override") or r.get("evidence") in ("assumption", "assumed", "estimated")}
+        if assumed.intersection(("sg", "density", "api")):
+            assumed.update(("api", "density"))
+        norm["_assumed_keys"] = assumed
+        # A combined result, or both individual elements, represents Al+Si.
+        # The model can also produce a planning value from just one metal.
+        direct = _extract_normalized([r for r in specs if r.get("key") == "alsi"]).get("alsi")
+        norm["_partial_alsi"] = not direct and not all(
+            k in norm and not norm[k].get("op") for k in ("aluminium", "silicon"))
+        normalized.append(norm)
+    pricing = _clean_econ_sliders(settings.get("econ_sliders"))
+    price_inputs = []
+    if pricing.get("api_basis") is not None and abs(pricing.get("api_slider_per_deg", 0)) > 1e-9:
+        price_inputs.append("api")
+    if pricing.get("flash_basis_f") is not None and pricing.get("flash_discount_per_f", 0) > 1e-9:
+        price_inputs.append("flash_f")
+    for pct in sorted(samples):
+        volumes = original.copy()
+        if pct == current_pct:
+            pred = current_prediction
+        else:
+            volumes[a] = pool * (pct / 100)
+            remainder = pool - volumes[a]
+            for i in rest:
+                volumes[i] = remainder if mode == "pair" else remainder * (original[i] / other_vol)
+            trial = [{**c, "input_unit": "BBL", "input_qty": vol, "volume_bbl": vol}
+                     for c, vol in zip(components, volumes)]
+            pred = predict_blend(trial, **settings)
+        point = _sensitivity_point(pct, volumes, pred, components, normalized, limits, chart_specs,
+                                   settings.get("blend_mode"), price_inputs)
+        result["points"].append(point)
+        if pct == current_pct:
+            result["current"] = point
+    return result
 
 
 # --------------------------------------------------------------------------- Pure-Python Two-Phase Simplex LP Solver
@@ -1897,7 +2643,7 @@ def solve_linear_program(
 
 
 _ZERO_TRACE_SPEC_KEYS = {
-    "sediment", "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
+    "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
     "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
     "organic_chlorides", "chlorides", "h2s",
 }
@@ -1923,7 +2669,6 @@ _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
     "chlorides": (1.0, 1.0, "1 mg/kg"),
     "water": (0.05, 0.05, "0.05 vol%"),
     "bsw": (0.05, 0.05, "0.05 vol%"),
-    "sediment": (0.01, 0.01, "0.01 wt%"),
     "carbon": (0.25, 0.25, "0.25 wt%"),
     "ash": (0.01, 0.01, "0.01 wt%"),
     "ccai": (3.0, 5.0, "5 CCAI"),
@@ -1981,7 +2726,7 @@ def compute_headroom_aims(
 ) -> dict[str, dict]:
     """Compute physics-aware buffered soft aims from active `profile["rules"]` merged with explicit `spec_aims`.
 
-    - Zero-origin concentration & viscosity specs (`sulfur`, `visc50`, `alsi`, `water`, `bsw`, `sediment`,
+    - Zero-origin concentration & viscosity specs (`sulfur`, `visc50`, `alsi`, `water`, `bsw`,
       `ash`, `vanadium`, `sodium`, `nickel`, `carbon`, `h2s`, `tan`, `asphaltenes`, etc.):
         * `max` L -> `L * (1 - p/100)`
         * `min` L -> `L * (1 + p/100)`
@@ -1995,13 +2740,15 @@ def compute_headroom_aims(
     """
     prof = profile if isinstance(profile, dict) else build_effective_profile(profile, custom_limits)
     p = _clean_float(headroom_pct, 4.0, 0.0, 25.0)
-    explicit = _clean_spec_aims(spec_aims)
+    explicit = {k: v for k, v in _clean_spec_aims(spec_aims).items() if k not in SEDIMENT_LABELS}
     if p <= 1e-9:
         return copy.deepcopy(explicit)
 
     auto_aims: dict[str, dict] = {}
     for rule in prof.get("rules", []):
         rk = rule["key"]
+        if rk in SEDIMENT_LABELS:
+            continue
         if rk == "density_api":
             max_d = rule.get("max_density")
             if max_d is not None and "max" not in explicit.get("density", {}) and "min" not in explicit.get("api", {}):
@@ -2193,6 +2940,8 @@ def _build_linear_spec_constraints(
 
     def emit_rule(rule: dict, *, is_aim: bool = False):
         rk = rule["key"]
+        if rk in SEDIMENT_LABELS:
+            return  # A weighted loading is not a model of finished blend sediment.
         is_soft = is_aim or (rk in soft_set)
         lim_txt = _format_limit(rule)
         tag = " (Aim)" if is_aim else ""
@@ -2387,13 +3136,8 @@ def _build_linear_spec_constraints(
                 b_dens_r = dens15_from_sg60(b_sg_r) if (abs(shrink_pct) > 1e-6 or abs(api_bias) > 1e-6) else (
                     sum(r_vols[i] * props[i]["dens15"] for i in range(n) if r_vols[i] > 1e-6) / tot_g
                 )
-                if cfg["visc_basis"] == "mass":
-                    mw = sum(v * props[i]["sg"] for i, v in act_v) or 1.0
-                    b_v50_r = _cst_from_d7152(sum(v * props[i]["sg"] * _d7152_index(props[i]["visc50"]) for i, v in act_v) / mw)
-                elif cfg["visc_basis"] == "linear":
-                    b_v50_r = sum(v * props[i]["visc50"] for i, v in act_v) / v_sum
-                else:
-                    b_v50_r = _cst_from_vbi(sum(v * _vbi_from_cst(props[i]["visc50"]) for i, v in act_v) / v_sum)
+                b_v50_r = blend_viscosity(((v, props[i]["sg"], props[i]["visc50"]) for i, v in act_v),
+                                         cfg["visc_basis"])
                 b_v50_r = max(0.3, b_v50_r + visc_bias)
                 offset = calc_ccai(b_dens_r, b_v50_r) - lin_ccai
             for bdir in ("max", "min"):
@@ -2437,7 +3181,7 @@ def _build_linear_spec_constraints(
                     d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
                 )
         else:
-            # Gravimetric specs: sulfur, alsi, vanadium, sodium, carbon, ash, sediment, asphaltenes, tan, h2s, nickel
+            # Gravimetric concentration targets (sediment excluded above).
             has_known = any(_reading_num(p["norm"], rk, cfg["censored_mode"]) is not None for p in props)
             if not has_known:
                 return
@@ -2783,6 +3527,8 @@ def optimize_blend(
             c_vec[i] = -1.0 if is_heavy else 0.05
     elif obj == "min_giveaway":
         g_key = (giveaway_spec or "sulfur").strip().lower()
+        if g_key in SEDIMENT_LABELS:
+            raise ValueError("Sediment giveaway cannot be optimized from component results; choose another target.")
         init_cons = _build_linear_spec_constraints(
             props,
             profile,
@@ -2807,9 +3553,19 @@ def optimize_blend(
             c_vec = [-x / scale_g for x in g_row["coeffs"]]
         else:
             # Fallback if spec has no active rule: maximize sulfur/visc/density or minimize API/flash
+            available_visc = [p["visc50"] for p in props if p["visc50"] is not None] if g_key == "visc50" else []
+            if g_key == "visc50" and not available_visc:
+                raise ValueError("Viscosity giveaway needs a temperature-qualified component reading.")
             for i, p in enumerate(props):
-                if g_key == "visc50" and p["visc50"] is not None:
-                    c_vec[i] = -_vbi_from_cst(p["visc50"])
+                if g_key == "visc50":
+                    v = p["visc50"]
+                    if cfg["visc_basis"] == "mass":
+                        # Without a limit, use the richest available stream as the
+                        # reference for mass-index shortfall (not volume Refutas).
+                        c_vec[i] = p["sg"] * (_d7152_index(max(available_visc)) -
+                                              _d7152_index(v if v is not None else min(available_visc)))
+                    elif v is not None:
+                        c_vec[i] = -v if cfg["visc_basis"] == "linear" else -_vbi_from_cst(v)
                 elif g_key == "api":
                     c_vec[i] = -p["sg"]
                 else:
@@ -3582,16 +4338,32 @@ def optimize_blend(
         ),
         2,
     )
+    target_keys = {r["key"] for r in profile["rules"]} | set(explicit_aims)
+    if obj == "min_giveaway" and (giveaway_spec or "").strip().lower() == "visc50":
+        target_keys.add("visc50")
+    sediment_targets = sorted(target_keys & SEDIMENT_LABELS.keys())
+    vr = next((r for r in pred["predicted_specs"] if r["key"] == "visc50"), {})
+    incomplete_visc = "visc50" in target_keys and (vr.get("coverage_volume_pct") or 0.) < 99.999999
+    unverified_specs = sediment_targets + (["visc50"] if incomplete_visc else [])
     if relaxed:
         summary_msg = f"Infeasible to meet {', '.join(violated_notes)} — showing closest achievable recipe."
+    elif unverified_specs:
+        summary_msg = "Recipe optimized for the modeled targets."
     elif binding:
         summary_msg = f"Optimal recipe found ({', '.join(binding[:3])} at limit)."
     else:
         summary_msg = "Optimal recipe found within all specification limits."
+    if sediment_targets:
+        summary_msg += (f" Sediment target(s) {', '.join(sediment_targets)} unverified; "
+                        "test a representative blend sample.")
+    if incomplete_visc:
+        summary_msg += " Viscosity target unverified: not all active streams have a temperature-qualified viscosity."
 
     return {
         "engine_version": 2,
-        "status": "relaxed" if relaxed else "optimal",
+        "status": "relaxed" if relaxed else "unverified" if unverified_specs else "optimal",
+        "solver_status": "relaxed" if relaxed else "optimal",
+        "unverified_specs": unverified_specs,
         "objective": obj,
         "volume_mode": vmode,
         "headroom_pct": p_headroom,
@@ -3624,7 +4396,7 @@ def compute_backcast_deltas(predicted_specs: list[dict], actual_specs: list[dict
         ("flash", "Flash point", "°F", 1),
         ("pour", "Pour point", "°F", 1),
         ("alsi", "Al + Si", "mg/kg", 1),
-        ("sediment", "TSP / Sediment", "wt%", 2),
+        *((key, label, "wt%", 4) for key, label in SEDIMENT_LABELS.items()),
         ("carbon", "MCR", "wt%", 2),
         ("water", "Water", "vol%", 2),
         ("vanadium", "Vanadium", "mg/kg", 1),
@@ -3632,7 +4404,20 @@ def compute_backcast_deltas(predicted_specs: list[dict], actual_specs: list[dict
     )
     out = []
     for key, label, unit, dp in compare_defs:
-        if key == "api":
+        if key in SEDIMENT_LABELS:
+            pr, ar = p_norm.get(key), a_norm.get(key)
+            # Only compare same-method point results for the whole blend. A partial
+            # loading or a bound is not a calibration error against a cargo lab sample.
+            pv = (pr["num"] if pr and pr["evidence"] == "baseline" and not pr["op"]
+                  and pr["coverage_mass_pct"] == 100 else None)
+            av = ar["num"] if ar and ar["evidence"] == "measured" and ar["coverage_mass_pct"] == 100 else None
+        elif key == "visc50":
+            pr, ar = p_norm.get(key), a_norm.get(key)
+            # A translated/assumed value is not a measured backcast reference.
+            pct = pr.get("coverage_volume_pct", 100) if pr else None
+            pv = pr["num"] if pr and not pr["op"] and isinstance(pct, (int, float)) and pct >= 99.999999 else None
+            av = ar["num"] if ar and not ar["op"] and ar["evidence"] == "measured" else None
+        elif key == "api":
             pv, av = p_norm.get("_api_val"), a_norm.get("_api_val")
         elif key in ("flash", "pour"):
             pv = p_norm[key]["f_num"] if key in p_norm and "f_num" in p_norm[key] else None

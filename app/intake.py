@@ -681,7 +681,9 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
 def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
     known = sorted({d["counterparty"] for deals in ds.deals.values() for d in deals if d.get("counterparty")})
     r = parse_recap(msg, known, today, ds.added.get("incoterms", ()))
-    p = Proposal(kind="recap", doc_type="Recap", allow_new=True)
+    reference = msg.sent.date() if msg.sent else today
+    strong, likely = _recap_matches(ds, r, reference)
+    p = Proposal(kind="recap", doc_type="Recap", allow_new=not strong)
     p.fact("Deal number", r.trade)
     p.fact("Broker ref", r.ref)
     p.fact("Deal date", fmt_day(r.deal_date) if r.deal_date else None)
@@ -699,16 +701,14 @@ def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
     p.fact("Terms", r.incoterm)
     p.fact("Terminal", r.location_text)
     p.fact("Laycan", fmt_window(r.window_start, r.window_end))
+    p.candidates = strong + [{k: v for k, v in c.items() if k != "score"} for c in likely[:5]]
     if r.found < 2:
         p.notes.append(f"Could not find deal terms (quantity, product, laycan, counterparty) in this {_noun(msg)}.")
-        if choice is None and linked_id not in ds.movements:
+        if not strong and choice is None and linked_id not in ds.movements:
             p.mode = "choose"
             return p
 
-    reference = msg.sent.date() if msg.sent else today
-    strong, likely = _recap_matches(ds, r, reference)
-    p.candidates = strong + [{k: v for k, v in c.items() if k != "score"} for c in likely[:5]]
-    if choice == "new":
+    if choice == "new" and p.allow_new:
         p.mode = "new"
     elif isinstance(choice, int) and choice in ds.movements:
         p.mode, p.movement_id = "existing", choice
@@ -728,19 +728,20 @@ def _propose_recap(msg, ds, choice, linked_id, today) -> Proposal:
     else:
         p.mode, p.reason = "new", "No movement carries this deal yet"
 
-    start = r.window_start or reference
-    notes = (f"Created from recap {_noun(msg)}" + (f" (BC# {r.ref})" if r.ref else "")
-             + (f": {msg.subject}" if msg.subject else ""))
-    p.new_movement = {
-        "move_date": start.isoformat(),
-        "movement_type": "RAIL" if r.unit == "CARS" else None,
-        "location": r.location or "BOSTCO",
-        "location_assumed": r.location is None,
-        "description": _recap_description(r),
-        "window_start": r.window_start.isoformat() if r.window_start else None,
-        "window_end": (r.window_end or r.window_start).isoformat() if r.window_start else None,
-        "notes": notes[:300],
-    }
+    if p.allow_new:
+        start = r.window_start or reference
+        notes = (f"Created from recap {_noun(msg)}" + (f" (BC# {r.ref})" if r.ref else "")
+                 + (f": {msg.subject}" if msg.subject else ""))
+        p.new_movement = {
+            "move_date": start.isoformat(),
+            "movement_type": "RAIL" if r.unit == "CARS" else None,
+            "location": r.location or "BOSTCO",
+            "location_assumed": r.location is None,
+            "description": _recap_description(r),
+            "window_start": r.window_start.isoformat() if r.window_start else None,
+            "window_end": (r.window_end or r.window_start).isoformat() if r.window_start else None,
+            "notes": notes[:300],
+        }
     if p.mode == "new":
         if r.side:
             p.changes.append(Change("deal.add", "Deal leg", None, _leg_sentence(r), fixed=True,
@@ -1015,10 +1016,10 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
                          if c["movement_id"] not in {m["id"] for m in carrying}]
     if isinstance(choice, int) and choice in ds.movements:
         p.mode, p.movement_id = "existing", choice
-    elif len(carrying) == 1:
-        p.mode, p.movement_id, p.reason = "existing", carrying[0]["id"], f"{carrying[0]['move_code']} carries this T4 #"
     elif linked_id in ds.movements:
         p.mode, p.movement_id, p.reason = "existing", linked_id, "Filed on this movement"
+    elif len(carrying) == 1:
+        p.mode, p.movement_id, p.reason = "existing", carrying[0]["id"], f"{carrying[0]['move_code']} carries this T4 #"
     else:
         p.mode = "choose"
         p.reason = ("Pick the movement this nomination is for" if t.number
@@ -1132,14 +1133,16 @@ _BERTH_RE = re.compile(
     r"\b(ALL\s+FAST|BERTH\w*|DOCK\w*|MOOR\w*|FIRST\s+LINE|SPOTTED\s+(AT|ON))\b"
 )
 _DEPART_RE = re.compile(
-    r"\b(CAST\s+OFF|UNBERTH\w*|UNDOCK\w*|SAILED|(?:VESSEL|BARGE|SHIP)\s+RELEASED|HOSE\w*\s+DISCONNECT\w*)\b"
+    r"\b(CAST\s+OFF|UNBERTHED|UNDOCKED|SAILED|(?:VESSEL|BARGE|SHIP)S?\s+(?:WAS\s+|WERE\s+)?"
+    r"(?:RELEASED|DEPARTED))\b|^DEPARTED(?:\s+(?:DOCK|BERTH|TERMINAL))?[.! ]*$"
 )
+_HOSE_OFF_RE = re.compile(r"\b(?:HOSES?[- ]+(?:(?:WAS|WERE)\s+)?(?:OFF|DISCONNECTED)|"
+                          r"DISCONNECTED\s+(?:CARGO\s+)?HOSES?)\b")
 _LINE_CLEAR_RE = re.compile(
     r"(LINE\s+(?:STRIP\w*|CLEAR\w*|BLOW\w*)\s+(?:COMPLET\w*|FINISH\w*)"
     r"|(?:COMPLET\w*|FINISH\w*)\s+(?:SHORE\s+)?LINE\s+(?:STRIP\w*|CLEAR\w*|BLOW\w*)"
-    r"|STRIP\w*\s+(?:COMPLET\w*|FINISH\w*)"
-    r"|GAUG\w*\s+CLOS\w*|CLOS\w*\s+SHORE\s+TANK"
-    r"|FINAL\s+INSPECTION\s+COMPLET\w*|COMPLETED\s+FINAL\s+INSPECTION)"
+    r"|GAUG\w*\s+CLOS\w*\s+SHORE\s+TANK|CLOS\w*\s+SHORE\s+TANK"
+    r"|(?:SHORE\s+)?LINE\s+(?:IS\s+)?CLEARED\b)"
 )
 _PAUSE_START_RE = re.compile(
     r"\b(SUSPEND\w*|STOPP?\w*\s+(CARGO|LOAD\w*|DISCHARG\w*|TRANSFER|PUMP\w*|FOR)|SHUT\s*DOWN)\b"
@@ -1164,6 +1167,7 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
     tendered: datetime | None = None
     berthed: datetime | None = None
     departed: datetime | None = None
+    hose_off: datetime | None = None
     line_cleared: datetime | None = None
     pause_total_h = 0.0
     pause_reasons: list[str] = []
@@ -1171,13 +1175,17 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
 
     for when, text in entries:
         upper = text.upper()
+        if re.search(r"\b(?:EXPECT\w*|ESTIMATED|PLANNED|NOT|AWAITING|PENDING|WILL)\b", upper):
+            continue
         if _ARRIVAL_RE.search(upper) and "DEPART" not in upper:
             if tendered is None or when < tendered:
                 tendered = when
-        if _BERTH_RE.search(upper) and "UNBERTH" not in upper and "UNDOCK" not in upper:
+        if _BERTH_RE.search(upper) and not (_DEPART_RE.search(upper) or _HOSE_OFF_RE.search(upper)):
             if berthed is None or when < berthed:
                 berthed = when
-        if _DEPART_RE.search(upper):
+        if _HOSE_OFF_RE.search(upper):
+            hose_off = when
+        if _DEPART_RE.search(upper) and not re.search(r"\b(?:INSPECTOR|PILOT|CREW|SURVEYOR)\s+DEPARTED\b", upper):
             if span.end is None or when >= span.end:
                 if departed is None or when > departed:
                     departed = when
@@ -1216,6 +1224,8 @@ def extract_milestones(msg: Message, tank_ids=()) -> dict:
         out["completed_at"] = span.end.strftime("%Y-%m-%dT%H:%M")
     if departed:
         out["departed_at"] = departed.strftime("%Y-%m-%dT%H:%M")
+    if hose_off:
+        out["hose_off_at"] = hose_off.strftime("%Y-%m-%dT%H:%M")
     if line_cleared:
         out["line_cleared_at"] = line_cleared.strftime("%Y-%m-%dT%H:%M")
     if pause_total_h >= 0.1:
@@ -1436,6 +1446,8 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         p.fact("Completed", f"{_stamp(span.end)} — {span.end_text[:60]}")
     else:
         p.notes.append(f"No completion time was found in this {_noun(msg)}, so the movement date is left alone.")
+    if milestones.get("hose_off_at"):
+        p.fact("Hose off", milestones["hose_off_at"].replace("T", " "))
     if milestones.get("departed_at"):
         p.fact("Vessel released / departed", milestones["departed_at"].replace("T", " "))
     if milestones.get("line_cleared_at"):
@@ -1527,7 +1539,7 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         (only,) = carrying
         p.mode, p.movement_id = "existing", only
         p.reason = f"{ds.movements[only]['move_code']} already carries this report's volumes"
-    elif not keyed and (len(by_volume) == 1 or len(by_tanks) == 1):
+    elif not keyed and not carrying and (len(by_volume) == 1 or len(by_tanks) == 1):
         # no reference number in the report, but only one movement around these dates moves these tanks this way
         (only,) = by_volume if len(by_volume) == 1 else by_tanks
         best = next(c for _, _, c in nearby if c["movement_id"] == only)
@@ -1539,12 +1551,13 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         m = ds.movements[p.movement_id]
         if volumes:
             _volume_changes(ds, m, volumes, final, p)
-        if company and not m.get("inspector"):
-            p.changes.append(Change("report.inspector", "Inspector", "blank", company[0],
+        if company and m.get("inspector") != company[0]:
+            p.changes.append(Change("report.inspector", "Inspector", m.get("inspector") or "blank", company[0],
+                                    checked=not m.get("inspector"),
                                     ops=[("movement", {"inspector": company[0]})]))
-        if ops_ctx["rate_cap"] and not m.get("vessel_rate_cap_bph"):
+        if ops_ctx["rate_cap"] and m.get("vessel_rate_cap_bph") != ops_ctx["rate_cap"]:
             p.changes.append(Change(
-                "report.rate_cap", "Vessel / shore rate cap", "blank", f"{ops_ctx['rate_cap']:,.0f} bbl/hr",
+                "report.rate_cap", "Vessel / shore rate cap", str(m.get("vessel_rate_cap_bph") or "blank"), f"{ops_ctx['rate_cap']:,.0f} bbl/hr",
                 checked=False, ops=[("movement", {"vessel_rate_cap_bph": float(ops_ctx["rate_cap"])})],
             ))
     if p.mode == "existing" and span.end:

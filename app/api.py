@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -13,8 +14,10 @@ import time
 from collections import defaultdict
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -22,9 +25,10 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (
     blending, bostco, bostco_dock_log, bostco_topology, coa, config, db, domain,
-    export_xlsx, intake, lists, mailread, platts_specs, sharing, vault,
+    export_xlsx, import_review as ir, intake, lists, mailread, platts_specs, sharing, vault,
 )
 from .backup import BackupEngine
+from .blend_math import SEDIMENT_LABELS, VISC_TEMP_KEYS, synthetic_sediment
 from .constants import (
     API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, BOSTCO_CORRIDOR_IDS,
     DELAY_CATEGORIES, DELAY_CATEGORY_LABELS, INCOTERM_INFO, SIDES, STAGES, UNIT_TYPES, UNITS,
@@ -272,6 +276,7 @@ FIELDS = {
         "commenced_at": ("datetime", None, True),
         "completed_at": ("datetime", None, True),
         "departed_at": ("datetime", None, True),
+        "hose_off_at": ("datetime", None, True),
         "line_cleared_at": ("datetime", None, True),
         "pause_hours": ("float", None, True),
         "pause_reason": ("text", None, True),
@@ -461,7 +466,7 @@ FIELD_LABELS = {
     "nominated_at": "the nomination timestamp", "terminal_cleared_at": "the terminal clearance timestamp",
     "tendered_at": "the arrival / NOR timestamp", "berthed_at": "the berthed timestamp",
     "commenced_at": "the commenced timestamp", "completed_at": "the completed timestamp",
-    "departed_at": "the departed / hose-off timestamp",
+    "departed_at": "the vessel departure timestamp", "hose_off_at": "the hose-off timestamp",
     "line_cleared_at": "the line cleared timestamp", "pause_hours": "the mid-op pause hours",
     "pause_reason": "the pause reason", "backload_first": "the backload flag",
     "multi_grade": "the multi-grade flag", "bostco_order_nbr": "the BOSTCO portal order #",
@@ -935,7 +940,8 @@ def movement_detail(conn, movement_id: int) -> dict:
     _movement_or_404(conn, movement_id)
     t = today()
     ds = domain.load(conn)
-    warnings, proj = domain.analyze(ds, t, config.load_settings())
+    settings = config.load_settings()
+    warnings, proj = domain.analyze(ds, t, settings)
     m = ds.movements[movement_id]
     out = domain.movement_summary(ds, m, warnings.get(movement_id, []))
     out["documents"] = ds.docs.get(movement_id, [])
@@ -943,12 +949,15 @@ def movement_detail(conn, movement_id: int) -> dict:
         d["id"]: d
         for d in [*(x for dl in ds.docs.values() for x in dl), *ds.unassigned_docs]
     }
-    units = [_unit_detail_view(u, docs_by_id) for u in ds.units.get(movement_id, [])]
+    from . import quality_evidence
+    units = [{**_unit_detail_view(u, docs_by_id), "predicted": quality_evidence.predicted(u)}
+             for u in ds.units.get(movement_id, [])]
+    measured = [u for u in units if not u["predicted"]]
     out["delivery_units"] = units
-    out["unit_composite"] = coa.composite_summary(units) if len(units) >= 2 else None
+    out["unit_composite"] = coa.composite_summary(measured) if len(measured) >= 2 else None
 
     unit_offers = []
-    for u in units:
+    for u in measured:
         if u["api"] is not None and API_MIN <= u["api"] <= API_MAX:
             unit_offers.append({
                 "unit_id": u["id"],
@@ -981,6 +990,10 @@ def movement_detail(conn, movement_id: int) -> dict:
 
     out["checklist"] = domain.stage_checklist(ds, m)
     out["stage_gaps"] = domain.stage_gaps(ds, m)
+    tasks = domain.todo(ds, t, warnings, domain.parse_date(settings.get("paperwork_since")) or date.min,
+                        movement_id=movement_id)
+    out["next_action"] = domain.next_action(tasks)
+    out["open_actions"] = [x for x in tasks if domain.unresolved_action(x)]
     out["reminders"] = domain.incoterm_reminders(ds, m)
     out["position"] = domain.deal_position(ds, movement_id)
     out["provisional"] = domain.suggest_provisional_leg(ds, m, proj)
@@ -998,13 +1011,30 @@ def movement_detail(conn, movement_id: int) -> dict:
         out["portal_events"] = []
     out["coa_api"] = _coa_api(conn, list(dict.fromkeys(leg["tank_id"] for leg in ds.legs.get(movement_id, []))))
     day = domain.parse_date(m["move_date"])
-    out["tank_context"] = {
-        leg["tank_id"]: {
-            "eod_bbl": proj.balance(day, leg["tank_id"]),
-            "state": domain.limit_state(ds.tank_by_id[leg["tank_id"]], proj.balance(day, leg["tank_id"])),
-        }
-        for leg in ds.legs.get(movement_id, [])
-    }
+    out["tank_context"] = {}
+    for leg in ds.legs.get(movement_id, []):
+        tid = leg["tank_id"]
+        after = proj.after[(movement_id, tid)]
+        ctx = out["tank_context"].setdefault(tid, {
+            "before_bbl": after, "after_bbl": after, "eod_bbl": proj.balance(day, tid),
+            "grade": ds.tank_by_id[tid]["grade"],
+            "state": domain.limit_state(ds.tank_by_id[tid], proj.balance(day, tid)),
+            "after_state": domain.limit_state(ds.tank_by_id[tid], after),
+        })
+        ctx["before_bbl"] -= domain.effective_bbl(leg)
+    if m["movement_type"] != "BOOKOUT":
+        for tid, ctx in out["tank_context"].items():
+            sample = quality_evidence.tank_sample(ds, tid, m["move_date"])
+            if sample:
+                ctx["shore_coa"] = {k: sample.get(k) for k in ("id", "document_id", "sample_date", "lab")}
+                doc = conn.execute("SELECT filename FROM documents WHERE id=?", (sample["document_id"],)).fetchone()
+                ctx["shore_coa"]["filename"] = doc["filename"] if doc else None
+                ctx["shore_coa"]["freshness"] = platts_specs._tank_receipts_between(
+                    ds, tid, sample["sample_date"], m["move_date"], movement_id, t)
+        for reminder in out["reminders"]:
+            for item in reminder["items"]:
+                if item["key"] == "coa":
+                    item["evidence"] = quality_evidence.nomination_sources(reminder, out)
     return out
 
 
@@ -1078,13 +1108,32 @@ def update_movement(movement_id: int, payload: dict = Body(...)):
                 values["sort_order"] = _end_of_day(conn, values["move_date"])  # moved to another day: after that day's rows
             values.update(_stamp())
             _update(conn, "movements", movement_id, values)
-            if "bostco_order_nbr" in values:
-                if values["bostco_order_nbr"] is not None:
-                    bostco.link_portal_order(conn, int(values["bostco_order_nbr"]), movement_id, fill_milestones=False)
-                elif row.get("bostco_order_nbr") is not None:
-                    conn.execute("UPDATE bostco_line_events SET movement_id = NULL WHERE movement_id = ?", (movement_id,))
+            integration = None
+            if "bostco_order_nbr" in values and row.get("bostco_order_nbr") != values["bostco_order_nbr"]:
+                old, new = row.get("bostco_order_nbr"), values["bostco_order_nbr"]
+                if old and conn.execute("SELECT 1 FROM bostco_line_events WHERE order_nbr=? AND movement_id=?",
+                                        (old, movement_id)).fetchone():
+                    conn.execute("UPDATE bostco_line_events SET movement_id=NULL WHERE order_nbr=? AND movement_id=?",
+                                 (old, movement_id))
+                    conn.execute("INSERT OR IGNORE INTO bostco_unlinked_orders VALUES(?)", (old,))
+                # Typing a number before its first CSV arrives is a supported explicit match.
+                if new and conn.execute("SELECT 1 FROM bostco_line_events WHERE order_nbr=?", (new,)).fetchone():
+                    other = conn.execute("SELECT m.id,m.move_code FROM bostco_line_events e JOIN movements m "
+                                         "ON m.id=e.movement_id WHERE e.order_nbr=? AND m.id!=? LIMIT 1",
+                                         (new, movement_id)).fetchone()
+                    if other:
+                        integration = ir.result()
+                        ir.linked(conn, integration, ir.source("line", new, f"Order {new}", other))
+                        integration["review"].append({**ir.source("line", new, f"Order {new} · already linked to {other['move_code']}"),
+                                                      "candidates": [{"movement_id": movement_id, "move_code": row["move_code"],
+                                                                      "reason": "Also carries this order number"}]})
+                    else:
+                        integration = bostco.link_portal_order(conn, new, movement_id, fill_milestones=False)["integration"]
             sharing.caller().touched.add(movement_id)
-        return movement_detail(conn, movement_id)
+        detail = movement_detail(conn, movement_id)
+        if integration:
+            detail["integration"] = integration
+        return detail
 
 
 @app.delete("/api/movements/{movement_id}")
@@ -1475,6 +1524,46 @@ def projection(start: str | None = None, end: str | None = None, include_potenti
             "include_potential": include_potential, "tanks": ds.tanks, "days": days}
 
 
+def _parse_snapshot_date(on: str | None, fallback: date) -> date:
+    if not on or not str(on).strip():
+        return fallback
+    try:
+        parsed = domain.parse_date(str(on).strip())
+    except ValueError:
+        raise HTTPException(400, "Invalid date; expected YYYY-MM-DD") from None
+    return parsed or fallback
+
+
+@app.get("/api/projection/snapshot")
+def projection_snapshot(on: str | None = None, include_potential: bool = True):
+    """Per-tank end-of-day volume and all specs from each tank's most recent COA on or before `on`."""
+    t = today()
+    as_of = _parse_snapshot_date(on, t)
+    with db.session() as conn:
+        return export_xlsx.build_tank_snapshot_data(
+            conn, on=as_of, today=t, include_potential=include_potential
+        )
+
+
+@app.get("/api/projection/snapshot.xlsx")
+def projection_snapshot_xlsx(on: str | None = None, include_potential: bool = True):
+    """Download an unlocked Excel workbook with each tank's volume and all latest COA specs as of `on`."""
+    t = today()
+    as_of = _parse_snapshot_date(on, t)
+    with db.session() as conn:
+        snap = export_xlsx.build_tank_snapshot_data(
+            conn, on=as_of, today=t, include_potential=include_potential
+        )
+    xlsx_bytes = export_xlsx.build_tank_snapshot_workbook(snap)
+    suffix = "" if include_potential else "_Firm"
+    fname = f"Tank_Snapshot_{as_of.isoformat()}{suffix}.xlsx"
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 @app.get("/api/gauges")
 def list_gauges():
     with db.session() as conn:
@@ -1576,7 +1665,7 @@ def get_month_end(month: str):
 @app.put("/api/month-ends/{month}")
 def update_month_end(month: str, payload: dict = Body(...)):
     ym, _ = _parse_month(month)
-    allowed = {"reconciled", "notes"}
+    allowed = {"reconciled", "notes", "lsfo_linkage", "hsfo_linkage"}
     unknown = set(payload.keys()) - allowed
     if unknown:
         raise HTTPException(422, f"Unknown field(s): {', '.join(sorted(unknown))}")
@@ -1585,6 +1674,8 @@ def update_month_end(month: str, payload: dict = Body(...)):
         existing = conn.execute("SELECT * FROM month_ends WHERE month = ?", (ym,)).fetchone()
         reconciled = bool(existing["reconciled"]) if existing else False
         reconciled_at = existing["reconciled_at"] if existing else None
+        lsfo_linkage = existing["lsfo_linkage"] if existing else None
+        hsfo_linkage = existing["hsfo_linkage"] if existing else None
         notes = existing["notes"] if existing else None
         if "reconciled" in payload:
             want = payload["reconciled"] in (True, 1, "1", "true", "True", "yes")
@@ -1593,20 +1684,26 @@ def update_month_end(month: str, payload: dict = Body(...)):
             elif not want:
                 reconciled_at = None
             reconciled = want
+        if "lsfo_linkage" in payload:
+            lsfo_linkage = " / ".join(linkage_list(payload["lsfo_linkage"])) or None
+        if "hsfo_linkage" in payload:
+            hsfo_linkage = " / ".join(linkage_list(payload["hsfo_linkage"])) or None
         if "notes" in payload:
             raw_notes = payload["notes"]
             notes = str(raw_notes).strip() if raw_notes is not None and str(raw_notes).strip() else None
         with conn:
             conn.execute(
-                """INSERT INTO month_ends (month, reconciled, reconciled_at, notes, updated_at, updated_by)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO month_ends (month, reconciled, reconciled_at, lsfo_linkage, hsfo_linkage, notes, updated_at, updated_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(month) DO UPDATE SET
                        reconciled = excluded.reconciled,
                        reconciled_at = excluded.reconciled_at,
+                       lsfo_linkage = excluded.lsfo_linkage,
+                       hsfo_linkage = excluded.hsfo_linkage,
                        notes = excluded.notes,
                        updated_at = excluded.updated_at,
                        updated_by = excluded.updated_by""",
-                (ym, 1 if reconciled else 0, reconciled_at, notes, stamp["updated_at"], stamp["updated_by"]),
+                (ym, 1 if reconciled else 0, reconciled_at, lsfo_linkage, hsfo_linkage, notes, stamp["updated_at"], stamp["updated_by"]),
             )
         return _month_end_detail(conn, ym)
 
@@ -1623,6 +1720,13 @@ def save_month_end_gauges(month: str, payload: dict = Body(...)):
             for e in entries:
                 tid = e.get("tank_id")
                 _check_tank(conn, tid)
+                if partial and "gauged_bbl" not in e:
+                    if "notes" in e:
+                        cur = conn.execute("UPDATE gauges SET notes = ? WHERE gauge_date = ? AND tank_id = ?",
+                                           ((str(e["notes"] or "").strip() or None), end_iso, tid))
+                        if not cur.rowcount:
+                            raise HTTPException(409, f"No saved gauge for {tid}; reload before adding a gauge note.")
+                    continue
                 value = e.get("gauged_bbl")
                 if value in (None, ""):
                     conn.execute("DELETE FROM gauges WHERE gauge_date = ? AND tank_id = ?", (end_iso, tid))
@@ -2153,6 +2257,18 @@ def shift_term_volume(term_stem: str, payload: dict = Body(...)):
     }
 
 
+def _check_lifting_identity(conn, stem, lift_no, trade_no, except_deal=None):
+    row = conn.execute(
+        "SELECT m.id, m.move_code, d.id AS deal_id FROM deal_legs d JOIN movements m ON m.id=d.movement_id "
+        "WHERE d.id != ? AND ((d.term_stem=? AND d.term_lifting_no=?) "
+        "OR (? != '' AND upper(trim(d.trade_number))=?)) ORDER BY m.id LIMIT 1",
+        (except_deal or -1, stem, lift_no, (trade_no or "").strip().upper(), (trade_no or "").strip().upper()),
+    ).fetchone()
+    if row:
+        raise HTTPException(409, {"movement_id": row["id"], "move_code": row["move_code"], "deal_id": row["deal_id"],
+                                  "message": f"This lifting or trade already exists on {row['move_code']}."})
+
+
 @app.post("/api/terms/{term_stem}/schedule")
 def schedule_term_lifting(term_stem: str, payload: dict = Body(...)):
     """Create a new scheduled movement pre-populated from a term contract (next .NNN trade # and nominated qty)."""
@@ -2215,6 +2331,7 @@ def schedule_term_lifting(term_stem: str, payload: dict = Body(...)):
             }
             deal_vals = clean("deal_legs", deal_in, required=("side",))
             deal_vals = _deal_defaults(deal_vals, None, deal_in)
+            _check_lifting_identity(conn, stem, deal_vals.get("term_lifting_no"), deal_vals.get("trade_number"))
 
             if not mov_vals.get("description"):
                 verb = "Buy" if deal_vals["side"] == "BUY" else "Sell"
@@ -2269,6 +2386,11 @@ def attach_to_term(term_stem: str, payload: dict = Body(...)):
                     raise HTTPException(404, f"Deal leg {deal_id} not found")
                 d = dict(row)
                 m = _movement_or_404(conn, d["movement_id"])
+                if d.get("term_stem"):
+                    if d["term_stem"] == stem:
+                        return movement_detail(conn, d["movement_id"])
+                if "expected_term_stem" in payload and payload["expected_term_stem"] != d.get("term_stem"):
+                    raise HTTPException(409, "This leg's contract changed; review it before relinking.")
                 cand_trade = str(payload["trade_number"]).strip().upper() if payload.get("trade_number") else d.get("trade_number")
                 if domain.is_auto_stem(stem) and cand_trade:
                     p_stem, p_lift = parse_term(cand_trade)
@@ -2290,6 +2412,7 @@ def attach_to_term(term_stem: str, payload: dict = Body(...)):
                     updates["counterparty"] = t["counterparty"]
                 if not d.get("grade") and t["explicit_grade"]:
                     updates["grade"] = t["explicit_grade"]
+                _check_lifting_identity(conn, stem, lift_no, updates.get("trade_number", d.get("trade_number")), deal_id)
                 _update(conn, "deal_legs", deal_id, updates)
                 _touch(conn, d["movement_id"])
                 target_mid = d["movement_id"]
@@ -2297,6 +2420,8 @@ def attach_to_term(term_stem: str, payload: dict = Body(...)):
                 if isinstance(movement_id, bool) or not isinstance(movement_id, int):
                     raise HTTPException(422, "Invalid 'movement_id'")
                 m = _movement_or_404(conn, movement_id)
+                if ds.deals.get(movement_id):
+                    raise HTTPException(409, f"{m['move_code']} now has deal legs. Choose the existing leg to link.")
                 side = t["explicit_side"] or (t["side"] if t["side"] in ("BUY", "SELL") else "SELL")
                 unit = t["monthly_unit"] or "KB"
                 grade = t["explicit_grade"] or (t["grade"].split(", ")[0] if t["grade"] else None)
@@ -2305,6 +2430,7 @@ def attach_to_term(term_stem: str, payload: dict = Body(...)):
                     if payload.get("trade_number")
                     else (f"{stem}.{lift_no:03d}" if fill_trade and t["next_trade_number"] and lift_no is not None else None)
                 )
+                _check_lifting_identity(conn, stem, lift_no, trade_no)
                 _insert(conn, "deal_legs", {
                     "movement_id": movement_id,
                     "side": side,
@@ -2706,6 +2832,63 @@ def read_coa(document_id: int):
     }
 
 
+def _specs_mode(payload):
+    mode = payload.get("specs_mode", "auto")
+    if mode not in ("auto", "revision", "replace"):
+        raise HTTPException(422, "specs_mode must be auto, revision or replace")
+    return mode
+
+
+def _revised_lab_specs(reports, incoming, doc_id, mode, *, editing=False):
+    """Carry matching sample rows, never merely a tank/hull's last chemistry.
+
+    An ordinary edit of the same certificate is a full list (deletions are intentional).
+    A new file/re-read can supply only some tests; each retained row keeps its own source document.
+    """
+    if mode == "replace" or not incoming:
+        return incoming
+    own_rows = [s for s in incoming if not s.get("source_document_id") or s["source_document_id"] == doc_id]
+    samples = {}
+    for s in own_rows:
+        if s.get("sample_id"):
+            rev = coa._revision_order(s.get("coa_revision", ""))
+            samples.setdefault(s["sample_id"], []).append(rev)
+    inherited = []
+    for report in reports:
+        old_doc = report["document_id"]
+        same_doc = doc_id is not None and doc_id == old_doc
+        old = json.loads(report["specs"] or "[]")
+        for s in old:
+            sid = s.get("sample_id")
+            revs = samples.get(sid, [])
+            prev = coa._revision_order(s.get("coa_revision", ""))
+            known = [r for r in revs if prev and r and prev[0] == r[0]]
+            if same_doc and mode == "revision":
+                # Identified draws cannot bleed into a different draw from a combined report.
+                eligible = (not samples and not sid) or sid in samples
+            elif editing and same_doc:
+                # A higher-numbered report attached to this document is a revision; ordinary manual edits are not.
+                eligible = bool(known and max(known) > prev)
+            else:
+                # Same lab and physical scope checked by caller. Across files require a sample ID.
+                eligible = sid in samples and (mode == "revision" or not known or max(known) >= prev)
+            if eligible:
+                inherited.append({**s, **({"source_document_id": s.get("source_document_id") or old_doc} if old_doc else {})})
+    if not inherited:
+        return incoming
+    # One physical sample can have several preceding reports. Fold in revision order so protected
+    # overrides and genuinely newer measurements have the merge utility's normal precedence.
+    inherited.sort(key=lambda s: coa._revision_order(s.get("coa_revision", "")) or ("",))
+    try:
+        old = []
+        for reading in inherited:
+            old = coa.merge_revised_specs(old, [reading])
+        new = [{**s, **({"source_document_id": s.get("source_document_id") or doc_id} if doc_id else {})} for s in incoming]
+        return coa.merge_revised_specs(old, new)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
 @app.post("/api/coas")
 def save_coa(payload: dict = Body(...)):
     """File a document as a tank's certificate (or change one already filed): tank, date, lab, specs, and optional movement link."""
@@ -2713,6 +2896,7 @@ def save_coa(payload: dict = Body(...)):
         document_id = int(payload.get("document_id"))
     except (TypeError, ValueError):
         raise HTTPException(422, "document_id is required") from None
+    mode = _specs_mode(payload)
     tank_id = payload.get("tank_id") or None
     has_movement_id = "movement_id" in payload
     target_mid = None
@@ -2744,7 +2928,16 @@ def save_coa(payload: dict = Body(...)):
             doc = _doc_or_404(conn, document_id)
             old_mid = doc["movement_id"]
             target_m = _movement_or_404(conn, target_mid) if (has_movement_id and target_mid is not None) else None
-            existing = conn.execute("SELECT id FROM coas WHERE document_id = ?", (document_id,)).fetchone()
+            existing = conn.execute("SELECT * FROM coas WHERE document_id = ?", (document_id,)).fetchone()
+            if tank_id and values["lab"] and mode != "replace":
+                scope = (tank_id, values["sample_date"], values["lab"].strip())
+                if existing:
+                    reports = [existing] if (existing["tank_id"], existing["sample_date"], (existing["lab"] or "").strip().casefold()) == (
+                        tank_id, values["sample_date"], scope[2].casefold()) else []
+                else:
+                    reports = conn.execute("SELECT document_id,specs FROM coas WHERE tank_id=? AND sample_date=? "
+                                           "AND TRIM(lab)=? COLLATE NOCASE ORDER BY id", scope)
+                values["specs"] = json.dumps(_revised_lab_specs(reports, specs, document_id, mode, editing=bool(existing)), ensure_ascii=False)
             if existing:
                 _update(conn, "coas", existing["id"], values)
                 coa_id = existing["id"]
@@ -2921,9 +3114,22 @@ def read_delivery_unit_coa(document_id: int, movement_id: int | None = None):
     }
 
 
+def _unit_revision_specs(old, values, specs, mode):
+    doc = values.get("document_id", old["document_id"])
+    sample_date = values.get("sample_date", old["sample_date"])
+    lab = (values.get("lab", old["lab"]) or "").strip().casefold()
+    same_lab = lab == (old["lab"] or "").strip().casefold()
+    if (mode == "replace" or sample_date != old["sample_date"] or not same_lab or
+            (doc != old["document_id"] and not lab)):
+        return specs
+    return _revised_lab_specs([old], specs, doc, mode, editing=True)
+
+
 @app.post("/api/movements/{movement_id}/units")
 def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
     payload = dict(payload)
+    mode = _specs_mode(payload)
+    payload.pop("specs_mode", None)
     raw_specs = payload.pop("specs", None)
     multi_names = payload.pop("names", None)
     try:
@@ -2953,32 +3159,30 @@ def create_delivery_unit(movement_id: int, payload: dict = Body(...)):
 
             if len(clean_list) >= 2:
                 # Multi-barge composite COA: update matching hull names on this delivery and create any missing ones
-                existing_by_name = {
-                    r["name"].strip().upper(): r["id"]
-                    for r in conn.execute("SELECT id, name FROM delivery_units WHERE movement_id = ?", (movement_id,))
-                    if r["name"]
-                }
+                from . import quality_evidence
+                existing_by_name = {r["name"].strip().upper(): r for r in conn.execute(
+                    "SELECT * FROM delivery_units WHERE movement_id = ?", (movement_id,))
+                    if r["name"] and not quality_evidence.predicted(dict(r))}
                 per_vol = round(values["volume_bbl"] / len(clean_list), 2) if values.get("volume_bbl") else None
                 next_order = conn.execute(
                     "SELECT COALESCE(MAX(sort_order), 0) FROM delivery_units WHERE movement_id = ?",
                     (movement_id,),
                 ).fetchone()[0]
                 for idx, nm in enumerate(clean_list, start=1):
-                    uid_existing = existing_by_name.get(nm.upper())
-                    if uid_existing:
+                    old = existing_by_name.get(nm.upper())
+                    if old:
                         patch = {
                             "unit_type": values["unit_type"],
-                            "sample_date": values.get("sample_date"),
-                            "lab": values.get("lab"),
-                            "document_id": values.get("document_id"),
-                            "specs": specs_str,
+                            **{k: values[k] for k in ("sample_date", "lab", "document_id") if k in values},
                             **stamp,
                         }
+                        if raw_specs is not None or ("document_id" in values and old["document_id"] != values["document_id"]):
+                            patch["specs"] = json.dumps(_unit_revision_specs(old, values, specs, mode), ensure_ascii=False)
                         if per_vol is not None:
                             patch["volume_bbl"] = per_vol
                         if values.get("notes"):
                             patch["notes"] = values["notes"]
-                        _update(conn, "delivery_units", uid_existing, patch)
+                        _update(conn, "delivery_units", old["id"], patch)
                     else:
                         _insert(conn, "delivery_units", {
                             "movement_id": movement_id,
@@ -3058,6 +3262,8 @@ def seed_units_from_transport(movement_id: int):
 @app.put("/api/delivery-units/{unit_id}")
 def update_delivery_unit(unit_id: int, payload: dict = Body(...)):
     payload = dict(payload)
+    mode = _specs_mode(payload)
+    payload.pop("specs_mode", None)
     was = payload.pop("_was", None)
     has_specs = "specs" in payload
     raw_specs = payload.pop("specs", None)
@@ -3099,7 +3305,8 @@ def update_delivery_unit(unit_id: int, payload: dict = Body(...)):
                 _attach_unit_document(conn, eff_doc_id, target_m, moving_unit_id=unit_id)
 
             if specs_json is not None:
-                values["specs"] = specs_json
+                values["specs"] = specs_json if moving else json.dumps(
+                    _unit_revision_specs(row, values, json.loads(specs_json), mode), ensure_ascii=False)
             values.update(_stamp())
             _update(conn, "delivery_units", unit_id, values)
             _sync_movement_transport(conn, old_mid, old_prev_joined)
@@ -3315,6 +3522,37 @@ def _movement_choice(value):
         raise HTTPException(422, f"Invalid movement {value!r}") from None
 
 
+def _doc_plan(conn, doc, p, movement):
+    """Compare against raw values, not formatted dates/quantities. Preserve deliberate keep choices."""
+    ref = ir.document(doc, movement)
+    if not movement:
+        return [c.public() for c in p.changes], [], []
+    changes = []
+    for c in p.changes:
+        snapshot, overwrites = [], False
+        for op in c.ops:
+            action = op[0]
+            if action == "movement":
+                row, fields = movement, op[1]
+            elif action in ("deal_update", "leg_update", "leg_delete"):
+                table = "deal_legs" if action == "deal_update" else "tank_legs"
+                row = dict(conn.execute(f"SELECT * FROM {table} WHERE id=?", (op[1],)).fetchone())
+                fields = op[2] if action != "leg_delete" else dict.fromkeys(row)
+            else:
+                continue
+            for k, v in fields.items():
+                snapshot.append((k, row.get(k)))
+                if (row.get(k) not in (None, "", v) and k != "stage" and
+                        not (k == "contract_unit" and row.get("contract_qty") is None)):
+                    overwrites = True
+        entry = ir.item(ref, c.id, c.label, c.before, c.after, [doc["sha256"], p.kind, c.ops, snapshot])
+        if not ir.kept(conn, entry):
+            changes.append({**c.public(), **entry, "checked": c.checked and not overwrites,
+                            "conflict": overwrites, "kind": p.kind})
+    fills, conflicts = ir.reconcile(conn, ref, movement, p.milestones, write=False)
+    return changes, fills, conflicts
+
+
 @app.get("/api/documents/{doc_id}/read")
 def read_document(doc_id: int, movement_id: str | None = None, kind: str | None = None):
     """Read a filed email and say what it would change. Nothing is written."""
@@ -3328,8 +3566,13 @@ def read_document(doc_id: int, movement_id: str | None = None, kind: str | None 
         if message is None:
             return {"readable": False, "reason": "Only .msg, .eml, .pdf and .txt files are read.", "document": doc}
         ds = domain.load(conn)
-    p = intake.propose(message, ds, kind=kind, choice=choice, linked_id=doc["movement_id"], today=today())
-    target = ds.movements.get(p.movement_id) if p.mode == "existing" else None
+        p = intake.propose(message, ds, kind=kind, choice=choice, linked_id=doc["movement_id"], today=today())
+        target = ds.movements.get(p.movement_id) if p.mode == "existing" else None
+        changes, fills, conflicts = _doc_plan(conn, doc, p, target)
+        integration = ir.result()
+        if target and target["id"] == doc["movement_id"]:
+            ir.linked(conn, integration, ir.document(doc, target))
+            integration["review"] = [c for c in changes if c.get("conflict")] + [{**e, "kind": p.kind} for e in conflicts]
     doc_type = p.doc_type or doc["doc_type"]
     return {
         "readable": True,
@@ -3358,11 +3601,14 @@ def read_document(doc_id: int, movement_id: str | None = None, kind: str | None 
         "candidates": p.candidates,
         "allow_new": p.allow_new,
         "new_movement": p.new_movement,
-        "changes": [c.public() for c in p.changes],
-        "milestones": p.milestones,
+        "changes": changes,
+        "milestones": {i["field"]: i["incoming"] for i in fills},
+        "milestone_fills": fills,
+        "milestone_review": conflicts,
+        "integration": integration,
         "notes": p.notes,
         # Already filed where it belongs and nothing to change: the dialog has nothing to ask.
-        "nothing_to_do": bool(target and not p.changes and doc["movement_id"] == target["id"]
+        "nothing_to_do": bool(target and not changes and not fills and not conflicts and doc["movement_id"] == target["id"]
                               and doc["doc_type"] == doc_type),
     }
 
@@ -3408,7 +3654,7 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
         raise HTTPException(422, f"Invalid doc_type {doc_type!r}")
     if choice is None:
         raise HTTPException(422, "Pick the movement this email belongs to")
-    with db.session() as conn:
+    with db.session() as conn, _writing(conn):
         doc = _doc_or_404(conn, doc_id)
         try:
             message = _message_for(doc)
@@ -3416,14 +3662,19 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
             raise HTTPException(422, str(exc)) from None
         if message is None:
             raise HTTPException(422, "Only .msg, .eml, .pdf and .txt files are read")
+        if (("expected_link" in payload or choice == "new") and payload.get("expected_link") != doc["movement_id"]
+                and doc["movement_id"] != choice):
+            raise HTTPException(409, "This document's link changed. Read it again before applying.")
         if isinstance(choice, int):
             _movement_or_404(conn, choice)
         ds = domain.load(conn)
         # Worked out again from the data as it is now; only the ids the user ticked are applied.
         p = intake.propose(message, ds, kind=payload.get("kind"), choice=choice, linked_id=doc["movement_id"],
                            today=today())
-        applied = []
-        with _writing(conn):
+        if choice == "new" and p.kind == "recap" and not p.allow_new:
+            raise HTTPException(409, "This trade is already on the schedule. Review the matching movement before filing.")
+        applied, integration = [], ir.result()
+        if p.mode in ("new", "existing"):
             if p.mode == "new":
                 if not (p.allow_new and p.new_movement):
                     raise HTTPException(422, "This kind of email cannot create a movement")
@@ -3439,34 +3690,54 @@ def apply_document(doc_id: int, payload: dict = Body(...)):
                 todo = p.changes
             elif p.mode == "existing":
                 movement_id = p.movement_id
-                todo = [c for c in p.changes if c.id in selected]
-            else:
-                raise HTTPException(422, "Pick the movement this email belongs to")
+                entries, fills, _ = _doc_plan(conn, doc, p, ds.movements[movement_id])
+                offered = {e["id"]: e for e in entries}
+                keep_tokens = set(payload.get("keep_tokens") or [])
+                expected = payload.get("expected") or {}
+                if any(k in expected and k in offered and expected[k] != offered[k]["token"] for k in selected):
+                    raise HTTPException(409, "A reviewed field changed. Read the document again before applying.")
+                todo = [c for c in p.changes if c.id in selected and c.id in offered]
+                for e in entries + fills:
+                    if e["token"] in keep_tokens and e.get("id") not in selected:
+                        ir.keep(conn, e)
+                integration["review"].extend(e for e in entries if e["conflict"] and e["id"] not in selected
+                                             and e["token"] not in keep_tokens)
+            movement = _movement_or_404(conn, movement_id)
+            ref = ir.document(doc, movement)
+            ir.linked(conn, integration, ref, doc["movement_id"] != movement_id)
             for change in todo:
+                if change.id == "report.stage" and conn.execute(
+                        "SELECT 1 FROM tank_legs WHERE movement_id=? AND actual_bbl IS NULL", (movement_id,)).fetchone():
+                    continue  # Some proposed actuals were not selected; this movement is not gauged yet.
                 for op in change.ops:
                     _apply_operation(conn, movement_id, op)
                 applied.append(change.label)
+                integration["changed"].append(ir.item(ref, change.id, change.label, change.before, change.after))
             movement = _movement_or_404(conn, movement_id)
-            if p.milestones and payload.get("apply_milestones", True):
-                ms_updates = {
-                    k: v for k, v in p.milestones.items()
-                    if k in FIELDS["movements"] and v is not None and movement.get(k) in (None, "")
-                }
-                if ms_updates:
-                    _update(conn, "movements", movement_id, ms_updates)
-                    movement = _movement_or_404(conn, movement_id)
+            save_times = payload.get("apply_milestones", True)
+            fills, conflicts = ir.reconcile(conn, ref, movement, p.milestones, write=save_times)
+            integration["review"].extend({**e, "kind": p.kind} for e in conflicts)
+            if save_times:
+                integration["changed"].extend(fills)
             filing = {}
             if doc["movement_id"] != movement_id:
                 filing["movement_id"] = movement_id
                 filing["rel_path"] = vault.relocate(doc["rel_path"], vault.folder_for(movement))
+                conn.execute("DELETE FROM month_end_docs WHERE document_id=?", (doc_id,))
+                conn.execute("UPDATE delivery_units SET document_id=NULL WHERE document_id=? AND movement_id=?",
+                             (doc_id, doc["movement_id"]))
             final_type = doc_type or p.doc_type
             if final_type and final_type != doc["doc_type"]:
                 filing["doc_type"] = final_type
             _update(conn, "documents", doc_id, filing)
-            for mid in {movement_id, doc["movement_id"]} - {None}:
-                _touch(conn, mid)
+            if filing or integration["changed"]:
+                for mid in {movement_id, doc["movement_id"]} - {None}:
+                    _touch(conn, mid)
+        else:
+            raise HTTPException(422, "Pick the movement this document belongs to")
         return {"movement_id": movement_id, "move_code": movement["move_code"], "created": p.mode == "new",
-                "applied": applied, "filed": bool(filing), "movement": movement_detail(conn, movement_id)}
+                "applied": applied, "filed": bool(filing), "integration": integration,
+                "movement": movement_detail(conn, movement_id)}
 
 
 # --------------------------------------------------------------------------- Charybdis blending & potential blends
@@ -3476,7 +3747,7 @@ _SHORTHAND_ALIASES = {
     "sg": ("sg", "Specific gravity", ""),
     "dens": ("density", "Density @ 15°C", "kg/m³"),
     "density": ("density", "Density @ 15°C", "kg/m³"),
-    "visc": ("visc50", "Viscosity @ 50°C", "cSt"),
+    "visc": ("visc", "Viscosity", "cSt"),
     "visc50": ("visc50", "Viscosity @ 50°C", "cSt"),
     "visc50c": ("visc50", "Viscosity @ 50°C", "cSt"),
     "v50": ("visc50", "Viscosity @ 50°C", "cSt"),
@@ -3502,7 +3773,33 @@ _SHORTHAND_ALIASES = {
     "mcr": ("carbon", "Carbon residue", "wt%"),
     "ccr": ("carbon", "Carbon residue", "wt%"),
     "carbon": ("carbon", "Carbon residue", "wt%"),
-    "tsp": ("sediment", "Sediment", "wt%"),
+    "tsp": ("tsp", "Total sediment potential (TSP)", "wt%"),
+    "tsa": ("tsa", "Total sediment accelerated (TSA)", "wt%"),
+    "tse": ("tse", "Total sediment existent (TSE)", "wt%"),
+    "nparaffins": ("n_paraffins", "n-Paraffins", "wt%"),
+    "saturates": ("saturates", "Saturates (SARA)", "wt%"),
+    "totalsaturates": ("saturates", "Saturates (SARA)", "wt%"),
+    "sat": ("saturates", "Saturates (SARA)", "wt%"),
+    "aromatics": ("aromatics", "Aromatics", "wt%"),
+    "arom": ("aromatics", "Aromatics", "wt%"),
+    "resins": ("resins", "Resins", "wt%"),
+    "sbn": ("sbn", "Solubility Blending Number (SBN)", ""),
+    "in": ("in_num", "Insolubility Number (IN)", ""),
+    "innum": ("in_num", "Insolubility Number (IN)", ""),
+    "sval": ("s_value", "S-value (ASTM D7157)", ""),
+    "svalue": ("s_value", "S-value (ASTM D7157)", ""),
+    "pval": ("p_value", "P-value (Shell stability)", ""),
+    "pvalue": ("p_value", "P-value (Shell stability)", ""),
+    "spot": ("spot_test", "Spot test (ASTM D4740)", "rating"),
+    "spottest": ("spot_test", "Spot test (ASTM D4740)", "rating"),
+    "spotrating": ("spot_test", "Spot test (ASTM D4740)", "rating"),
+    "d4740": ("spot_test", "Spot test (ASTM D4740)", "rating"),
+    "c5": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
+    "asphaltenesc5": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
+    "c5asphaltenes": ("asphaltenes_c5", "C5 asphaltenes", "wt%"),
+    "c7": ("asphaltenes_c7", "C7 asphaltenes", "wt%"),
+    "asphaltenesc7": ("asphaltenes_c7", "C7 asphaltenes", "wt%"),
+    "c7asphaltenes": ("asphaltenes_c7", "C7 asphaltenes", "wt%"),
     "sed": ("sediment", "Sediment", "wt%"),
     "sediment": ("sediment", "Sediment", "wt%"),
     "water": ("water", "Water", "vol%"),
@@ -3528,7 +3825,10 @@ _SHORTHAND_ALIASES = {
 }
 
 _SHORTHAND_TOKEN_RE = re.compile(
-    r"^\s*(?P<k>[A-Za-z0-9+&/ °]+?)\s*(?:[:=]\s*|\s+)(?P<v>[<>≤≥]?\s*[+-]?\d+(?:\.\d+)?)\s*(?P<u>°?\s*[CF]|wt%|vol%|ppm|mg/kg|cst|°api|kg/m3)?\s*$",
+    r"^\s*(?P<k>[A-Za-z0-9+&/_ °-]+?)\s*(?:[:=]\s*|\s+)"
+    r"(?:#\s*)?(?P<v>(?:<=|>=|[<>≤≥])?\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)|pending|(?:n\.?d\.?|not detected)"
+    r"(?:\s*\(\s*[<≤]\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\))?)\s*"
+    r"(?P<u>°?\s*[CF]|wt%|vol%|ppm|mg/kg|cst|°api|kg/m3|%m/m|rating)?\s*$",
     re.I,
 )
 
@@ -3548,15 +3848,35 @@ def _parse_shorthand_specs(text: str) -> list[dict]:
         if not entry:
             continue
         key, label, def_unit = entry
-        val = m.group("v").replace(" ", "")
+        if key in coa.SPECS:
+            label = coa.SPECS[key][0]
+        val = m.group("v").strip()
+        if not re.search(r"[a-z]", val, re.I):
+            val = val.replace(" ", "")
         raw_u = (m.group("u") or "").strip()
         unit = def_unit
         if raw_u:
             up_u = raw_u.replace("°", "").strip().upper()
             if up_u in ("C", "F"):
                 unit = f"°{up_u}"
-        by_key[key] = {"key": key, "label": label, "value": val, "unit": unit}
+            else:
+                unit = {"CST": "cSt", "API": "°API", "KG/M3": "kg/m³"}.get(up_u, raw_u.lower())
+        by_key[key] = {"key": key, "label": label, "value": val, "unit": unit,
+                       **({"reported_label": m.group("k").strip(), **coa._result_fields(val)}
+                          if key in SEDIMENT_LABELS else {})}
     return list(by_key.values())
+
+
+def _stream_intake_specs(text, report_rows):
+    chunks = [c.strip() for c in re.split(r"[,;\n\r|]+", text or "") if c.strip()]
+    short = _parse_shorthand_specs(text)
+    if short and len(chunks) == len(short):
+        # A certificate reader expects one property per line. Its last-number heuristic
+        # cannot safely interpret an entire comma-separated quick-entry recipe.
+        return short
+    result = list(report_rows or [])
+    present = {s.get("key") for s in result}
+    return result + [s for s in short if s["key"] not in present]
 
 
 def _tank_freshness_on(
@@ -3583,11 +3903,11 @@ def _tank_freshness_on(
                 eff = domain.effective_bbl(leg)
                 if eff > 0:
                     bbl += eff
+                    if leg.get("actual_bbl") is None:
+                        scheduled_bbl += eff
+                    else:
+                        received_bbl += eff
         if bbl > 0:
-            if d_str <= t.isoformat():
-                received_bbl += bbl
-            else:
-                scheduled_bbl += bbl
             moves.append({"move_code": m["move_code"], "move_date": d_str, "bbl": round(bbl, 1)})
     return {
         "total_bbl": round(received_bbl + scheduled_bbl, 1),
@@ -3608,7 +3928,7 @@ def _select_tank_coa_on(ds: domain.Dataset, tank_id: str, target_iso: str) -> tu
     on_or_before = next((c for c in hist if (c.get("sample_date") or "") <= target_iso), None)
     if on_or_before is not None:
         return on_or_before, "lab_coa"
-    return hist[-1], "earliest_available"
+    return None, "none"
 
 
 def _tank_context_map(
@@ -3619,17 +3939,23 @@ def _tank_context_map(
 ) -> dict[str, dict]:
     """Date-true shore tank balances AND latest lab COA specs as of `target_day`.
 
-    - Tank balances (`projected_bbl`, `firm_bbl`, `pumpable_bbl`, `ullage_bbl`) strictly reflect EOD `target_day`
-      (never including movements scheduled after `target_day`, and excluding `exclude_movement_id` if provided so
-      an already-scheduled blend never double-counts its own tank legs).
+    - Balances are EOD for a standalone study, or immediately before a linked movement on its date
+      (excluding that movement, later same-day movements, and the closing gauge).
     - Tank specs always come directly from each tank's latest lab COA sampled on or before `target_day`
       (never overwritten with modeled/projected specs), with `freshness` reporting any post-sample receipts.
     """
     excl_ids = {int(exclude_movement_id)} if exclude_movement_id not in (None, "") else set()
-    proj_end = max(target_day, t)
-    proj = domain.project(ds, proj_end, include_potential=True, exclude_movement_ids=excl_ids)
-    proj_firm = domain.project(ds, proj_end, include_potential=False, exclude_movement_ids=excl_ids)
     target_iso = target_day.isoformat()
+    linked = ds.movements.get(next(iter(excl_ids), None))
+    before_move = linked and linked["move_date"] == target_iso
+    if before_move:
+        key = (linked.get("sort_order") or 0, linked["id"])
+        excl_ids.update(m["id"] for m in ds.movements.values() if m["move_date"] == target_iso
+                        and (m.get("sort_order") or 0, m["id"]) >= key)
+    skip_gauges = [g["id"] for g in ds.gauges if before_move and g["gauge_date"] == target_iso]
+    proj_end = max(target_day, t)
+    proj = domain.project(ds, proj_end, include_potential=True, exclude_movement_ids=excl_ids, skip_gauge_ids=skip_gauges)
+    proj_firm = domain.project(ds, proj_end, include_potential=False, exclude_movement_ids=excl_ids, skip_gauge_ids=skip_gauges)
     prev_day = target_day - timedelta(days=1)
 
     out: dict[str, dict] = {}
@@ -3727,6 +4053,9 @@ def charybdis_context(on: str | None = None, exclude_movement_id: int | None = N
 
     tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=exclude_movement_id)
     unit_records = export_xlsx.domain_unit_records(ds)
+    from . import quality_evidence
+    for r in unit_records:
+        r["predicted"] = quality_evidence.predicted(r)
     unit_records.sort(key=lambda r: (r["effective_date"], r["move_date"], r["id"]), reverse=True)
 
     # Also surface scheduled physical movements (e.g. upcoming RAIL, BARGE, VESSEL, TRUCK) that have no delivery_units yet
@@ -3763,7 +4092,7 @@ def charybdis_context(on: str | None = None, exclude_movement_id: int | None = N
     # Build Counterparty + Grade historical quality composites for TBN parcel planning
     cp_groups: dict[tuple[str, str], list[dict]] = {}
     for r in unit_records:
-        if not r.get("specs"):
+        if not r.get("specs") or r["predicted"]:
             continue
         cp = (r.get("counterparty") or "").split("/")[0].strip()
         gr = (r.get("grade") or "").split("/")[0].strip() or "ANY"
@@ -3783,7 +4112,9 @@ def charybdis_context(on: str | None = None, exclude_movement_id: int | None = N
             "count": len(grp),
             "label": f"{cp}{f' · {gr}' if gr != 'ANY' else ''} (avg of {len(grp)})",
             "api": summ.get("api"),
-            "visc50": summ.get("visc50"),
+            # The displayed headline must match the synthetic COA actually added to Studio.
+            "visc50": next((coa.spec_number(s.get("value")) for s in comp_sp if s.get("key") == "visc50"), None),
+            "visc_basis": "vol",
             "sulfur": summ.get("sulfur"),
             "alsi": summ.get("alsi"),
             "specs": comp_sp,
@@ -3910,6 +4241,9 @@ def charybdis_from_movement(movement_id: int):
             })
 
     for u in m_units:
+        # Loaded parcels and predicted transfer product aren't additional source streams.
+        if is_transfer or sell_deal:
+            continue
         sp = json.loads(u["specs"] or "[]") if isinstance(u.get("specs"), str) else list(u.get("specs") or [])
         if sp or not components:
             vol = float(u["volume_bbl"] or 25000.0)
@@ -3926,7 +4260,7 @@ def charybdis_from_movement(movement_id: int):
 
     target_vol = sum(c["volume_bbl"] for c in components)
     if target_vol <= 0 and primary_deal:
-        target_vol = domain.deal_bbl(primary_deal) or 50000.0
+        target_vol = sum(domain.deal_bbl(d) or 0 for d in m_deals if d["side"] == primary_deal["side"]) or 50000.0
 
     return {
         "name": f"{m['move_code']} · {m.get('description') or (primary_deal.get('counterparty') if primary_deal else 'Blend')}",
@@ -3946,46 +4280,291 @@ def charybdis_from_movement(movement_id: int):
 
 @app.post("/api/charybdis/calc/evaluate")
 def charybdis_evaluate(payload: dict = Body(...)):
-    """Stateless live blend calculation + optional 2-component mixing-ratio sensitivity sweep."""
+    """Live blend calculation with the requested recipe sensitivity or the legacy pair sweep."""
     t = today()
     target_day = domain.parse_date(payload.get("target_date")) or t
     recv_id = payload.get("receiving_tank_id")
     excl_mid = payload.get("movement_id")
     blend_mode = str(payload.get("blend_mode") or "in_tank")
-    raw_comps = [dict(c) for c in (payload.get("components") or [])]
+    raw_comps = _study_components(payload.get("components") or [])
     has_tank_comp = any(str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") for c in raw_comps)
 
     recv_tank = None
-    if recv_id or has_tank_comp:
+    similar_blends = None
+    want_similar = bool(payload.get("include_similar"))
+    if recv_id or has_tank_comp or want_similar:
         with db.session() as conn:
-            ds = domain.load(conn)
-        tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
-        if recv_id:
-            recv_tank = tanks_map.get(recv_id)
-        if blend_mode != "what_if":
-            for c in raw_comps:
-                if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
-                    tk_info = tanks_map[c["tank_id"]]
-                    c["_above_min_circ_bbl"] = tk_info["above_min_circ_bbl"]
-                    c["_projected_bbl"] = tk_info["projected_bbl"]
-                    c["_min_circ"] = tk_info["min_circ"]
-                    c["_critical_heel"] = tk_info["critical_heel"]
+            if recv_id or has_tank_comp:
+                ds = domain.load(conn)
+                tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
+                if recv_id:
+                    recv_tank = tanks_map.get(recv_id)
+                _apply_study_tank_context(raw_comps, tanks_map, blend_mode)
+            if want_similar:
+                similar_blends = _find_similar_blends(
+                    conn, raw_comps, exclude_blend_id=payload.get("exclude_blend_id") or payload.get("blend_id"),
+                )
+    out = _evaluate_studio_draft(payload, raw_comps, recv_tank, blend_mode)
+    if similar_blends is not None:
+        out["similar_blends"] = similar_blends
+    return out
 
-    comps = raw_comps
-    pred = blending.predict_blend(
-        comps,
+
+_STABILITY_HISTORY_KEYS = ("tsp", "tsa", "tse", "sediment", "spot_test", "p_value", "s_value")
+
+
+def _stream_tokens(label: str) -> set[str]:
+    stop = {"tank", "barge", "rail", "truck", "heel", "stream", "blend", "fuel", "oil", "fo", "bostco", "lbc", "imtt"}
+    return {tok for tok in re.findall(r"[a-z0-9]{3,}", (label or "").lower()) if tok not in stop}
+
+
+def _normalize_recipe_for_match(streams: list[dict]) -> list[dict]:
+    items = []
+    for s in streams or []:
+        if not isinstance(s, dict):
+            continue
+        raw_vol = s.get("volume_bbl")
+        if raw_vol is None:
+            raw_vol = s.get("actual_pct") if s.get("actual_pct") is not None else s.get("input_qty")
+        try:
+            vol = max(0.0, float(raw_vol or 0.0))
+        except (TypeError, ValueError):
+            vol = 0.0
+        if vol <= 0:
+            continue
+        items.append({
+            "vol": vol,
+            "label": str(s.get("label") or "").strip(),
+            "tank_id": str(s.get("tank_id") or "").strip(),
+            "source_lot": str(s.get("source_lot") or "").strip().casefold(),
+            "feedstock_family": str(s.get("feedstock_family") or s.get("modeled_feedstock_family") or "").strip().upper(),
+            "solvency_role": blending.clean_solvency_role(s.get("solvency_role") or s.get("solvency_role_effective")),
+            "tokens": _stream_tokens(str(s.get("label") or "")),
+        })
+    tot = sum(x["vol"] for x in items)
+    if tot <= 0:
+        return []
+    for x in items:
+        x["share"] = x["vol"] / tot
+    return items
+
+
+def _find_similar_blends(conn, raw_comps: list[dict], *, exclude_blend_id: int | None = None, limit: int = 5) -> list[dict]:
+    """Find saved blends with measured sediment/stability lab results whose stream mix resembles the current draft."""
+    draft = _normalize_recipe_for_match(raw_comps)
+    if not draft:
+        return []
+
+    sql = (
+        "SELECT r.id AS report_id, r.blend_id, r.revision, r.recorded_at, r.snapshot, "
+        "b.blend_code, b.name, b.target_date, b.spec_profile, b.predicted_specs "
+        "FROM blend_reports r "
+        "JOIN blends b ON b.id = r.blend_id "
+        "WHERE r.id IN (SELECT MAX(id) FROM blend_reports GROUP BY blend_id, series_key) "
+    )
+    params: list = []
+    if exclude_blend_id is not None:
+        sql += "AND r.blend_id != ? "
+        params.append(int(exclude_blend_id))
+    sql += "ORDER BY r.id DESC"
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        return []
+
+    blend_ids = sorted({r["blend_id"] for r in rows})
+    placeholders = ",".join("?" for _ in blend_ids)
+    comp_map: dict[int, list[dict]] = defaultdict(list)
+    for c in conn.execute(
+        f"SELECT * FROM blend_components WHERE blend_id IN ({placeholders}) ORDER BY sort_order, id",
+        blend_ids,
+    ):
+        comp_map[c["blend_id"]].append(dict(c))
+
+    scored: list[dict] = []
+    for r in rows:
+        try:
+            snap = json.loads(r["snapshot"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        measured = [s for s in (snap.get("measured_specs") or []) if isinstance(s, dict) and s.get("key")]
+        lab_results: dict[str, dict] = {}
+        for s in measured:
+            k = s["key"]
+            if k in _STABILITY_HISTORY_KEYS and not _not_measured(s):
+                lab_results[k] = {
+                    "value": s.get("value"),
+                    "unit": s.get("unit") or "",
+                    "qualifier": s.get("qualifier") or "",
+                }
+        if not lab_results:
+            continue
+
+        hist_raw = snap.get("actual_recipe") or comp_map.get(r["blend_id"]) or []
+        hist = _normalize_recipe_for_match(hist_raw)
+        if not hist:
+            continue
+
+        total_score = 0.0
+        matched_hist_indices: set[int] = set()
+        reasons: list[str] = []
+        for d in draft:
+            best_score = 0.0
+            best_idx = -1
+            best_reason = ""
+            for hi, h in enumerate(hist):
+                affinity = 0.0
+                reason = ""
+                if d["source_lot"] and d["source_lot"] == h["source_lot"]:
+                    affinity = 1.0
+                    reason = f"Same lot ({d['source_lot']})"
+                elif d["tank_id"] and d["tank_id"] == h["tank_id"]:
+                    affinity = 0.85
+                    reason = f"Same tank ({d['tank_id']})"
+                else:
+                    fam_hit = bool(d["feedstock_family"] and d["feedstock_family"] != "OTHER" and d["feedstock_family"] == h["feedstock_family"])
+                    role_hit = bool(d["solvency_role"] and d["solvency_role"] == h["solvency_role"])
+                    tok_hit = bool(d["tokens"] and h["tokens"] and (d["tokens"] & h["tokens"]))
+                    if fam_hit and role_hit:
+                        affinity = 0.68
+                        reason = f"Same {d['feedstock_family']}/{d['solvency_role']}"
+                    elif fam_hit:
+                        affinity = 0.55
+                        reason = f"Same family ({d['feedstock_family']})"
+                    elif role_hit:
+                        affinity = 0.50
+                        reason = f"Same role ({d['solvency_role']})"
+                    elif tok_hit:
+                        affinity = 0.42
+                        reason = f"Matching stream ({sorted(d['tokens'] & h['tokens'])[0]})"
+                if affinity <= 0:
+                    continue
+                ratio_prox = min(d["share"], h["share"]) / max(d["share"], h["share"], 1e-6)
+                cand = affinity * (0.45 + 0.55 * ratio_prox)
+                if cand > best_score:
+                    best_score = cand
+                    best_idx = hi
+                    best_reason = reason
+            if best_score > 0:
+                total_score += d["share"] * best_score
+                if best_idx >= 0:
+                    matched_hist_indices.add(best_idx)
+                if best_reason and best_reason not in reasons:
+                    reasons.append(best_reason)
+
+        if len(matched_hist_indices) >= 2:
+            total_score = min(1.0, total_score + 0.12)
+        score_pct = round(100.0 * min(1.0, total_score))
+        if score_pct < 15:
+            continue
+
+        # Extract predicted TSP baseline (if recorded) for spike comparison
+        pred_tsp = None
+        for drow in (snap.get("deltas") or []):
+            if drow.get("key") == "tsp" and drow.get("predicted") is not None:
+                pred_tsp = drow.get("predicted")
+                break
+        if pred_tsp is None:
+            for ps in json.loads(r["predicted_specs"] or "[]"):
+                if isinstance(ps, dict) and ps.get("key") == "tsp":
+                    try:
+                        pred_tsp = float(ps["value"])
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        tsp_spike = None
+        if pred_tsp is not None and "tsp" in lab_results and not lab_results["tsp"].get("qualifier"):
+            try:
+                tsp_spike = round(float(lab_results["tsp"]["value"]) - float(pred_tsp), 3)
+            except (TypeError, ValueError):
+                tsp_spike = None
+
+        recipe_summary = " + ".join(
+            f"{round(100.0 * h['share']):g}% {h['label'] or h['tank_id'] or h['feedstock_family'] or 'Stream'}"
+            for h in sorted(hist, key=lambda x: x["share"], reverse=True)[:4]
+        )
+        scored.append({
+            "blend_id": r["blend_id"],
+            "blend_code": r["blend_code"],
+            "name": r["name"],
+            "report_id": r["report_id"],
+            "sample_type": snap.get("sample_type") or "unknown",
+            "sample_date": snap.get("sample_date") or r["target_date"] or (r["recorded_at"] or "")[:10],
+            "match_score": score_pct,
+            "match_reasons": reasons[:3],
+            "recipe_summary": recipe_summary,
+            "lab_results": lab_results,
+            "predicted_tsp_baseline": pred_tsp,
+            "tsp_spike": tsp_spike,
+        })
+
+    scored.sort(key=lambda x: (x["match_score"], x["sample_date"] or ""), reverse=True)
+    return scored[:max(1, min(int(limit), 20))]
+
+
+@app.post("/api/charybdis/calc/similar-blends")
+def charybdis_similar_blends(payload: dict = Body(...)):
+    """Look up historical blends with measured sediment/spot/P-value lab results resembling the draft recipe."""
+    raw_comps = _study_components(payload.get("components") or [])
+    excl_id = payload.get("exclude_blend_id") or payload.get("blend_id")
+    limit = int(payload.get("limit") or 5)
+    with db.session() as conn:
+        matches = _find_similar_blends(conn, raw_comps, exclude_blend_id=excl_id, limit=limit)
+    return {"matches": matches}
+
+
+def _apply_study_tank_context(components, tanks_map, blend_mode):
+    if blend_mode != "what_if":
+        for c in components:
+            if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
+                tank = tanks_map[c["tank_id"]]
+                for k in ("above_min_circ_bbl", "projected_bbl", "min_circ", "critical_heel", "pumpable_bbl"):
+                    c[f"_{k}"] = tank[k]
+
+
+def _evaluate_studio_draft(payload, comps, recv_tank, blend_mode, *, legacy_export=False):
+    settings = dict(
         model_config=payload.get("model_config"),
         spec_profile=payload.get("spec_profile"),
         custom_limits=payload.get("custom_limits"),
-        blend_mode=str(payload.get("blend_mode") or "in_tank"),
+        blend_mode=blend_mode,
         target_total_bbl=payload.get("target_total_bbl"),
         sell_price_per_bbl=payload.get("sell_price_per_bbl"),
         receiving_tank=recv_tank,
         sliders=payload.get("sliders"),
-        forbid_h2s_scavenger=bool(payload.get("forbid_h2s_scavenger", False)),
-        delivery_temp_f=payload.get("delivery_temp_f"),
-        econ_sliders=payload.get("econ_sliders"),
     )
+    if not legacy_export:
+        settings.update(forbid_h2s_scavenger=bool(payload.get("forbid_h2s_scavenger", False)),
+                        delivery_temp_f=payload.get("delivery_temp_f"), econ_sliders=payload.get("econ_sliders"))
+    pred = _predict_study(comps, **settings)
+    if payload.get("sensitivity") is not None:
+        if not isinstance(payload["sensitivity"], dict):
+            raise HTTPException(422, "sensitivity must be an object")
+        chart = blending.recipe_sensitivity(
+            comps, payload["sensitivity"], current_prediction=pred,
+            whole_railcars=bool(payload.get("whole_railcars", True)), **settings)
+        # A priced-stream subtotal is not a whole-recipe cost. Keep the current
+        # Studio summary / Blend Sheet consistent with the new chart even for an
+        # unpriced fraction below the legacy evaluator's 1 bbl tolerance.
+        econ = pred.get("economics")
+        if econ is not None:
+            point = chart.get("current")
+            if point:
+                covered = point["by_key"]["cost_per_bbl"]["coverage_pct"]
+                for k in ("net_sell_per_bbl", "slider_adj_per_bbl", "margin_per_bbl"):
+                    econ[k] = point["values"][k]
+                if econ["margin_per_bbl"] is None:
+                    econ["margin_total_usd"] = None
+            else:
+                volumes = [blending.resolve_component_bbl(c, b, settings["target_total_bbl"])
+                           for c, b in zip(comps, pred["components"])]
+                missing = [v for c, v in zip(comps, volumes) if v > 0 and c.get("cost_per_bbl") in (None, "")]
+                covered = min(math.nextafter(100., 0.), 100 * (1 - sum(missing) / sum(volumes))) if missing else 100.
+            if covered < 100:
+                econ.update(all_costed=False, costed_pct=max(0., covered), priced_subtotal_usd=econ["total_cost_usd"],
+                            total_cost_usd=None, avg_cost_per_bbl=None, avg_cost_per_mt=None,
+                            margin_per_bbl=None, margin_total_usd=None)
+        return {**pred, "sensitivity": chart}
+
     sweep_cfg = payload.get("sweep")
     sweep = None
     if len(comps) >= 2:
@@ -4014,8 +4593,9 @@ def charybdis_export_xlsx(payload: dict = Body(...)):
     hub_only = bool(payload.get("hub_only"))
     excl_mid = payload.get("movement_id")
     recv_id = payload.get("receiving_tank_id")
-    blend_mode = str(payload.get("blend_mode") or "inline_out")
-    raw_comps = [dict(c) for c in (payload.get("components") or [])]
+    legacy_export = payload.get("sensitivity") is None
+    blend_mode = str(payload.get("blend_mode") or ("inline_out" if legacy_export else "in_tank"))
+    raw_comps = _study_components(payload.get("components") or [])
 
     with db.session() as conn:
         ds = domain.load(conn)
@@ -4024,46 +4604,10 @@ def charybdis_export_xlsx(payload: dict = Body(...)):
     tanks_map = _tank_context_map(ds, target_day, t, exclude_movement_id=excl_mid)
     recv_tank = tanks_map.get(recv_id) if recv_id else None
 
-    if blend_mode != "what_if":
-        for c in raw_comps:
-            if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
-                tk_info = tanks_map[c["tank_id"]]
-                c["_above_min_circ_bbl"] = tk_info["above_min_circ_bbl"]
-                c["_projected_bbl"] = tk_info["projected_bbl"]
-                c["_min_circ"] = tk_info["min_circ"]
-                c["_critical_heel"] = tk_info["critical_heel"]
-
     eval_res: dict = {}
     if not hub_only:
-        pred = blending.predict_blend(
-            raw_comps,
-            model_config=payload.get("model_config"),
-            spec_profile=payload.get("spec_profile"),
-            custom_limits=payload.get("custom_limits"),
-            blend_mode=blend_mode,
-            target_total_bbl=payload.get("target_total_bbl"),
-            sell_price_per_bbl=payload.get("sell_price_per_bbl"),
-            receiving_tank=recv_tank,
-            sliders=payload.get("sliders"),
-        )
-        sweep_cfg = payload.get("sweep")
-        sweep = None
-        if len(raw_comps) >= 2:
-            idx_a = int(sweep_cfg.get("comp_a_idx", 0)) if isinstance(sweep_cfg, dict) else 0
-            idx_b = int(sweep_cfg.get("comp_b_idx", 1)) if isinstance(sweep_cfg, dict) else 1
-            if idx_a == idx_b:
-                idx_b = 1 if idx_a == 0 else 0
-            if 0 <= idx_a < len(raw_comps) and 0 <= idx_b < len(raw_comps):
-                sweep = blending.sweep_two_components(
-                    raw_comps,
-                    comp_a_idx=idx_a,
-                    comp_b_idx=idx_b,
-                    total_bbl=payload.get("target_total_bbl"),
-                    model_config=payload.get("model_config"),
-                    spec_profile=payload.get("spec_profile"),
-                    custom_limits=payload.get("custom_limits"),
-                )
-        eval_res = {**pred, "sweep": sweep}
+        _apply_study_tank_context(raw_comps, tanks_map, blend_mode)
+        eval_res = _evaluate_studio_draft(payload, raw_comps, recv_tank, blend_mode, legacy_export=legacy_export)
 
     xlsx_bytes = export_xlsx.build_charybdis_blend_workbook(
         draft={**payload, "target_date": target_day.isoformat()},
@@ -4085,7 +4629,7 @@ def charybdis_export_xlsx(payload: dict = Body(...)):
 @app.post("/api/charybdis/calc/solve-ratio")
 def charybdis_solve_ratio(payload: dict = Body(...)):
     """2-stream algebraic target solver (MechCodex / Refutas / OMS index inversion)."""
-    comps = payload.get("components") or []
+    comps = _study_components(payload.get("components") or [])
     try:
         res = blending.solve_two_component_target(
             comps,
@@ -4112,7 +4656,7 @@ def charybdis_optimize(payload: dict = Body(...)):
     blend_mode = str(payload.get("blend_mode") or "in_tank")
     cfg_clean = blending.clean_model_config(payload.get("model_config"))
     use_min_circ = cfg_clean.get("drain_floor_mode") == "min_circ"
-    raw_comps = [copy.deepcopy(dict(c)) for c in (payload.get("components") or [])]
+    raw_comps = _study_components(payload.get("components") or [])
 
     with db.session() as conn:
         ds = domain.load(conn)
@@ -4228,7 +4772,7 @@ def charybdis_optimize(payload: dict = Body(...)):
     new_comps, added_tanks = extract_clean_components(opt)
     eval_out = charybdis_evaluate({**payload, "components": new_comps})
 
-    # Compute 2–3 distinct, feasible sister strategy alternatives for 1-click comparison in Studio
+    # An LP-optimal alternative can still require a blend lab test; keep both verdicts.
     alternatives: list[dict] = []
     if payload.get("include_alternatives", True):
         def sig_of(comp_list: list[dict]) -> dict[str, float]:
@@ -4242,20 +4786,23 @@ def charybdis_optimize(payload: dict = Body(...)):
         has_any_cost = any(c.get("cost_per_bbl") not in (None, "") for c in raw_comps)
         has_prev_vol = any(not c.get("_is_candidate") and float(c.get("volume_bbl") or 0.0) > 0 for c in raw_comps)
         clim = blending.clean_custom_limits(payload.get("custom_limits"))
-        first_max_spec = next((k for k, b in clim.items() if "max" in b), "sulfur")
+        first_max_spec = next((k for k, b in clim.items() if "max" in b and k not in SEDIMENT_LABELS), None)
+        if not first_max_spec:
+            rules = blending.build_effective_profile(payload.get("spec_profile"), clim)["rules"]
+            first_max_spec = next((r["key"] for r in rules if r.get("max") is not None and r["key"] not in SEDIMENT_LABELS), None)
 
         sister_specs: list[tuple[str, str, dict]] = []
         if req_obj != "min_change" and has_prev_vol:
             sister_specs.append(("Closest to Current", "min_change", {}))
         if req_obj != "min_cost" and has_any_cost:
             sister_specs.append(("Lowest Cost", "min_cost", {}))
-        if req_obj not in ("min_giveaway", "min_sulfur_giveaway"):
+        if first_max_spec and req_obj not in ("min_giveaway", "min_sulfur_giveaway"):
             g_lbl = {"sulfur": "Max Sulfur (Min Giveaway)", "visc50": "Max Visc (Min Giveaway)", "alsi": "Max Al+Si"}.get(
                 first_max_spec, f"Tight {first_max_spec.upper()}"
             )
             sister_specs.append((g_lbl, "min_giveaway", {"giveaway_spec": first_max_spec}))
         if req_obj != "max_volume":
-            sister_specs.append(("Max On-Spec Volume", "max_volume", {"volume_mode": "free", "target_total_bbl": None}))
+            sister_specs.append(("Max Modeled Volume", "max_volume", {"volume_mode": "free", "target_total_bbl": None}))
 
         for alt_lbl, alt_obj, overrides in sister_specs:
             if len(alternatives) >= 3:
@@ -4263,7 +4810,7 @@ def charybdis_optimize(payload: dict = Body(...)):
             try:
                 alt_kw = {**common_kwargs, **overrides}
                 alt_res = blending.optimize_blend(raw_comps, objective=alt_obj, **alt_kw)
-                if alt_res["status"] != "optimal":
+                if alt_res["solver_status"] != "optimal":
                     continue
                 alt_comps, alt_added = extract_clean_components(alt_res)
                 alt_sig = sig_of(alt_comps)
@@ -4278,22 +4825,29 @@ def charybdis_optimize(payload: dict = Body(...)):
                 alt_pred = alt_res["prediction"]
                 alternatives.append({
                     "label": alt_lbl,
+                    "solver_status": alt_res["solver_status"],
+                    "status": alt_res["status"],
+                    "unverified_specs": alt_res["unverified_specs"],
+                    "sediment_evidence": alt_pred["sediment_evidence"],
                     "objective": alt_obj,
                     "volume_mode": alt_res["volume_mode"],
                     "total_bbl": alt_pred["total_bbl"],
-                    "cost_per_bbl": (alt_pred.get("economics") or {}).get("blend_cost_per_bbl"),
+                    "cost_per_bbl": (alt_pred.get("economics") or {}).get("avg_cost_per_bbl"),
                     "headline": alt_pred["headline"],
                     "binding_specs": alt_res["binding_specs"],
                     "bottlenecks": alt_res["bottlenecks"],
                     "added_tanks": alt_added,
                     "components": alt_comps,
                 })
-            except Exception:
+            except ValueError:  # an infeasible sister strategy is optional
                 continue
 
     return {
         "engine_version": 2,
         "status": opt["status"],
+        "solver_status": opt["solver_status"],
+        "unverified_specs": opt["unverified_specs"],
+        "sediment_evidence": eval_out["sediment_evidence"],
         "objective": opt["objective"],
         "volume_mode": opt["volume_mode"],
         "headroom_pct": opt["headroom_pct"],
@@ -4346,9 +4900,7 @@ async def charybdis_parse_coa(file: UploadFile = File(...)):
     with db.session() as conn:
         tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
     prop = coa.propose_unit(fname, text, tank_ids, today(), sent=sent, sender=sender)
-    specs = prop.get("specs") or []
-    if not specs:
-        specs = _parse_shorthand_specs(text)
+    specs = _stream_intake_specs(text, prop.get("specs"))
     label = prop.get("unit_name") or (f"Tank {prop['tank_id']}" if prop.get("tank_id") else Path(fname).stem[:40])
     return {
         "label": label,
@@ -4369,10 +4921,7 @@ def charybdis_parse_text(payload: dict = Body(...)):
     with db.session() as conn:
         tank_ids = [r["id"] for r in conn.execute("SELECT id FROM tanks ORDER BY sort_order")]
     prop = coa.propose_unit("pasted.txt", text, tank_ids, today())
-    by_key = {s["key"]: s for s in (prop.get("specs") or []) if s.get("key")}
-    for sh in _parse_shorthand_specs(text):
-        by_key.setdefault(sh["key"], sh)
-    specs = list(by_key.values())
+    specs = _stream_intake_specs(text, prop.get("specs"))
     if not specs:
         raise HTTPException(422, "Could not recognize any COA specs — try e.g. 'API 21.4, Visc 50C 4.1, S 0.14, Flash 158F'")
     return {
@@ -4409,9 +4958,9 @@ def _would_create_blend_cycle(conn, blend_id: int | None, source_blend_id: int) 
     return False
 
 
-def _specs_fingerprint(specs: list[dict]) -> dict[str, tuple]:
+def _specs_fingerprint(specs: list[dict]) -> dict[tuple, tuple]:
     """Compact fingerprint of numeric/qualifier COA specs for saved-blend drift checks."""
-    out: dict[str, tuple] = {}
+    out = {}
     for s in specs or []:
         if not isinstance(s, dict):
             continue
@@ -4420,15 +4969,141 @@ def _specs_fingerprint(specs: list[dict]) -> dict[str, tuple]:
             continue
         val = s.get("value")
         try:
-            num = round(float(val), 4) if val not in (None, "") else None
+            num = float(val) if val not in (None, "") else None
         except (TypeError, ValueError):
             num = str(val).strip()
         qual = str(s.get("qualifier") or "").strip()
-        out[k] = (num, qual)
+        identity = (k, *(str(s.get(f) or "") for f in ("method", "procedure", "sample_id", "replicate_id")))
+        out[identity] = (num, qual, s.get("unit"), s.get("evidence"), s.get("coverage_mass_pct"))
     return out
 
 
-def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> tuple[dict, list[dict]]:
+def _component_specs(raw):
+    """Keep provenance, unknown properties and old explicit keys (notably untyped sediment)."""
+    out = []
+    for spec in blending._parse_specs_list(raw):
+        if not isinstance(spec, dict):
+            continue
+        try:
+            clean_row = coa.clean_specs([spec])
+        except ValueError:
+            clean_row = []
+        # A trace discarded by clean_specs no longer describes the edited reading.
+        s = {**{k: v for k, v in spec.items() if k not in coa.VISC_TRACE_FIELDS},
+             **(clean_row[0] if clean_row else {})}
+        if spec.get("key"):
+            s["key"] = spec["key"]
+        out.append(s)
+    return out
+
+
+def _assumed_study_reading(s):
+    viscosity = s.get("key") == "visc" or s.get("key") in VISC_TEMP_KEYS.values()
+    return {**{k: v for k, v in s.items() if k not in coa.VISC_TRACE_FIELDS},
+            "_override": True, "evidence": "assumed",
+            **({"coverage_volume_pct": 0.0} if viscosity else {}),
+            **({"coverage_mass_pct": 0.0} if s.get("key") in SEDIMENT_LABELS or viscosity and "coverage_mass_pct" in s else {})}
+
+
+def _predict_study(components, **settings):
+    pred = blending.predict_blend(components, **settings)
+    # The physical model discards coverage from synthetic overrides; retain the input's
+    # explicit assumption label in the returned/exported component, not a new "baseline".
+    for c in pred["components"]:
+        c["specs"] = [_assumed_study_reading(s) if s.get("_override") else s for s in c["specs"]]
+    return pred
+
+
+def _inherited_specs(rows, reference=None, *, versioned_reference=True):
+    """Keep a saved baseline's coverage only on its actual value, never a desk edit."""
+    original = defaultdict(list)
+    for r in reference or []:
+        if isinstance(r, dict):
+            original[r.get("key")].append(r)
+
+    def signature(s):
+        value = str(s.get("value", "")).strip()
+        op = re.match(r"^(<=|>=|[<>≤≥=])\s*", value)
+        qualifier = op[1] if op else (s.get("qualifier") or "")
+        if op:
+            value = value[op.end():]
+        try:
+            value = float(value)
+        except ValueError:
+            pass
+        return value, {"<=": "≤", ">=": "≥", "=": ""}.get(qualifier, qualifier), str(s.get("unit") or "").strip().lower()
+
+    result = []
+    for s in rows:
+        group = original[s.get("key")]
+        old = group[0] if len(group) == 1 else next((r for r in group if all(
+            r.get(k) == s.get(k) for k in ("method", "procedure", "sample_id", "replicate_id")) and signature(r) == signature(s)), None)
+        if platts_specs._sediment_assumption(s):
+            result.append(_assumed_study_reading(s))
+        elif reference is not None and (not old or signature(old) != signature(s)):
+            result.append(_assumed_study_reading({k: s[k] for k in ("key", "label", "value", "unit") if k in s}))
+        elif old and platts_specs._sediment_assumption(old):
+            result.append(_assumed_study_reading(s))
+        elif s.get("key") in SEDIMENT_LABELS:
+            # A client cannot inflate (or accidentally strip) coverage when copying a saved row.
+            if old and versioned_reference:
+                fields = ("evidence", "coverage_mass_pct", "bound_kind")
+                s = {**{k: v for k, v in s.items() if k not in fields}, **{k: old[k] for k in fields if k in old}}
+            result.extend(synthetic_sediment([s]))
+        else:
+            result.append(s)
+    return result
+
+
+def _source_forecast_specs(conn, bid, fid):
+    """Only a named forecast of this source can supply evidence to a carried snapshot."""
+    if not fid:
+        return None
+    row = conn.execute("SELECT snapshot FROM blend_forecasts WHERE blend_id=? AND id=?", (bid, fid)).fetchone()
+    return json.loads(row["snapshot"]).get("predicted_specs") if row else None
+
+
+def _study_components(components):
+    """Validate copied prediction evidence before evaluation/optimization, not only on a save."""
+    comps = copy.deepcopy(components)
+    for c in comps:
+        rows = blending._parse_specs_list(c.get("specs") if c.get("specs") is not None else c.get("specs_snapshot"))
+        if any(isinstance(s, dict) and "visc_trace_for" in s for s in rows):
+            # Recheck the trace's bound value, unit and reported temperature just as a persisted save does.
+            c["specs"] = [_component_specs([s])[0] if isinstance(s, dict) and "visc_trace_for" in s else s for s in rows]
+    if not any(c.get("source_blend_id") or c.get("predicted") or c.get("source_evidence") in
+               ("predicted", "historical_average") for c in comps):
+        return comps
+    with db.session() as conn:
+        for c in comps:
+            bid = c.get("source_blend_id")
+            if not (bid or c.get("predicted") or c.get("source_evidence") in ("predicted", "historical_average")):
+                continue
+            ref = None
+            versioned_reference = True
+            if bid:
+                ref = _source_forecast_specs(conn, bid, c.get("source_forecast_id"))
+                versioned_reference = ref is not None
+                if ref is None and c.get("id"):
+                    prior = conn.execute("SELECT specs_snapshot FROM blend_components WHERE id=? AND source_blend_id=? "
+                                         "AND source_forecast_id IS NULL",
+                                         (c["id"], bid)).fetchone()
+                    if prior:
+                        ref = json.loads(prior["specs_snapshot"] or "[]")
+            elif c.get("delivery_unit_id"):
+                r = conn.execute("SELECT specs FROM delivery_units WHERE id=?", (c["delivery_unit_id"],)).fetchone()
+                if r:
+                    ref = json.loads(r["specs"] or "[]")
+            rows = blending._parse_specs_list(c.get("specs", c.get("specs_snapshot")))
+            c["specs"] = _inherited_specs(rows, ref, versioned_reference=versioned_reference)
+    return comps
+
+
+def _ref(value):
+    return str(value).strip()[:250] if value not in (None, "") else None
+
+
+def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> tuple[dict, list[dict], dict]:
     cur = dict(existing or {})
     name = " ".join(str(payload.get("name", cur.get("name") or "")).split())[:100]
     if not name:
@@ -4473,6 +5148,9 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
         return float(str(val).replace(",", ""))
 
     target_total_bbl = opt_float("target_total_bbl")
+    entry_unit = payload.get("quantity_entry_unit", cur.get("quantity_entry_unit"))
+    if entry_unit not in (None, "BBL", "KB", "MT", "PCT"):
+        raise HTTPException(422, "Invalid Studio quantity-entry unit")
     sell_price = opt_float("sell_price_per_bbl")
 
     movement_id = payload["movement_id"] if "movement_id" in payload else cur.get("movement_id")
@@ -4490,6 +5168,13 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
     raw_comps = payload.get("components")
     cleaned_comps: list[dict] = []
     if raw_comps is not None:
+        # Older Studio clients do not send provenance fields. Preserve them only for
+        # an unambiguous unchanged source, never by position across a recipe reorder.
+        prior_sources = defaultdict(list)
+        lineage_keys = ("source_kind", "tank_id", "delivery_unit_id", "source_blend_id", "coa_id", "label")
+        if cur.get("id"):
+            for old in conn.execute("SELECT * FROM blend_components WHERE blend_id=?", (cur["id"],)):
+                prior_sources[tuple(old[k] for k in lineage_keys)].append(old)
         for idx, rc in enumerate(raw_comps):
             sk = str(rc.get("source_kind") or "TANK").strip().upper()
             if sk not in BLEND_SOURCE_KINDS:
@@ -4520,18 +5205,79 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
                 i_unit = "BBL"
             raw_sp = rc.get("specs") if "specs" in rc else rc.get("specs_snapshot")
             parsed_sp = blending._parse_specs_list(raw_sp)
-            if not parsed_sp and src_blend_row is not None:
-                parsed_sp = blending._parse_specs_list(src_blend_row["predicted_specs"])
-            try:
-                sp_clean = coa.clean_specs(parsed_sp)
-            except ValueError:
-                sp_clean = parsed_sp
+            candidates = prior_sources.get((sk, tid, uid, src_bid, coa_id, lbl), [])
+            matched = next((r for r in candidates if r["id"] == rc.get("id")), None)
+            if not matched and len(candidates) == 1:
+                matched = candidates[0]
+            provenance = {key: _ref(rc.get(key, matched[key] if matched else None)) for key in db.COMPONENT_PROVENANCE}
+            reference = None
+            versioned_reference = True
+            if sk == "BLEND" and src_blend_row:
+                # Only pick the current source by default when actually loading its values.
+                # An existing or supplied snapshot is not identified by coincident numbers.
+                fid = provenance["source_forecast_id"]
+                if fid and "source_forecast_id" not in rc and matched and raw_sp is not None and (
+                        _specs_fingerprint(parsed_sp) != _specs_fingerprint(json.loads(matched["specs_snapshot"] or "[]"))):
+                    provenance["source_forecast_id"] = fid = None
+                if not fid and not matched and raw_sp is None:
+                    latest = _latest_forecast(conn, src_bid)
+                    if latest:
+                        provenance["source_forecast_id"] = fid = latest["id"]
+                    else:
+                        parsed_sp = blending._parse_specs_list(src_blend_row["predicted_specs"])
+                reference = _source_forecast_specs(conn, src_bid, fid)
+                versioned_reference = reference is not None
+                if reference is None and matched and (not matched["source_forecast_id"] or "source_forecast_id" not in rc):
+                    reference = json.loads(matched["specs_snapshot"] or "[]")
+                if raw_sp is None:
+                    if matched and _ref(fid) == _ref(matched["source_forecast_id"]):
+                        parsed_sp = json.loads(matched["specs_snapshot"] or "[]")
+                    elif reference is not None:
+                        parsed_sp = reference
+            sp_clean = _component_specs(parsed_sp)
+            if sk == "BLEND":
+                provenance["source_evidence"] = "predicted"
+            elif sk == "COUNTERPARTY_AVG":
+                provenance["source_evidence"] = "historical_average"
+            elif rc.get("predicted"):
+                provenance["source_evidence"] = "predicted"
+            elif rc.get("_customSpecsEdited") and provenance.get("source_evidence") not in {"predicted", "historical_average"}:
+                provenance["source_evidence"] = "study_input"
+            elif not provenance.get("source_evidence") or (matched and "source_evidence" not in rc and
+                    _specs_fingerprint(sp_clean) != _specs_fingerprint(json.loads(matched["specs_snapshot"] or "[]"))):
+                source = None
+                if uid:
+                    source = conn.execute("SELECT specs,lab,notes FROM delivery_units WHERE id=?", (uid,)).fetchone()
+                elif coa_id:
+                    source = conn.execute("SELECT specs,lab,notes FROM coas WHERE id=?", (coa_id,)).fetchone()
+                if source and sp_clean and _specs_fingerprint(json.loads(source["specs"])) == _specs_fingerprint(sp_clean):
+                    from . import quality_evidence
+                    provenance["source_evidence"] = "predicted" if quality_evidence.predicted(dict(source)) else "reported"
+                else:
+                    provenance["source_evidence"] = "unknown"
+            if provenance["source_evidence"] in {"predicted", "historical_average"}:
+                if uid and sk != "BLEND":
+                    u = conn.execute("SELECT specs FROM delivery_units WHERE id=?", (uid,)).fetchone()
+                    if u:
+                        reference = json.loads(u["specs"] or "[]")
+                sp_clean = _inherited_specs(sp_clean, reference, versioned_reference=versioned_reference)
 
             props = blending._extract_stream_props(sp_clean, model_config["censored_mode"])
-            vol_bbl = blending.resolve_component_bbl(rc, props, target_total_bbl)
-            i_qty = float(rc["input_qty"]) if rc.get("input_qty") not in (None, "") else vol_bbl
+            car_size = rc.get("bbl_per_unit", matched["bbl_per_unit"] if matched else None)
+            if car_size not in (None, ""):
+                try:
+                    car_size = float(car_size)
+                    if not math.isfinite(car_size) or car_size <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise HTTPException(422, "Barrels per car must be a positive number") from None
+            else:
+                car_size = None
+            vol_bbl = blending.resolve_component_bbl({**rc, "bbl_per_unit": car_size}, props, target_total_bbl)
+            i_qty = float(rc["input_qty"]) if rc.get("input_qty") not in (None, "") else (vol_bbl if i_unit == "BBL" else None)
 
             cleaned_comps.append({
+                **provenance,
                 "source_kind": sk,
                 "tank_id": tid,
                 "delivery_unit_id": uid,
@@ -4539,8 +5285,9 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
                 "coa_id": coa_id,
                 "label": lbl,
                 "volume_bbl": round(vol_bbl, 2),
-                "input_qty": round(i_qty, 3),
+                "input_qty": i_qty,
                 "input_unit": i_unit,
+                "bbl_per_unit": car_size,
                 "min_bbl": float(rc["min_bbl"]) if rc.get("min_bbl") not in (None, "") else None,
                 "max_bbl": float(rc["max_bbl"]) if rc.get("max_bbl") not in (None, "") else None,
                 "is_fixed": 1 if rc.get("is_fixed") in (True, 1, "1", "true") else 0,
@@ -4551,7 +5298,7 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
             })
 
     # Recompute predicted_specs whenever components or model settings are saved
-    eval_comps = cleaned_comps if raw_comps is not None else [
+    eval_comps = cleaned_comps if raw_comps is not None or not cur else [
         {**dict(r), "specs": json.loads(r["specs_snapshot"] or "[]")}
         for r in conn.execute("SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (cur["id"],))
     ]
@@ -4577,7 +5324,10 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
         "model_config": json.dumps(model_config, ensure_ascii=False),
         "receiving_tank_id": recv_tank,
         "include_heel": include_heel,
-        "target_total_bbl": target_total_bbl or round(pred["total_bbl"], 2),
+        # A Studio recipe with an explicitly cleared target must keep its no-target
+        # percentage basis when reopened. Older callers still get the inferred target.
+        "target_total_bbl": target_total_bbl if entry_unit else (target_total_bbl or round(pred["total_bbl"], 2)),
+        "quantity_entry_unit": entry_unit,
         "sell_price_per_bbl": sell_price,
         "movement_id": movement_id,
         "actual_coa_id": actual_coa_id,
@@ -4586,10 +5336,355 @@ def _clean_blend_payload(conn, payload: dict, existing: dict | None = None) -> t
         "notes": notes,
         **_stamp(),
     }
-    return row_vals, cleaned_comps
+    return row_vals, cleaned_comps, pred
 
 
-def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
+def _latest_forecast(conn, bid):
+    return conn.execute("SELECT * FROM blend_forecasts WHERE blend_id=? ORDER BY version DESC LIMIT 1", (bid,)).fetchone()
+
+
+@lru_cache(maxsize=1)
+def _forecast_model_version():
+    # Identifies the deployed prediction/normalization code even between named releases.
+    from . import blend_math, constants
+    h = hashlib.sha256()
+    for module in (blending, blend_math, coa, platts_specs, constants):
+        h.update(Path(module.__file__).read_bytes().replace(b"\r\n", b"\n"))
+    return f"Charybdis/{h.hexdigest()[:16]}"
+
+
+def _capture_forecast(conn, bid, vals, pred, *, timing="saved"):
+    recipe = []
+    raw = conn.execute("SELECT * FROM blend_components WHERE blend_id=? ORDER BY sort_order,id", (bid,))
+    for row, comp in zip(raw, pred["components"], strict=True):
+        r = {k: row[k] for k in ("source_kind", "tank_id", "delivery_unit_id", "source_blend_id", "coa_id",
+                                  "label", "input_qty", "input_unit", *db.COMPONENT_PROVENANCE)}
+        r.update({k: comp.get(k) for k in ("volume_bbl", "mass_mt", "vol_pct", "mass_pct", "sg")})
+        if row["bbl_per_unit"] is not None:
+            r["bbl_per_unit"] = row["bbl_per_unit"]
+        r["specs"] = json.loads(row["specs_snapshot"] or "[]")
+        r["modeled_feedstock_family"] = comp.get("feedstock_family")
+        # These are model weights; do not represent calculated tonnes or default density as billet/lab measurements.
+        r["input_basis"] = "mass" if r["input_unit"] == "MT" else ("count" if r["input_unit"] == "CARS" else "volume")
+        src = None
+        if r["coa_id"]:
+            src = conn.execute("SELECT c.document_id,c.sample_date,c.lab,d.filename,d.sha256 FROM coas c "
+                               "LEFT JOIN documents d ON d.id=c.document_id WHERE c.id=?", (r["coa_id"],)).fetchone()
+        elif r["delivery_unit_id"]:
+            src = conn.execute("SELECT u.movement_id,u.document_id,u.sample_date,u.lab,d.filename,d.sha256 "
+                               "FROM delivery_units u LEFT JOIN documents d ON d.id=u.document_id WHERE u.id=?",
+                               (r["delivery_unit_id"],)).fetchone()
+        r["source_certificate"] = dict(src) if src else None
+        recipe.append(r)
+    snap = {k: vals[k] for k in ("spec_profile", "blend_mode", "target_total_bbl", "target_date", "receiving_tank_id")}
+    snap.update(model_config=pred["model_config"], custom_limits=json.loads(vals["custom_limits"]),
+                recipe=recipe, predicted_specs=pred["predicted_specs"], coverage=pred.get("coverage"))
+    # Keep assay evidence, bands and flags even when the model gains new result fields.
+    # Scheduling capacity and scenario economics are not prediction inputs for lab comparison.
+    snap.update({k: v for k, v in pred.items() if k not in
+                 {"components", "predicted_specs", "economics", "hydraulics", "delivery_temp_check"}})
+    packed = json.dumps(snap, sort_keys=True, ensure_ascii=False)
+    latest = _latest_forecast(conn, bid)
+    model_version = _forecast_model_version()
+    if latest and latest["model_version"] == model_version and latest["snapshot"] == packed:
+        return
+    version = latest["version"] + 1 if latest else 1
+    conn.execute("INSERT INTO blend_forecasts (blend_id,version,model_version,timing,coa_high_water,document_high_water,snapshot) "
+                 "VALUES (?,?,?,?,(SELECT COALESCE(MAX(id),0) FROM coas),(SELECT COALESCE(MAX(id),0) FROM documents),?)",
+                 (bid, version, model_version, timing, packed))
+
+
+def _forecast_view(row):
+    return {**json.loads(row["snapshot"]), **{k: row[k] for k in ("id", "version", "model_version", "timing", "captured_at")}}
+
+
+def _not_measured(s):
+    evidence = str(s.get("evidence") or "").strip().lower()
+    return platts_specs._sediment_assumption(s) or evidence in ("predicted", "baseline", "inherited", "estimated", "estimate")
+
+
+def _report_deltas(predicted, measured, sample_ref=None):
+    pred = {s["key"]: s for s in predicted if isinstance(s, dict) and s.get("key")}
+    readings = defaultdict(list)
+    for s in measured:
+        if isinstance(s, dict) and s.get("key"):
+            readings[s["key"]].append(s)
+    # Don't turn a multisample certificate into a synthetic set of "last row wins" measurements.
+    lab = {}
+    for key, group in readings.items():
+        if sample_ref and any(s.get("sample_id") for s in group):
+            group = [s for s in group if str(s.get("sample_id", "")).casefold() == sample_ref.casefold()]
+        group = [s for s in group if not _not_measured(s)] or group
+        if len(group) == 1:
+            lab[key] = group[0]
+    actuals = [s for s in lab.values() if not _not_measured(s)]
+    deltas = {r["key"]: r for r in blending.compute_backcast_deltas(list(pred.values()), actuals)}
+    for k in ("saturates", "n_paraffins", "aromatics", "resins", "asphaltenes_c5", "asphaltenes_c7"):
+        p, a = pred.get(k, {}), lab.get(k, {})
+        if not (p or a):
+            continue
+        def exact(row):
+            try:
+                num = float(row["value"])
+            except (TypeError, ValueError, KeyError):
+                return None
+            return num if math.isfinite(num) and not row.get("qualifier") else None
+        pn, an = exact(p), exact(a)
+        pu, au = p.get("unit", ""), a.get("unit", "")
+        # Only like-for-like units and uncensored observations are numeric residuals.
+        unit = au or pu
+        comparable = (pu == au and pu.strip().lower() in {"wt%", "mass%", "% m/m", "%mass", "%(m/m)"})
+        deltas[k] = {"key": k, "label": (a or p).get("label", k),
+                     "unit": unit, "predicted": pn, "actual": an,
+                     "delta": round(an - pn, 6) if comparable and pn is not None and an is not None else None}
+    for k in ("spot_test", "p_value", "s_value", "sbn", "in_num"):
+        a = lab.get(k)
+        if a and k not in deltas:
+            try:
+                an = float(a["value"]) if not a.get("qualifier") else None
+            except (TypeError, ValueError, KeyError):
+                an = None
+            deltas[k] = {
+                "key": k,
+                "label": a.get("label") or (coa.SPECS[k][0] if k in coa.SPECS else k),
+                "unit": a.get("unit") or (coa.SPECS[k][1] if k in coa.SPECS else ""),
+                "predicted": None,
+                "actual": an if (an is not None and math.isfinite(an)) else None,
+                "delta": None,
+            }
+    for k in ("tsp", "tsa", "tse", "sediment"):
+        if k not in deltas and (k in pred or k in readings):
+            deltas[k] = {"key": k, "label": (lab.get(k) or pred.get(k) or readings[k][0]).get("label", k),
+                         "unit": "wt%", "actual": None, "predicted": None, "delta": None}
+    for k, row in deltas.items():
+        p, a = pred.get(k, {}), lab.get(k, {})
+        row.update(predicted_raw=p.get("value"), actual_raw=a.get("value"),
+                   predicted_unit=p.get("unit"), actual_unit=a.get("unit"), evidence=p.get("evidence"),
+                   coverage_mass_pct=p.get("coverage_mass_pct"))
+        if any(s.get("qualifier") not in (None, "", "=") or re.match(r"\s*[<>≤≥]", str(s.get("value", ""))) for s in (p, a)):
+            row["delta"] = None
+        if _not_measured(a):
+            row["actual"] = row["actual_raw"] = row["delta"] = None
+            row["comparison_note"] = "Source reading is not a measured result"
+        if k in readings and k not in lab:
+            row["actual"] = row["delta"] = None
+            row["comparison_note"] = "No unique matching sample and method"
+    return list(deltas.values())
+
+
+# Within-basis conversions only: litres and kilograms. bbl is the 42-US-gallon petroleum barrel.
+_ACTUAL_RECIPE_FACTORS = {
+    "volume": {"bbl": 158.987294928, "BBL": 158.987294928, "L": 1, "l": 1, "mL": .001, "ml": .001},
+    "mass": {"g": .001, "kg": 1, "KG": 1, "MT": 1000, "mt": 1000},
+}
+
+
+def _clean_actual_recipe(basis, rows):
+    if basis not in ("mass", "volume", "unknown"):
+        raise HTTPException(422, "Actual recipe basis must be mass, volume or unknown")
+    if not isinstance(rows, list) or len(rows) > 160:
+        raise HTTPException(422, "Enter actual recipe components as a list")
+    if rows and basis == "unknown":
+        raise HTTPException(422, "Choose the mass or volume basis of the actual recipe")
+
+    def number(value, field):
+        try:
+            n = float(value)
+            if isinstance(value, bool) or not math.isfinite(n) or n < 0:
+                raise ValueError
+            return n
+        except (ValueError, TypeError, OverflowError):
+            raise HTTPException(422, f"Actual recipe {field} must be a finite nonnegative number") from None
+
+    recipe, amounts = [], []
+    for r in rows:
+        if not isinstance(r, dict) or not _ref(r.get("label")):
+            raise HTTPException(422, "Each actual recipe component needs a name")
+        line = {"label": _ref(r["label"]), "source_lot": _ref(r.get("source_lot"))}
+        if r.get("pct") not in (None, ""):
+            line["pct"] = number(r["pct"], "percentage")
+            if line["pct"] > 100:
+                raise HTTPException(422, "Actual recipe percentages cannot exceed 100%")
+        if r.get("input_qty") not in (None, "") or r.get("input_unit") not in (None, ""):
+            qty, unit = number(r.get("input_qty"), "quantity"), str(r.get("input_unit") or "").strip()
+            factor = _ACTUAL_RECIPE_FACTORS[basis].get(unit)
+            if factor is None:
+                raise HTTPException(422, f"Choose a {basis} unit for every measured quantity")
+            amount = qty * factor
+            if not math.isfinite(amount) or qty > 0 and amount == 0:
+                raise HTTPException(422, "Actual recipe quantity is outside the supported numeric range")
+            line.update(input_qty=qty, input_unit=unit)  # Keep the as-entered unit, not the conversion unit.
+            amounts.append(amount)
+        elif "pct" not in line:
+            raise HTTPException(422, "Enter a percentage or a measured quantity and unit for each actual source")
+        recipe.append(line)
+    if amounts:
+        if len(amounts) != len(recipe):
+            raise HTTPException(422, "Use measured quantities for every actual source, or use percentages for every source")
+        total = sum(amounts)
+        if not math.isfinite(total) or total <= 0:
+            raise HTTPException(422, "Total measured quantity must be positive and finite")
+        for line, amount in zip(recipe, amounts):
+            pct = round((amount / total) * 100, 8)
+            if "pct" in line and not math.isclose(line["pct"], pct, abs_tol=0.000001):
+                raise HTTPException(422, "Actual recipe percentage conflicts with the measured quantities")
+            line["pct"] = pct
+    elif recipe and abs(sum(r["pct"] for r in recipe) - 100) > 0.1:
+        raise HTTPException(422, "Actual recipe percentages must total 100%")
+    return recipe
+
+
+def _record_report(conn, bid, data):
+    """Append a revision to a physical sample, never rewriting its forecast or earlier measurements."""
+    cid = data.get("coa_id") or None
+    lab = {}
+    if cid:
+        rec = conn.execute("SELECT c.id,c.tank_id,c.document_id,c.lab,c.notes,c.sample_date,c.specs,d.filename,d.sha256 "
+                           "FROM coas c LEFT JOIN documents d ON d.id=c.document_id WHERE c.id=?", (cid,)).fetchone()
+        if not rec:
+            raise HTTPException(422, "The selected lab COA no longer exists")
+        lab = dict(rec)
+        from . import quality_evidence
+        if quality_evidence.predicted(lab):
+            raise HTTPException(422, "A Charybdis prediction is not a measured lab report")
+        lab.pop("notes")
+        cid = lab.pop("id")
+        measured = json.loads(lab.pop("specs"))
+    else:
+        try:
+            measured = coa.clean_specs(data.get("measured_specs") or [])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    if data.get("spot_test") not in (None, ""):
+        try:
+            st_num = float(str(data["spot_test"]).lstrip("#").strip())
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "Spot test rating must be a number from 1 to 5") from exc
+        if not (1.0 <= st_num <= 5.0):
+            raise HTTPException(422, "Spot test rating must be between 1 and 5")
+        st_str = str(int(st_num)) if st_num == int(st_num) else f"{st_num:g}"
+        measured = [s for s in measured if s.get("key") != "spot_test"]
+        measured.append({
+            "key": "spot_test",
+            "label": coa.SPECS["spot_test"][0],
+            "value": st_str,
+            "unit": "rating",
+            "method": "ASTM D4740",
+        })
+    if not cid and not measured:
+        raise HTTPException(422, "Select a filed COA or enter measured results")
+    # A report revision and a physical replicate are different. Only the former supersedes a reading.
+    prior = None
+    if data.get("revises_id"):
+        prior = conn.execute("SELECT * FROM blend_reports WHERE blend_id=? AND id=?", (bid, data["revises_id"])).fetchone()
+        if not prior:
+            raise HTTPException(422, "Select a report revision belonging to this blend")
+    sample_ref = _ref(data.get("sample_ref"))
+    cert_ref = _ref(data.get("certificate_ref"))
+    if not cid and not (sample_ref or cert_ref or prior):
+        raise HTTPException(422, "Enter a sample or certificate reference for manual results")
+    def identity(meta):
+        return tuple((_ref(meta.get(k)) or "").casefold() for k in ("lot_ref", "sample_ref", "replicate_ref"))
+
+    match = {}
+    lot, sample, replicate = identity(data)
+    for r in conn.execute("SELECT * FROM blend_reports WHERE blend_id=? ORDER BY id DESC", (bid,)):
+        saved = json.loads(r["snapshot"])
+        old_lot, old_sample, old_rep = identity(saved)
+        # A document can cover several physical samples. And SQLite row IDs can be reused
+        # after deletion, so do not equate historical certificates by integer ID alone.
+        same_cert = (cid and cid == r["coa_id"] and lab.get("document_id") == saved.get("document_id")
+                     and lab.get("sha256") == saved.get("sha256"))
+        same_draw = (sample and sample == old_sample and lot == old_lot and replicate == old_rep
+                     and (lot or not cid and not r["coa_id"]))
+        same_manual_cert = (not cid and not r["coa_id"] and cert_ref and
+                            cert_ref.casefold() == (saved.get("certificate_ref") or "").casefold() and
+                            (lot, sample, replicate) == (old_lot, old_sample, old_rep))
+        if (same_draw or same_manual_cert or (same_cert and (not sample or not old_sample or sample == old_sample)
+                and (not lot or not old_lot or lot == old_lot) and (not replicate or not old_rep or replicate == old_rep))):
+            match.setdefault(r["series_key"], r)
+    if prior:
+        if match and prior["series_key"] not in match:
+            raise HTTPException(409, "That sample already belongs to a different report series")
+    elif len(match) > 1:
+        raise HTTPException(422, "This certificate covers multiple samples; select the sample to revise")
+    elif match:
+        prior = next(iter(match.values()))
+    key = prior["series_key"] if prior else uuid4().hex
+    last = conn.execute("SELECT * FROM blend_reports WHERE blend_id=? AND series_key=? ORDER BY revision DESC LIMIT 1",
+                        (bid, key)).fetchone()
+    old = json.loads(last["snapshot"]) if last else {}
+    meta = {k: _ref(data.get(k, old.get(k))) for k in (
+        "sample_ref", "certificate_ref", "lot_ref", "replicate_ref", "revision_ref", "sample_date", "lab")}
+    meta.update(lab)
+    sample = (meta.get("sample_ref") or "").casefold()
+    scoped = [s for s in measured if not sample or not s.get("sample_id") or str(s["sample_id"]).casefold() == sample]
+    if measured and all(_not_measured(s) for s in (scoped or measured)):
+        raise HTTPException(422, "Estimated or modeled readings are not a measured lab result")
+    sample_type = data.get("sample_type", old.get("sample_type", "unknown"))
+    if sample_type not in ("unknown", "hand_blend", "level_sample", "final_composite"):
+        raise HTTPException(422, "Choose a sample type")
+    basis = data.get("actual_basis", old.get("actual_basis", "unknown"))
+    if "actual_recipe" not in data and old.get("actual_recipe") and basis != old.get("actual_basis"):
+        raise HTTPException(422, "Re-enter the actual recipe when changing its mass or volume basis")
+    recipe = _clean_actual_recipe(basis, data.get("actual_recipe", old.get("actual_recipe", [])))
+    if last:
+        fid, timing = last["forecast_id"], last["timing"]
+        if data.get("forecast_id") and data["forecast_id"] != fid:
+            raise HTTPException(422, "A revised report must retain the original forecast")
+        forecast = conn.execute("SELECT * FROM blend_forecasts WHERE id=?", (fid,)).fetchone()
+    else:
+        if data.get("forecast_id"):
+            forecast = conn.execute("SELECT * FROM blend_forecasts WHERE blend_id=? AND id=?", (bid, data["forecast_id"])).fetchone()
+            if not forecast:
+                raise HTTPException(422, "Select a forecast belonging to this blend")
+        else:
+            forecast = None
+            if cid:
+                forecast = conn.execute("SELECT * FROM blend_forecasts WHERE blend_id=? AND timing='saved' "
+                                        "AND coa_high_water<? AND document_high_water<? ORDER BY version DESC LIMIT 1",
+                                        (bid, cid, lab["document_id"])).fetchone()
+            if not forecast:
+                forecast = _latest_forecast(conn, bid)
+        fid = forecast["id"] if forecast else None
+        if not forecast or forecast["timing"] != "saved":
+            timing = forecast["timing"] if forecast else "historical_unknown"
+        elif cid:
+            if forecast["document_high_water"] is None:
+                timing = "before_link_only"
+            else:
+                timing = ("before_coa_filing" if cid > forecast["coa_high_water"] and lab["document_id"] > forecast["document_high_water"]
+                          else "coa_already_filed")
+        else:
+            timing = "before_link_only"
+    predicted = json.loads(forecast["snapshot"]).get("predicted_specs") if forecast else []
+    # A partial amendment may add TSP without reprinting TSA. Keep the actual
+    # certificate untouched and label prior results separately in the comparison.
+    # Do not carry readings across unidentified/different draws or a sample-type correction.
+    carried = []
+    if (last and sample and sample == (old.get("sample_ref") or "").casefold()
+            and sample_type == old.get("sample_type") and meta.get("lot_ref") == old.get("lot_ref")
+            and meta.get("replicate_ref") == old.get("replicate_ref")):
+        incoming = {s["key"] for s in scoped}
+        carried = [s for s in (*old.get("carried_sediment", []), *(
+            {**s, "from_report_revision": last["revision"]} for s in old.get("measured_specs", [])
+        )) if s.get("key") in SEDIMENT_LABELS and s["key"] not in incoming
+            and (not s.get("sample_id") or s["sample_id"].casefold() == sample)]
+    snap = {**meta, "sample_type": sample_type, "actual_basis": basis, "actual_recipe": recipe,
+            "measured_specs": measured, **({"carried_sediment": carried} if carried else {}),
+            "deltas": _report_deltas(predicted or [], [*measured, *carried], meta.get("sample_ref"))}
+    if last and snap == old and cid == last["coa_id"]:
+        rid = last["id"]
+    else:
+        if last and prior and prior["id"] != last["id"]:
+            raise HTTPException(409, "This report has been revised; select its current revision")
+        rid = _insert(conn, "blend_reports", {"blend_id": bid, "forecast_id": fid, "series_key": key,
+                      "revision": (last["revision"] + 1) if last else 1, "timing": timing, "coa_id": cid,
+                      "snapshot": json.dumps(snap, ensure_ascii=False)})
+    conn.execute("UPDATE blends SET actual_coa_id=?,active_report_id=? WHERE id=?", (cid, rid, bid))
+
+
+def _blend_view(conn, row: dict, ds: domain.Dataset, t: date, *, history_detail=True) -> dict:
     bid = row["id"]
     comp_rows = [
         dict(r) for r in conn.execute(
@@ -4660,26 +5755,56 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
     )
 
     mv = ds.movements.get(row["movement_id"]) if row.get("movement_id") else None
-    backcast = None
-    if row.get("actual_coa_id"):
-        c_row = conn.execute("SELECT id, tank_id, sample_date, lab, specs FROM coas WHERE id = ?", (row["actual_coa_id"],)).fetchone()
-        if c_row:
-            act_sp = json.loads(c_row["specs"] or "[]")
-            backcast = {
-                "coa_id": c_row["id"],
-                "tank_id": c_row["tank_id"],
-                "sample_date": c_row["sample_date"],
-                "lab": c_row["lab"],
-                "deltas": blending.compute_backcast_deltas(pred["predicted_specs"], act_sp),
-            }
+    if history_detail:
+        forecasts = [_forecast_view(r) for r in conn.execute(
+            "SELECT * FROM blend_forecasts WHERE blend_id=? ORDER BY version", (bid,))]
+        report_rows = conn.execute("SELECT * FROM blend_reports WHERE blend_id=? ORDER BY id", (bid,))
+    else:
+        # Library cards only need the latest results and version labels. Load frozen source
+        # certificates and superseded revisions on opening the study, not for every library row.
+        forecasts = [dict(r) for r in conn.execute("SELECT id,version,model_version,timing,captured_at FROM blend_forecasts "
+                                                    "WHERE blend_id=? ORDER BY version", (bid,))]
+        report_rows = conn.execute("SELECT * FROM blend_reports WHERE id IN (SELECT MAX(id) FROM blend_reports "
+                                   "WHERE blend_id=? GROUP BY series_key) ORDER BY id", (bid,))
+    by_id = {f["id"]: f for f in forecasts}
+    reports = []
+    current_by_series = {}
+    for r in report_rows:
+        snap = json.loads(r["snapshot"])
+        f = by_id.get(r["forecast_id"]) or {}
+        if "deltas" not in snap:  # migrated records: compare only the values that actually survived
+            saved_specs = f.get("predicted_specs")
+            if not history_detail and f:
+                saved_specs = json.loads(conn.execute("SELECT snapshot FROM blend_forecasts WHERE id=?",
+                                                     (f["id"],)).fetchone()[0]).get("predicted_specs")
+            snap["deltas"] = _report_deltas(saved_specs or [], snap.get("measured_specs") or [])
+        if not history_detail:
+            snap.pop("measured_specs", None)
+            snap.pop("actual_recipe", None)
+        report = {**snap, **{k: r[k] for k in ("id", "coa_id", "series_key", "revision", "timing", "forecast_id", "recorded_at")},
+                  "forecast_version": f.get("version"), "model_version": f.get("model_version"),
+                  "comparable_property_count": sum(d.get("delta") is not None for d in snap["deltas"])}
+        current_by_series[r["series_key"]] = r["id"]
+        reports.append(report)
+    for r in reports:
+        r["is_current_revision"] = current_by_series[r["series_key"]] == r["id"]
+    backcast = next((r for r in reports if r["id"] == row.get("active_report_id")), None)
 
     return {
+        **pred,
         **row,
         "include_heel": bool(row["include_heel"]),
         "pinned": bool(row["pinned"]),
         "custom_limits": custom_lim,
         "model_config": model_cfg,
-        "predicted_specs": pred["predicted_specs"],
+        "predicted_specs": json.loads(row["predicted_specs"] or "[]"),
+        "current_prediction_specs": pred["predicted_specs"],
+        "current_model_version": _forecast_model_version(),
+        "forecast_versions": forecasts,
+        "history_detail": history_detail,
+        "latest_forecast_id": forecasts[-1]["id"] if forecasts else None,
+        "backcast_history": reports,
+        "identified_lot_count": len({r["lot_ref"].casefold() for r in reports if r["is_current_revision"] and r.get("lot_ref")}),
         "headline": pred["headline"],
         "evaluation": pred["evaluation"],
         "economics": pred["economics"],
@@ -4687,7 +5812,8 @@ def _blend_view(conn, row: dict, ds: domain.Dataset, t: date) -> dict:
         "total_bbl": pred["total_bbl"],
         "total_mt": pred["total_mt"],
         "profile": pred["profile"],
-        "components": pred["components"],
+        "components": [{**c, "specs": raw["specs"], "modeled_feedstock_family": c.get("feedstock_family"), **{k: raw.get(k) for k in db.COMPONENT_PROVENANCE}}
+                       for c, raw in zip(pred["components"], comps_out)],
         "raw_components": comps_out,
         "drift_items": drift_items,
         "has_drift": bool(drift_items),
@@ -4710,7 +5836,7 @@ def list_blends(status: str = ""):
             params = (status,)
         sql += " ORDER BY pinned DESC, updated_at DESC, id DESC"
         rows = [dict(r) for r in conn.execute(sql, params)]
-        return {"today": t.isoformat(), "blends": [_blend_view(conn, r, ds, t) for r in rows]}
+        return {"today": t.isoformat(), "blends": [_blend_view(conn, r, ds, t, history_detail=False) for r in rows]}
 
 
 @app.get("/api/blends/{blend_id}")
@@ -4729,13 +5855,16 @@ def create_blend(payload: dict = Body(...)):
     t = today()
     with db.session() as conn:
         with _writing(conn):
-            vals, comps = _clean_blend_payload(conn, payload)
+            vals, comps, pred = _clean_blend_payload(conn, payload)
             vals["blend_code"] = domain.next_blend_code(conn, vals["target_date"])
             bid = _insert(conn, "blends", vals)
             for c in comps:
                 c_row = {k: v for k, v in c.items() if not k.startswith("_")}
                 c_row["blend_id"] = bid
                 _insert(conn, "blend_components", c_row)
+            _capture_forecast(conn, bid, vals, pred, timing="with_result" if vals["actual_coa_id"] else "saved")
+            if vals["actual_coa_id"]:
+                _record_report(conn, bid, {"coa_id": vals["actual_coa_id"]})
         ds = domain.load(conn)
         row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (bid,)).fetchone())
         return _blend_view(conn, row, ds, t)
@@ -4749,14 +5878,28 @@ def update_blend(blend_id: int, payload: dict = Body(...)):
             existing = conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone()
             if not existing:
                 raise HTTPException(404, f"Blend {blend_id} not found")
-            vals, comps = _clean_blend_payload(conn, payload, dict(existing))
+            vals, comps, pred = _clean_blend_payload(conn, payload, dict(existing))
+            changed_forecast = bool(payload.keys() & {"components", "model_config", "custom_limits", "spec_profile",
+                                                      "target_total_bbl", "target_date", "receiving_tank_id", "blend_mode"})
+            if not changed_forecast:
+                vals["predicted_specs"] = existing["predicted_specs"]
             _update(conn, "blends", blend_id, vals)
+            if "actual_coa_id" in payload:
+                # Full blend saves echo the current link. Only a link change (or the explicit
+                # legacy link command) should snapshot a revised certificate or clear a manual report.
+                explicit_link = payload.keys() <= {"actual_coa_id", "status"}
+                if vals["actual_coa_id"] and (vals["actual_coa_id"] != existing["actual_coa_id"] or explicit_link):
+                    _record_report(conn, blend_id, {"coa_id": vals["actual_coa_id"]})
+                elif not vals["actual_coa_id"] and (existing["actual_coa_id"] or explicit_link):
+                    _update(conn, "blends", blend_id, {"active_report_id": None})
             if "components" in payload:
                 conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (blend_id,))
                 for c in comps:
                     c_row = {k: v for k, v in c.items() if not k.startswith("_")}
                     c_row["blend_id"] = blend_id
                     _insert(conn, "blend_components", c_row)
+            if changed_forecast:
+                _capture_forecast(conn, blend_id, vals, pred)
         ds = domain.load(conn)
         row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone())
         return _blend_view(conn, row, ds, t)
@@ -4783,12 +5926,13 @@ def duplicate_blend(blend_id: int, payload: dict = Body(default={})):
                 for k in (
                     "blend_mode", "target_date", "location", "target_grade", "spec_profile",
                     "custom_limits", "model_config", "receiving_tank_id", "include_heel",
-                    "sell_price_per_bbl", "predicted_specs", "notes",
+                    "sell_price_per_bbl", "predicted_specs", "notes", "quantity_entry_unit",
                 )
             }
             new_vals["name"] = str(payload.get("name") or f"{src_d['name']} (Copy)")[:100]
             new_vals["status"] = "potential"
-            new_vals["target_total_bbl"] = round(scale_bbl if scale_bbl else (src_d["target_total_bbl"] or old_tot), 2)
+            new_vals["target_total_bbl"] = (scale_bbl or src_d["target_total_bbl"] or
+                                            (None if src_d["quantity_entry_unit"] else round(old_tot, 2)))
             new_vals["blend_code"] = domain.next_blend_code(conn, new_vals["target_date"] or t.isoformat())
             new_vals["pinned"] = 0
             new_vals.update(_stamp())
@@ -4797,12 +5941,30 @@ def duplicate_blend(blend_id: int, payload: dict = Body(default={})):
                 nc = {k: oc[k] for k in oc if k not in ("id", "blend_id")}
                 nc["blend_id"] = new_id
                 nc["volume_bbl"] = round(float(oc["volume_bbl"] or 0.0) * ratio, 2)
-                if oc["input_unit"] != "PCT" and oc["input_qty"] is not None:
-                    nc["input_qty"] = round(float(oc["input_qty"]) * ratio, 3)
+                if scale_bbl and oc["input_qty"] is not None:
+                    nc["input_qty"] = (100 * nc["volume_bbl"] / scale_bbl if oc["input_unit"] == "PCT"
+                                       else float(oc["input_qty"]) * ratio)
                 _insert(conn, "blend_components", nc)
+            new_vals, _, pred = _clean_blend_payload(conn, {}, {**new_vals, "id": new_id})
+            _update(conn, "blends", new_id, {"predicted_specs": new_vals["predicted_specs"]})
+            _capture_forecast(conn, new_id, new_vals, pred)
         ds = domain.load(conn)
         row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (new_id,)).fetchone())
         return _blend_view(conn, row, ds, t)
+
+
+@app.post("/api/blends/{blend_id}/backcasts")
+def record_blend_report(blend_id: int, payload: dict = Body(...)):
+    with db.session() as conn:
+        with _writing(conn):
+            if not conn.execute("SELECT 1 FROM blends WHERE id=?", (blend_id,)).fetchone():
+                raise HTTPException(404, "Blend not found")
+            _record_report(conn, blend_id, payload)
+            # Hand blends/level samples aren't proof the study was executed.
+            updates = {"status": "executed"} if payload.get("sample_type") == "final_composite" else {}
+            _update(conn, "blends", blend_id, {**updates, **_stamp()})
+        row = dict(conn.execute("SELECT * FROM blends WHERE id=?", (blend_id,)).fetchone())
+        return _blend_view(conn, row, domain.load(conn), today())
 
 
 @app.post("/api/blends/{blend_id}/refresh-live")
@@ -4835,6 +5997,7 @@ def refresh_blend_live_specs(blend_id: int):
                     if live_c:
                         sp = live_c["specs"]
                         coa_id = live_c.get("id")
+                        c["source_evidence"] = "reported"
                     if c["source_kind"] == "HEEL":
                         max_bbl = max(float(vol_bbl or 0.0), round(max(0.0, tk_ctx["projected_bbl"]), 2))
                     elif row_d.get("blend_mode") != "what_if":
@@ -4843,10 +6006,12 @@ def refresh_blend_live_specs(blend_id: int):
                     u_row = conn.execute("SELECT specs FROM delivery_units WHERE id = ?", (c["delivery_unit_id"],)).fetchone()
                     if u_row:
                         sp = json.loads(u_row["specs"] or "[]")
+                        c["source_evidence"] = None
                 elif c.get("source_blend_id"):
-                    sb_row = conn.execute("SELECT predicted_specs FROM blends WHERE id = ?", (c["source_blend_id"],)).fetchone()
-                    if sb_row and sb_row["predicted_specs"]:
-                        sp = json.loads(sb_row["predicted_specs"] or "[]")
+                    latest = _latest_forecast(conn, c["source_blend_id"])
+                    if latest:
+                        sp = json.loads(latest["snapshot"]).get("predicted_specs") or []
+                        c["source_forecast_id"] = latest["id"]
                 updated_comps.append({
                     **c,
                     "coa_id": coa_id,
@@ -4856,13 +6021,14 @@ def refresh_blend_live_specs(blend_id: int):
                     "max_bbl": max_bbl,
                     "specs": sp,
                 })
-            vals, clean_c = _clean_blend_payload(conn, {"components": updated_comps}, row_d)
+            vals, clean_c, pred = _clean_blend_payload(conn, {"components": updated_comps}, row_d)
             _update(conn, "blends", blend_id, vals)
             conn.execute("DELETE FROM blend_components WHERE blend_id = ?", (blend_id,))
             for c in clean_c:
                 c_row = {k: v for k, v in c.items() if not k.startswith("_")}
                 c_row["blend_id"] = blend_id
                 _insert(conn, "blend_components", c_row)
+            _capture_forecast(conn, blend_id, vals, pred)
         ds2 = domain.load(conn)
         out_row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (blend_id,)).fetchone())
         return _blend_view(conn, out_row, ds2, t)
@@ -4876,6 +6042,21 @@ def delete_blend(blend_id: int):
             if cur.rowcount == 0:
                 raise HTTPException(404, f"Blend {blend_id} not found")
     return {"deleted": blend_id}
+
+
+@app.post("/api/charybdis/calc/allocation-preview")
+def charybdis_allocation_preview(payload: dict = Body(...)):
+    from . import allocation
+    with db.session() as conn:
+        data = payload.get("blend") or {}
+        bid = payload.get("blend_id") or data.get("id")
+        existing = conn.execute("SELECT * FROM blends WHERE id=?", (bid,)).fetchone() if bid else None
+        vals, comps, _ = _clean_blend_payload(conn, data, dict(existing) if existing else None)
+        if existing and "components" not in data:
+            comps = conn.execute("SELECT * FROM blend_components WHERE blend_id=?", (bid,))
+        preview, _ = allocation.plan(conn, int(payload.get("target_movement_id") or 0), payload.get("push_mode"),
+                                     allocation.draws(comps), vals["receiving_tank_id"], vals["target_total_bbl"])
+        return preview
 
 
 @app.post("/api/charybdis/push")
@@ -4892,6 +6073,7 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
         single-tank draw onto `target_movement_id` (satisfying Platts USGC 0.5%S Marine Fuel MOC hand-blend rules).
     """
     t = today()
+    from . import allocation
     mode = str(payload.get("push_mode") or "potential_transfer").strip().lower()
     blend_data = dict(payload.get("blend") or {})
     blend_id = payload.get("blend_id") or blend_data.get("id")
@@ -4903,7 +6085,7 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                 existing = conn.execute("SELECT * FROM blends WHERE id = ?", (int(blend_id),)).fetchone()
                 if not existing:
                     raise HTTPException(404, f"Blend {blend_id} not found")
-                vals, comps = _clean_blend_payload(conn, blend_data, dict(existing))
+                vals, comps, pred = _clean_blend_payload(conn, blend_data, dict(existing))
                 bid = int(blend_id)
                 _update(conn, "blends", bid, vals)
                 if "components" in blend_data:
@@ -4913,7 +6095,7 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                         cr["blend_id"] = bid
                         _insert(conn, "blend_components", cr)
             else:
-                vals, comps = _clean_blend_payload(conn, blend_data)
+                vals, comps, pred = _clean_blend_payload(conn, blend_data)
                 vals["blend_code"] = domain.next_blend_code(conn, vals["target_date"])
                 bid = _insert(conn, "blends", vals)
                 for c in comps:
@@ -4921,14 +6103,19 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                     cr["blend_id"] = bid
                     _insert(conn, "blend_components", cr)
 
+            cid = vals["actual_coa_id"]
+            if blend_id and cid and cid != existing["actual_coa_id"]:
+                _record_report(conn, bid, {"coa_id": cid})
+            elif blend_id and not cid and existing["actual_coa_id"]:
+                _update(conn, "blends", bid, {"active_report_id": None})
+            _capture_forecast(conn, bid, vals, pred, timing="with_result" if not blend_id and cid else "saved")
+            if not blend_id and cid:
+                _record_report(conn, bid, {"coa_id": cid})
             b_row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (bid,)).fetchone())
             c_rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM blend_components WHERE blend_id = ? ORDER BY sort_order, id", (bid,)
             )]
-            tank_draws: dict[str, float] = {}
-            for cr in c_rows:
-                if cr["source_kind"] == "TANK" and cr["tank_id"] and float(cr["volume_bbl"] or 0.0) > 0:
-                    tank_draws[cr["tank_id"]] = tank_draws.get(cr["tank_id"], 0.0) + float(cr["volume_bbl"])
+            tank_draws = allocation.draws(c_rows)
 
             move_date = b_row["target_date"] or t.isoformat()
             loc = b_row["location"] or "BOSTCO"
@@ -4980,7 +6167,8 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                     "unit_type": "TRANSFER",
                     "name": f"Blend → {recv_tank} ({b_row['blend_code']})",
                     "volume_bbl": round(float(b_row["target_total_bbl"] or tot_xfer), 2),
-                    "sample_date": move_date if move_date <= t.isoformat() else None,
+                    "sample_date": None,
+                    "lab": "CHARYBDIS PREDICTED",
                     "specs": b_row["predicted_specs"],
                     "notes": f"Predicted blend quality from Charybdis ({b_row['name']})",
                     "sort_order": 1,
@@ -5030,21 +6218,25 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
 
             elif mode == "allocate_existing":
                 target_mid = int(payload.get("target_movement_id") or 0)
-                _movement_or_404(conn, target_mid)
-                if not tank_draws:
-                    raise HTTPException(422, "Add at least one Shore Tank stream with positive barrels to allocate")
-                # Replace unactualized outbound tank legs on target movement
-                conn.execute(
-                    "DELETE FROM tank_legs WHERE movement_id = ? AND actual_bbl IS NULL AND COALESCE(planned_bbl, 0) <= 0",
-                    (target_mid,),
-                )
-                for tid, v in tank_draws.items():
-                    _insert(conn, "tank_legs", {
-                        "movement_id": target_mid,
-                        "tank_id": tid,
-                        "planned_bbl": -round(v, 2),
-                        "notes": f"Charybdis {b_row['blend_code']}",
-                    })
+                allocation.apply(conn, target_mid, mode, tank_draws, recv_tank, b_row["target_total_bbl"],
+                                 payload, f"Charybdis {b_row['blend_code']}")
+                if _movement_or_404(conn, target_mid)["movement_type"] == "TANK TRANSFER":
+                    from . import quality_evidence
+                    prior = [dict(r) for r in conn.execute(
+                        "SELECT * FROM delivery_units WHERE movement_id=? AND unit_type='TRANSFER' AND document_id IS NULL",
+                        (target_mid,)) if quality_evidence.predicted(dict(r))]
+                    prediction = {
+                        "name": f"Blend → {recv_tank} ({b_row['blend_code']})",
+                        "sample_date": None, "volume_bbl": b_row["target_total_bbl"],
+                        "specs": b_row["predicted_specs"], "lab": "CHARYBDIS PREDICTED",
+                        "notes": f"Predicted blend quality from Charybdis ({b_row['name']})", **_stamp(),
+                    }
+                    same = next((r for r in prior if b_row["blend_code"] in r["name"]), None)
+                    existing = same or (prior[0] if len(prior) == 1 else None)
+                    if existing:
+                        _update(conn, "delivery_units", existing["id"], prediction)
+                    else:
+                        _insert(conn, "delivery_units", {**prediction, "movement_id": target_mid, "unit_type": "TRANSFER"})
                 created_mid = target_mid
                 _touch(conn, target_mid)
 
@@ -5064,6 +6256,16 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                     out_loc = target_m["location"]
                     out_pot = int(bool(target_m["is_potential"]))
                     out_code = target_m["move_code"]
+                    previous = conn.execute(
+                        "SELECT move_code FROM movements WHERE movement_type='TANK TRANSFER' "
+                        "AND (notes=? OR (description LIKE ? AND notes=?)) LIMIT 1",
+                        (f"Charybdis pre-load transfer for movement {target_mid}",
+                         f"Pre-blend for {out_code} (%) → %",
+                         "Pre-load in-tank blend to certify shore tank COA (Platts USGC 0.5%S MOC rule)"),
+                    ).fetchone()
+                    if previous:
+                        raise HTTPException(409, f"{out_code} already has pre-blend {previous['move_code']}. "
+                                            "Open that transfer to revise its allocation.")
                 else:
                     m_type = str(payload.get("movement_type") or "BARGE").strip().upper()
                     cp = str(payload.get("counterparty") or "").strip() or None
@@ -5110,7 +6312,7 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                     "location": out_loc,
                     "description": f"Pre-blend for {out_code} ({b_row['blend_code']}) → {recv_tank}",
                     "inspector": "N/A",
-                    "notes": "Pre-load in-tank blend to certify shore tank COA (Platts USGC 0.5%S MOC rule)",
+                    "notes": f"Charybdis pre-load transfer for movement {target_mid}",
                     "sort_order": _end_of_day(conn, xfer_day),
                 }, required=("move_date", "movement_type", "location"))
                 mv_vals["move_code"] = domain.next_move_code(conn, xfer_day)
@@ -5133,7 +6335,7 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                     "unit_type": "TRANSFER",
                     "name": f"{b_row['blend_code']} → {recv_tank}",
                     "volume_bbl": tot_xfer,
-                    "sample_date": xfer_day,
+                    "sample_date": None,
                     "lab": "CHARYBDIS PREDICTED",
                     "specs": b_row["predicted_specs"],
                     "notes": f"Predicted post-blend specs for {b_row['name']}",
@@ -5143,16 +6345,12 @@ def charybdis_push_to_schedule(payload: dict = Body(...)):
                 _touch(conn, secondary_mid)
 
                 # Step 2: Single-tank outbound draw on target_mid
-                conn.execute(
-                    "DELETE FROM tank_legs WHERE movement_id = ? AND actual_bbl IS NULL AND COALESCE(planned_bbl, 0) <= 0",
-                    (target_mid,),
-                )
-                _insert(conn, "tank_legs", {
-                    "movement_id": target_mid,
-                    "tank_id": recv_tank,
-                    "planned_bbl": -load_vol,
-                    "notes": f"Single-tank load after {mv_vals['move_code']} ({b_row['blend_code']})",
-                })
+                allocation.apply(conn, target_mid, mode, tank_draws, recv_tank, load_vol, payload,
+                                 f"Single-tank load after {mv_vals['move_code']} ({b_row['blend_code']})")
+                # The load follows the actual scheduled transfer. Don't displace
+                # a predecessor the operator has already selected for this lifting.
+                conn.execute("UPDATE movements SET depends_on_id=? WHERE id=? AND depends_on_id IS NULL",
+                             (secondary_mid, target_mid))
                 created_mid = target_mid
                 _touch(conn, target_mid)
             else:
@@ -5180,7 +6378,7 @@ def _extract_movement_doc_milestones(conn, movement_id: int, ds) -> dict:
     row = _movement_or_404(conn, movement_id)
     tank_ids = [t["id"] for t in ds.tanks]
     inspectors = ds.added.get("inspectors", ())
-    merged: dict = {}
+    out = ir.result()
     for doc in ds.docs.get(movement_id, []):
         try:
             msg = _message_for(doc)
@@ -5191,22 +6389,20 @@ def _extract_movement_doc_milestones(conn, movement_id: int, ds) -> dict:
         kind = intake.detect(msg, tank_ids, inspectors)
         if kind == "t4":
             tn = intake.parse_t4(msg, tank_ids, inspectors)
-            if tn.created_at and "nominated_at" not in merged:
-                merged["nominated_at"] = tn.created_at.strftime("%Y-%m-%dT%H:%M")
+            ms = {"nominated_at": tn.created_at.strftime("%Y-%m-%dT%H:%M")} if tn.created_at else {}
         else:
             ms = intake.extract_milestones(msg, tank_ids)
-            for k, v in ms.items():
-                if v is not None and (k not in merged or k in ("completed_at", "departed_at", "line_cleared_at")):
-                    merged[k] = v
-    updates = {
-        k: v for k, v in merged.items()
-        if k in FIELDS["movements"] and row.get(k) in (None, "")
-    }
-    if updates:
-        updates.update(_stamp())
-        _update(conn, "movements", movement_id, updates)
-        sharing.caller().touched.add(movement_id)
-    return {k: v for k, v in updates.items() if k not in ("updated_at", "updated_by")}
+        if not ms:
+            continue
+        ref = ir.document(doc, row)
+        ir.linked(conn, out, ref)
+        fills, conflicts = ir.reconcile(conn, ref, row, ms)
+        row.update({e["field"]: e["incoming"] for e in fills})
+        out["changed"].extend(fills)
+        out["review"].extend({**e, "kind": "t4" if kind == "t4" else "inspector"} for e in conflicts)
+    if out["changed"]:
+        _touch(conn, movement_id)
+    return out
 
 
 @app.post("/api/movements/{movement_id}/extract-milestones")
@@ -5214,8 +6410,9 @@ def extract_movement_milestones(movement_id: int):
     with db.session() as conn:
         ds = domain.load(conn)
         with _writing(conn):
-            applied = _extract_movement_doc_milestones(conn, movement_id, ds)
-        return {"movement_id": movement_id, "applied": applied, "movement": movement_detail(conn, movement_id)}
+            out = _extract_movement_doc_milestones(conn, movement_id, ds)
+        return {"movement_id": movement_id, "integration": out, "applied": {e["field"]: e["incoming"] for e in out["changed"]},
+                "movement": movement_detail(conn, movement_id)}
 
 
 @app.post("/api/terminal/backfill-milestones")
@@ -5223,6 +6420,7 @@ def backfill_all_milestones():
     """Scan filed emails/PDFs across movements and backfill any blank operational timestamps."""
     updated_moves = 0
     fields_filled = 0
+    results = []
     with db.session() as conn:
         ds = domain.load(conn)
         with _writing(conn):
@@ -5230,10 +6428,11 @@ def backfill_all_milestones():
                 if mid not in ds.movements:
                     continue
                 applied = _extract_movement_doc_milestones(conn, mid, ds)
-                if applied:
+                results.append(applied)
+                if applied["changed"]:
                     updated_moves += 1
-                    fields_filled += len(applied)
-    return {"movements_updated": updated_moves, "fields_filled": fields_filled}
+                    fields_filled += len(applied["changed"])
+    return {"movements_updated": updated_moves, "fields_filled": fields_filled, "integration": ir.merge(*results)}
 
 
 @app.post("/api/movements/{movement_id}/delays")
@@ -5352,8 +6551,8 @@ async def import_bostco_line_segments(
 
     results = []
     with db.session() as conn:
-        ds = domain.load(conn)
         with _writing(conn):
+            ds = domain.load(conn)
             for fname, text in csv_items:
                 if not bostco.is_line_segment_csv(fname, text):
                     raise HTTPException(
@@ -5368,10 +6567,15 @@ async def import_bostco_line_segments(
                     imported_by=sharing.caller().name,
                     auto_link=True,
                 )
+                for mid in {e["movement_id"] for e in res["integration"]["changed"] + [
+                        e for e in res["integration"]["linked"] if e["new"]]}:
+                    _touch(conn, mid)
                 results.append(res)
                 ds = domain.load(conn)
     return {
         "results": results,
+        "integration": ir.merge(*(r["integration"] for r in results)),
+        "rows_updated": sum(r["rows_updated"] for r in results),
         "rows_inserted": sum(r["rows_inserted"] for r in results),
         "rows_skipped": sum(r["rows_skipped"] for r in results),
         "auto_linked_orders": sum(r["auto_linked_orders"] for r in results),
@@ -5386,10 +6590,13 @@ def link_bostco_order(order_nbr: int, payload: dict = Body(...)):
         with _writing(conn):
             if mid is not None:
                 _movement_or_404(conn, mid)
-            bostco.link_portal_order(conn, order_nbr, mid, fill_milestones=bool(payload.get("fill_milestones", True)))
+            try:
+                res = bostco.link_portal_order(conn, order_nbr, mid, fill_milestones=bool(payload.get("fill_milestones", True)))
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
             if mid is not None:
                 _touch(conn, mid)
-    return {"order_nbr": order_nbr, "movement_id": mid}
+    return res
 
 
 @app.post("/api/bostco/dock-log/import")
@@ -5462,6 +6669,92 @@ def link_bostco_dock_log(log_id: int, payload: dict = Body(...)):
             if mid is not None:
                 _touch(conn, mid)
     return res
+
+
+def _import_source_review(conn, source, sid, kind=None):
+    """Rebuild discrepancies from current evidence. Neither client-supplied values nor stale links are trusted."""
+    out, ops = ir.result(), {}
+    if source == "dock":
+        row = conn.execute("SELECT * FROM bostco_dock_logs WHERE id=?", (sid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Dock visit not found")
+        entry = bostco_dock_log._hydrate_dock_row(dict(row))
+        mid = entry["movement_id"]
+        if not mid:
+            out["review"].append({**bostco_dock_log.dock_ref(sid, entry),
+                                  "candidates": bostco_dock_log.score_movement_candidates(conn, entry)})
+            return out, ops
+        m = _movement_or_404(conn, mid)
+        ref = bostco_dock_log.dock_ref(sid, entry, m)
+        values = bostco_dock_log.dock_observations(entry, m)
+    elif source == "line":
+        try:
+            events, values = bostco.order_observations(conn, sid)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from None
+        mids = {e["movement_id"] for e in events if e["movement_id"]}
+        if len(mids) != 1:
+            ds = domain.load(conn)
+            order = next(o for o in bostco.portal_orders_rollup(conn, ds) if o["order_nbr"] == sid)
+            out["review"].append({**ir.source("line", sid, f"Order {sid}"), "candidates": order["candidates"]})
+            return out, ops
+        m = _movement_or_404(conn, mids.pop())
+        ref = ir.source("line", sid, f"Order {sid}", m)
+    elif source == "document":
+        doc = _doc_or_404(conn, sid)
+        if not doc["movement_id"]:
+            return out, ops
+        m = _movement_or_404(conn, doc["movement_id"])
+        ref = ir.document(doc, m)
+        try:
+            message = _message_for(doc)
+        except mailread.Unreadable as exc:
+            raise HTTPException(422, str(exc)) from None
+        if not message:
+            raise HTTPException(422, "Document cannot be read")
+        p = intake.propose(message, domain.load(conn), choice=m["id"], kind=kind, today=today())
+        changes, _, conflicts = _doc_plan(conn, doc, p, m)
+        out["review"].extend(e for e in changes if e["conflict"])
+        out["review"].extend({**e, "kind": p.kind} for e in conflicts)
+        ops = {c.id: c.ops for c in p.changes}
+        ir.linked(conn, out, ref)
+        return out, ops
+    else:
+        raise HTTPException(422, "Unknown evidence source")
+    ir.linked(conn, out, ref)
+    _, out["review"] = ir.reconcile(conn, ref, m, values, write=False)
+    return out, ops
+
+
+@app.get("/api/import-review/{source}/{sid}")
+def review_import_source(source: str, sid: int, kind: str | None = None):
+    with db.session() as conn:
+        out, _ = _import_source_review(conn, source, sid, kind)
+        return {"integration": out}
+
+
+@app.post("/api/import-review/{source}/{sid}")
+def resolve_import_source(source: str, sid: int, payload: dict = Body(...)):
+    decision = payload.get("decision")
+    if decision not in ("keep", "use"):
+        raise HTTPException(422, "Choose Keep current or Use source")
+    with db.session() as conn, _writing(conn):
+        out, ops = _import_source_review(conn, source, sid, payload.get("kind"))
+        row = next((e for e in out["review"] if e.get("token") and e["token"] == payload.get("token")), None)
+        if not row:
+            raise HTTPException(409, "This comparison has changed. Reopen Review for the current values.")
+        if decision == "keep":
+            ir.keep(conn, row)
+        elif row["field"] in ops:
+            for op in ops[row["field"]]:
+                _apply_operation(conn, row["movement_id"], op)
+        else:
+            ir.apply_field(conn, row)
+        _touch(conn, row["movement_id"])
+        fresh, _ = _import_source_review(conn, source, sid, payload.get("kind"))
+        if decision == "use":
+            fresh["changed"].append(row)
+        return {"integration": fresh}
 
 
 @app.get("/api/terminal/overview")

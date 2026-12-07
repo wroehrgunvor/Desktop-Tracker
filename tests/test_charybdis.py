@@ -155,7 +155,8 @@ class CharybdisMathAndSolverTest(unittest.TestCase):
             objective="min_cost",
             target_total_bbl=45000.0,
             whole_railcars=True,
-            spec_profile="USGC_MF_05",
+            spec_profile="CUSTOM",
+            custom_limits={"sulfur": {"max": 0.50}, "visc50": {"min": 30, "max": 380}},
         )
         self.assertEqual(opt["status"], "optimal")
         pred = opt["prediction"]
@@ -612,13 +613,16 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             codes = [a["code"] for a in ev["evaluation"]["alerts"]]
             self.assertNotIn("exceeds_pumpable", codes)
             self.assertIn("strip_zone", codes)
-            self.assertEqual(ev["evaluation"]["status"], "ok")
+            self.assertEqual(ev["evaluation"]["status"], "warn")
+            self.assertEqual(ev["evaluation"]["by_key"]["tsp"]["status"], "unverified")
+            self.assertEqual(ev["evaluation"]["by_key"]["sulfur"]["status"], "ok")
 
             # LP Optimizer can drain 30-2 up to 13,800 bbl (well past the 9,000 bbl above_min_circ limit!)
             opt = c.post("/api/charybdis/calc/optimize", json={
                 "blend_mode": "inline_out",
                 "target_date": "2026-11-25",
-                "spec_profile": "USGC_MF_05",
+                "spec_profile": "CUSTOM",
+                "custom_limits": {"sulfur": {"max": 0.50}, "visc50": {"min": 30, "max": 380}},
                 "objective": "min_cost",
                 "target_total_bbl": 20000,
                 "components": [
@@ -684,9 +688,15 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
         ]
 
         base = blending.predict_blend(comps, spec_profile="CUSTOM", custom_limits={"sulfur": {"max": 0.50}})
-        # Default normalize: alsi stays 60.0 because only Heavy Slurry reported it; sediment <0.10 -> 0.10 at_limit
+        # A sediment bound is never a scalar, even under the default at_limit policy.
         self.assertAlmostEqual(base["headline"]["alsi"], 60.0, places=1)
-        self.assertAlmostEqual(base["headline"]["sediment"], 0.10, places=2)
+        self.assertNotIn("sediment", base["headline"])
+        baseline = base["sediment_evidence"]["sediment"]
+        self.assertEqual((baseline["evidence"], baseline["method"], baseline["bound_kind"], baseline["value"]),
+                         ("baseline", "unspecified", "upper", "≤0.1"))
+        heavy_mass = 25000 * base["components"][0]["sg"]
+        cutter_mass = 20000 * base["components"][1]["sg"]
+        self.assertAlmostEqual(baseline["coverage_mass_pct"], 100 * heavy_mass / (heavy_mass + cutter_mass))
         self.assertLess(base["headline"]["visc50"], base["headline"]["visc50_linear"])
 
         # Adjusted assumptions: linear viscosity, zero_trace dilution, zero censored, 0.25% shrinkage, +0.02% sulfur bias
@@ -706,7 +716,8 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
         self.assertAlmostEqual(adj["headline"]["visc50"], base["headline"]["visc50_linear"] + 5.0, places=1)
         self.assertAlmostEqual(adj["headline"]["sulfur"], base["headline"]["sulfur"] + 0.02, places=3)
         self.assertLess(adj["headline"]["alsi"], 40.0)  # diluted by clean cutter mass!
-        self.assertAlmostEqual(adj["headline"]["sediment"], 0.0, places=2)  # <0.10 treated as 0
+        self.assertNotIn("sediment", adj["headline"])
+        self.assertEqual(adj["sediment_evidence"]["sediment"], baseline)  # no zero substitution or dilution
         self.assertAlmostEqual(adj["total_bbl"], 45000.0 * (1.0 - 0.0025), places=1)
 
     def test_charybdis_blend_export_xlsx(self):
@@ -1449,6 +1460,9 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
 
         lsfo_clean = mk_tank("Tank LSFO (0.28% S)", 15.0, 180.0, 0.28, vol=0.0, max_bbl=50000.0)
         hsfo_heavy = mk_tank("Tank HSFO (2.50% S)", 12.2, 280.0, 2.50, vol=0.0, max_bbl=50000.0)
+        # Isolate commercial grade selection from lab-only constraints.
+        lsfo = {"spec_profile": "CUSTOM", "custom_limits": {"sulfur": {"max": .5}, "visc50": {"min": 30, "max": 380}}}
+        hsfo = {"spec_profile": "CUSTOM", "custom_limits": {"sulfur": {"max": 3.5}, "visc50": {"max": 380}}}
 
         # 1) LSFO target (<= 0.50% S, buffered aim 0.48% S): solver actively upgrades HSFO into LSFO (~9% HSFO!)
         for obj_name in ("min_cost", "min_change", "max_volume"):
@@ -1457,7 +1471,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
                 objective=obj_name,
                 volume_mode="free" if obj_name == "max_volume" else "exact",
                 target_total_bbl=None if obj_name == "max_volume" else 30000.0,
-                spec_profile="USGC_MF_05",
+                **lsfo,
             )
             self.assertEqual(res_lsfo["status"], "optimal")
             self.assertEqual(res_lsfo["target_grade"], "LSFO")
@@ -1477,7 +1491,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             [hsfo_offspec_visc, hsfo_thin, lsfo_thinner],
             objective="min_change",
             target_total_bbl=30000.0,
-            spec_profile="USGC_HSFO",
+            **hsfo,
         )
         self.assertEqual(res_hsfo_mc["status"], "optimal")
         self.assertEqual(res_hsfo_mc["target_grade"], "HSFO")
@@ -1490,7 +1504,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             [hsfo_thin, lsfo_thinner],
             objective="max_volume",
             volume_mode="free",
-            spec_profile="USGC_HSFO",
+            **hsfo,
         )
         self.assertEqual(res_hsfo_mv["status"], "optimal")
         self.assertEqual(res_hsfo_mv["prediction"]["components"][1]["volume_bbl"], 0.0)
@@ -1501,7 +1515,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             [hsfo_thin, lsfo_thinner],
             objective="min_cost",
             target_total_bbl=30000.0,
-            spec_profile="USGC_HSFO",
+            **hsfo,
         )
         self.assertEqual(res_hsfo_cost["prediction"]["components"][1]["volume_bbl"], 0.0)
 
@@ -1510,7 +1524,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             [hsfo_offspec_visc, lsfo_thinner],
             objective="min_cost",
             target_total_bbl=30000.0,
-            spec_profile="USGC_HSFO",
+            **hsfo,
         )
         self.assertEqual(res_hsfo_req["status"], "optimal")
         self.assertGreater(res_hsfo_req["lsfo_in_hsfo_bbl"], 0.0)
@@ -1523,7 +1537,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             [expensive_hsfo, cheap_distressed_lsfo],
             objective="min_cost",
             target_total_bbl=30000.0,
-            spec_profile="USGC_HSFO",
+            **hsfo,
         )
         self.assertAlmostEqual(res_priced["prediction"]["components"][1]["volume_bbl"], 30000.0, delta=5.0)
 
@@ -1532,7 +1546,7 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             r_api = c.post("/api/charybdis/calc/optimize", json={
                 "blend_mode": "what_if",
                 "target_date": "2026-11-25",
-                "spec_profile": "USGC_MF_05",
+                **lsfo,
                 "objective": "min_cost",
                 "target_total_bbl": 30000.0,
                 "components": [lsfo_clean, hsfo_heavy],
@@ -1887,7 +1901,8 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
                 # 3) Optimize Blend B cleanly (source_blend_id component behaves like any blendable stream)
                 r_opt = c.post("/api/charybdis/calc/optimize", json={
                     "blend_mode": "what_if",
-                    "spec_profile": "USGC_MF_05",
+                    "spec_profile": "CUSTOM",
+                    "custom_limits": {"sulfur": {"max": 0.50}, "visc50": {"min": 30, "max": 380}},
                     "objective": "min_cost",
                     "target_total_bbl": 40000.0,
                     "components": blend_b["raw_components"],
@@ -1942,6 +1957,34 @@ class CharybdisApiAndUpgradeTest(unittest.TestCase):
             finally:
                 for cid in reversed(created_ids):
                     c.delete(f"/api/blends/{cid}")
+
+
+    def test_16_edited_nested_sediment_stays_an_assumption_on_save_and_reload(self):
+        created = []
+        with self.TestClient(self.app) as c:
+            try:
+                def save(name, comps):
+                    res = c.post("/api/blends", json={"name": name, "blend_mode": "what_if", "components": comps})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    blend = res.json()
+                    created.append(blend["id"])
+                    return blend
+                source = save("Lab-derived base", [{"source_kind": "ADHOC", "volume_bbl": 100,
+                                                    "specs": [{"key": "tsp", "value": ".12"}]}])
+                prior = next(r for r in source["predicted_specs"] if r["key"] == "tsp")
+                self.assertEqual(prior["coverage_mass_pct"], 100)
+                edited = {**prior, "value": ".02", "evidence": "assumption"}
+                saved = save("Edited nested base", [{"source_kind": "BLEND", "source_blend_id": source["id"],
+                                                     "volume_bbl": 100, "specs": [edited]}])
+                for blend in (saved, c.get(f"/api/blends/{saved['id']}").json()):
+                    entry = next(r for r in blend["raw_components"][0]["specs"] if r["key"] == "tsp")
+                    self.assertEqual(entry["value"], ".02")
+                    self.assertIn(entry["evidence"], ("assumption", "assumed"))
+                    self.assertEqual(entry.get("coverage_mass_pct", 0), 0)
+                    self.assertNotIn("tsp", {r["key"] for r in blend["predicted_specs"]})
+            finally:
+                for bid in reversed(created):
+                    c.delete(f"/api/blends/{bid}")
 
 
 if __name__ == "__main__":

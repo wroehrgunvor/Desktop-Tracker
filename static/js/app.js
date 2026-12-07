@@ -2,27 +2,85 @@ import { get, post, upload, CLIENT } from './api.js';
 import { initBus, onBus } from './bus.js';
 import { state, loadMeta, refreshBoard, on } from './state.js';
 import { toast, isTyping, fmtDateTime } from './util.js';
-import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate, addMovement } from './board.js';
+import { initBoard, boardKey, focusSearch, scrollToToday, showOnBoard, filterToDate, addMovement, boardContext, restoreBoard } from './board.js';
 import { clearSelection, selection } from './cells.js';
-import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, summarizeUpload } from './drawer.js';
-import { initMonthEnd, openMonthEndDrawer } from './monthend.js';
+import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, drawerContext, summarizeUpload } from './drawer.js';
+import { initMonthEnd, openMonthEndDrawer, monthEndDraft } from './monthend.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
 import { initProjection, showProjection, projectionKey } from './projection.js';
+import { closeTank, openTank, openTankId, openTankContext } from './tankdetail.js';
 import { initTodo, showTodo } from './todo.js';
-import { initTerms, showTerms, focusTerm } from './terms.js';
-import { initCoas, showCoas, focusCoaTracker } from './coas.js';
+import { initTerms, showTerms, focusTerm, termsContext, restoreTerms } from './terms.js';
+import { initCoas, showCoas, focusCoaTracker, coaContext, restoreCoas } from './coas.js';
 import { initAdjust, openAdjustModal } from './adjust.js';
 import { initCharybdis, showCharybdis, openOrRouteCharybdis, isCharybdisPopout, exportCharybdisXlsx } from './charybdis.js';
 import {
-  initTerminal, showTerminal, openOrRouteTerminal, isTerminalPopout,
+  initTerminal, showTerminal, openOrRouteTerminal, isTerminalPopout, terminalContext, restoreTerminal,
   exportTerminalXlsx, uploadLineSegmentCsvFiles, isBostcoDockSchedulerText, importDockSchedulerText,
 } from './terminal.js';
 import { settingsModal, helpModal, closeTopModal } from './modals.js';
 import { startSession, startLive, isRemote, downloadSnapshot } from './share.js';
 
 const VIEWS = ['board', 'tanks', 'todo', 'terms', 'coas', 'charybdis', 'terminal'];
+const names = { board: 'Operations Board', tanks: 'Tank Projection', todo: 'To Do', terms: 'Term Contracts', coas: 'COAs', charybdis: 'Charybdis', terminal: 'Terminal' };
+const trail = [];
+let routeRevision = 0;
+function updateBack() {
+  const prev = trail.at(-1);
+  document.getElementById('route-bar').classList.toggle('hidden', !prev);
+  if (prev) document.getElementById('route-back').textContent = `← Back to ${prev.month || (prev.id ? 'movement' : names[prev.view])}`;
+}
+function handoff(view, skipLoad = false) {
+  const holder = document.getElementById(`view-${state.view}`);
+  const scrolls = [holder, ...holder.querySelectorAll('*')].filter(e => e.scrollTop || e.scrollLeft)
+    .map(e => {
+      const selector = e === holder ? null : e.tagName + [...e.classList].map(c => `.${CSS.escape(c)}`).join('');
+      return { e, selector, index: selector ? [...holder.querySelectorAll(selector)].indexOf(e) : 0,
+        y: e.scrollTop, x: e.scrollLeft };
+    });
+  trail.push({ view: state.view, id: state.drawerId, month: state.drawerMonth, scrolls,
+    draft: state.drawerMonth ? monthEndDraft() : null,
+    drawer: state.drawerId ? drawerContext() : null,
+    board: state.view === 'board' ? boardContext() : null,
+    term: state.view === 'terms' ? termsContext() : null, coa: state.view === 'coas' ? coaContext() : null,
+    terminal: state.view === 'terminal' ? terminalContext() : null,
+    tank: state.view === 'tanks' ? openTankId() : null, tankContext: state.view === 'tanks' ? openTankContext() : null,
+    top: document.querySelector('#drawer .drawer-body')?.scrollTop || 0 });
+  setView(view, true, skipLoad);
+}
+async function back() {
+  const prev = trail.pop();
+  if (!prev) return;
+  // Views stay mounted; returning doesn't reset their filters, selection or scroll.
+  setView(prev.view, true, true);
+  const revision = routeRevision;
+  if (prev.board && JSON.stringify(prev.board) !== JSON.stringify(boardContext())) restoreBoard(prev.board);
+  if (prev.term && JSON.stringify(prev.term) !== JSON.stringify(termsContext())) await restoreTerms(prev.term);
+  if (prev.coa && JSON.stringify(prev.coa) !== JSON.stringify(coaContext())) await restoreCoas(prev.coa);
+  if (prev.terminal && JSON.stringify(prev.terminal) !== JSON.stringify(terminalContext())) await restoreTerminal(prev.terminal);
+  if (prev.view === 'tanks') {
+    if (!prev.tank) closeTank();
+    else if (openTankId() !== prev.tank || JSON.stringify(prev.tankContext) !== JSON.stringify(openTankContext()))
+      await openTank(prev.tank, prev.tankContext);
+  }
+  if (revision !== routeRevision) return;
+  if (prev.id) await openDrawer(prev.id, null, prev.drawer);
+  if (prev.month) await openMonthEndDrawer(prev.month, prev.draft);
+  if (revision !== routeRevision) return;
+  const body = document.querySelector('#drawer .drawer-body');
+  if (body) body.scrollTop = prev.top;
+  const holder = document.getElementById(`view-${prev.view}`);
+  prev.scrolls.forEach(({ e, selector, index, y, x }) => {
+    const node = e.isConnected ? e : selector && holder.querySelectorAll(selector)[index];
+    if (node) { node.scrollTop = y; node.scrollLeft = x; }
+  });
+}
 
-function setView(view) {
+function setView(view, nested = false, skipLoad = false) {
+  routeRevision++;
+  if (!nested) trail.length = 0;
+  updateBack();
+  closeDrawer();
   state.view = view;
   for (const v of VIEWS) {
     document.getElementById(`view-${v}`).classList.toggle('active', v === view);
@@ -39,7 +97,7 @@ function setView(view) {
         ? 'Download an unlocked Delay, Milestone, Portal Audit & Throughput Evidence workbook (.xlsx)'
         : 'Write the read-only Excel snapshot for the team';
   }
-  if (view !== 'board') closeDrawer();
+  if (skipLoad) return;
   if (view === 'tanks') showProjection();
   if (view === 'todo') showTodo();
   if (view === 'terms') showTerms();
@@ -182,6 +240,7 @@ function onKey(e) {
   if (e.key === 'Escape') {
     if (closeTopModal()) { e.preventDefault(); return; }
     if (isDrawerOpen()) { closeDrawer(); e.preventDefault(); return; }
+    if (trail.length) { back(); e.preventDefault(); return; }
     if (isTyping(e)) { e.target.blur(); return; }
     if (state.view === 'tanks' && projectionKey(e)) { e.preventDefault(); return; } // one tank -> all tanks
     if (state.view === 'board' && selection()) clearSelection(); // back to the app shortcuts
@@ -192,7 +251,7 @@ function onKey(e) {
   // The schedule gets the key first: arrows, Enter, typing into the cell under the cursor, Ctrl+Z.
   // Enter and Space on a focused button still press that button.
   const onButton = (e.key === 'Enter' || e.key === ' ') && e.target.closest?.('button, a, summary');
-  if (state.view === 'board' && !onButton && boardKey(e)) { e.preventDefault(); return; }
+  if (state.view === 'board' && !isDrawerOpen() && !onButton && boardKey(e)) { e.preventDefault(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === '?') { e.preventDefault(); helpModal(); return; }
   if (e.key === 'c' || e.key === 'C') { e.preventDefault(); openAdjustModal(); return; }
@@ -243,12 +302,10 @@ async function boot() {
     if (path?.startsWith('/tanks') || path?.startsWith('/lists')) loadMeta().catch(() => {});
     if (!document.querySelector('.cell-editing')) refreshBoard().catch(() => {});
   });
-  onBus('open-movement-main', ({ movementId }) => {
+  onBus('open-movement-main', ({ movementId, target }) => {
     if (!popout && movementId) {
       window.focus();
-      setView('board');
-      showOnBoard(movementId);
-      openDrawer(movementId);
+      openDrawer(movementId, target);
     }
   });
   onBus('open-adjust-main', (payload) => {
@@ -268,6 +325,7 @@ async function boot() {
   document.getElementById('btn-export').onclick = exportNow;
   document.getElementById('btn-settings').onclick = () => settingsModal().catch((e) => toast(e.message, { kind: 'error' }));
   document.getElementById('btn-help').onclick = helpModal;
+  document.getElementById('route-back').onclick = back;
   const picker = document.getElementById('read-files');
   document.getElementById('btn-read').onclick = () => picker.click();
   picker.onchange = () => { const files = [...picker.files]; picker.value = ''; if (files.length) readFiles(files); };
@@ -284,14 +342,22 @@ async function boot() {
     importDockSchedulerText(clipText, { switchToTab: state.view === 'terminal', setView })
       .catch((err) => toast(err.message, { kind: 'error' }));
   });
-  document.addEventListener('open-movement', (e) => { setView('board'); showOnBoard(e.detail); openDrawer(e.detail); });
-  document.addEventListener('open-month-end', (e) => { setView('board'); openMonthEndDrawer(e.detail); });
-  document.addEventListener('open-term', (e) => { setView('terms'); focusTerm(e.detail); });
+  document.addEventListener('open-movement', ({ detail }) => {
+    const id = typeof detail === 'object' ? detail?.movementId ?? detail?.id : detail;
+    if (id) openDrawer(id, detail?.target);
+  });
+  document.addEventListener('open-month-end', (e) => openMonthEndDrawer(e.detail));
+  document.addEventListener('open-projection', ({ detail }) => {
+    if (!detail?.tankId) return;
+    handoff('tanks', true);
+    openTank(detail.tankId, detail);
+  });
+  document.addEventListener('open-term', (e) => { handoff('terms', true); focusTerm(e.detail); });
   document.addEventListener('open-adjust', (e) => openAdjustModal(e.detail));
-  document.addEventListener('open-coa-tracker', (e) => { setView('coas'); focusCoaTracker(e.detail); });
-  document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, setView));
-  document.addEventListener('open-terminal', (e) => openOrRouteTerminal(e.detail, setView));
-  document.addEventListener('show-date', (e) => { setView('board'); filterToDate(e.detail); });
+  document.addEventListener('open-coa-tracker', (e) => { handoff('coas', true); focusCoaTracker(e.detail); });
+  document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, handoff));
+  document.addEventListener('open-terminal', (e) => openOrRouteTerminal(e.detail, handoff));
+  document.addEventListener('show-date', (e) => { handoff('board'); filterToDate(e.detail); });
   // Dropping a file outside a dropzone must not navigate the app window away.
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());

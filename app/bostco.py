@@ -19,6 +19,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from . import bostco_topology as topo
+from . import quality_evidence
+from . import import_review as ir
 from .constants import (
     BOSTCO_CORRIDOR_IDS,
     DELAY_CATEGORIES,
@@ -492,6 +494,8 @@ def movement_h2s_readings(ds, movement_id: int) -> dict[str, Any]:
     liquid_vals: list[tuple[float, str]] = []
 
     for u in ds.units.get(movement_id, []):
+        if quality_evidence.predicted(u):
+            continue
         specs = json.loads(u.get("specs") or "[]") if isinstance(u.get("specs"), str) else (u.get("specs") or [])
         src = u.get("name") or "Unit"
         for s in specs:
@@ -908,6 +912,8 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
     Returns (board_warnings_by_mid, detail_checks_by_mid). Each check carries `lockouts` and `tsa` (alerts),
     `advisories` (context, never an alert) and `gates` (what BOSTCO needs before arrival).
     """
+    from .domain import in_closeout
+
     exec_by_id: dict[int, dict[str, Any]] = {}
     for mid, m in ds.movements.items():
         exec_by_id[mid] = movement_execution(ds, m, today=today)
@@ -931,7 +937,9 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
         loc = (m.get("location") or "").upper()
         is_bostco = loc == "BOSTCO"
         move_day = date.fromisoformat(m["move_date"])
-        is_open = m.get("stage") in PRE_GAUGE_STAGES and move_day >= today
+        is_open = (m.get("stage") in PRE_GAUGE_STAGES
+                   and move_day >= (horizon_cutoff if is_bostco else today)
+                   and not in_closeout(ds, m, today))
         in_horizon = move_day >= horizon_cutoff
         has_explicit_timing = bool(
             m.get("corridor_id")
@@ -1327,10 +1335,10 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                         "rule": "TSA_H2S_COMPLIANT",
                         "severity": "ok",
                         "clause": "Sch. A-1 §1.1(b) + Sec. 2.8",
-                        "title": f"Vapor H2S {vap:g} ppm <= 10.0 ppm (TSA Clear)",
+                        "title": f"Reported vapor H2S {vap:g} ppm <= 10.0 ppm ({src})",
                         "detail": (
-                            f"Compliant with Contract 24-0019 Sch. A-1 §1.1(b) ({vap:g} ppm <= 10.0 ppm). "
-                            f"No additive treatment or compartment sampling is required by the TSA; request written policy under Sec. 2.8 if challenged."
+                            f"The reading from {src} is below or at the TSA treatment threshold. "
+                            "It does not establish that each discharging parcel has a documented vapour result."
                         ),
                     })
 
@@ -1377,6 +1385,11 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
                             "detail": msg,
                         })
 
+        # A board flag is a promoted terminal rule, not a second issue. Keep its identity
+        # when quantities, elapsed time or the operator-facing wording change.
+        promoted_rules = {item["detail"]: item["rule"] for item in (*lockout_items, *tsa_items)}
+        for warning in board_warns.get(mid, ()):
+            warning["rule"] = promoted_rules.get(warning["detail"])
         overall = "ok"
         for item in (*lockout_items, *tsa_items):
             if item["severity"] == "danger":
@@ -1441,27 +1454,17 @@ def pre_arrival_gates(
 
     # Inbound marine and rail need a COA with vapour-phase H2S (ASTM D5705).
     if ex.get("direction") == "discharge":
-        vap = h2s.get("h2s_vapor_ppm")
-        if vap is None:
-            gates.append({
-                "key": "h2s", "label": "COA H2S", "status": "todo",
-                "detail": "Inbound cargo needs a COA showing compartment-level vapour-phase H2S (ASTM D5705) across all discharging compartments before BOSTCO will take it.",
-            })
-        elif vap > 100.0:
-            gates.append({
-                "key": "h2s", "label": f"H2S {vap:g} ppm", "status": "danger",
-                "detail": "Above 100 ppmv: BOSTCO will not move this product in or out.",
-            })
-        elif vap > 10.0:
-            gates.append({
-                "key": "h2s", "label": f"H2S {vap:g} ppm", "status": "warn",
-                "detail": "11-100 ppmv: needs an approved scavenger, EHS written pre-approval (ideally 24 h ahead) and SCBA.",
-            })
-        else:
-            gates.append({
-                "key": "h2s", "label": f"H2S {vap:g} ppm", "status": "ok",
-                "detail": "10 ppmv or less: compliant under TSA. Include compartment-level D5705 for all discharging compartments (BOSTCO has held low-composite cargos asking for compartment figures).",
-            })
+        evidence = quality_evidence.parcel_evidence(ds, movement)
+        severity = max((e["status"] for e in evidence), key=("ok", "todo", "warn", "danger").index)
+        noun = "Rail cut" if mtype == "RAIL" else "Cargo"
+        detail = ("Check the named rail cut and its D5705 vapour result." if mtype == "RAIL" else
+                  "Verify compartment-level D5705 coverage on each original cargo COA; a composite alone does not establish coverage.")
+        if severity == "danger":
+            detail += " Above 100 ppmv: BOSTCO will not move this product."
+        elif severity == "warn":
+            detail += " Above 10 ppmv: check treatment and written EHS approval."
+        gates.append({"key": "h2s", "label": f"{noun} COA H₂S", "status": severity,
+                      "detail": detail, "evidence": evidence})
 
     # Receiving-tank headroom check (WEB 280/281 topped off 200-3 & 100-16 -> 11h 40m suspension)
     if headroom_issues:
@@ -1643,9 +1646,7 @@ def _corridor_matches_mtype(
 def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list[dict[str, Any]]:
     """Rank candidate HELM BOSTCO movements for a portal ORDER_NBR closeout."""
     close_dt = parse_dt(order_row["closeout_iso"])
-    if not close_dt:
-        return []
-    close_day = close_dt.date()
+    close_day = close_dt.date() if close_dt else None
     corridor_id = order_row["corridor_id"]
     dock_id = order_row.get("dock_id")
     is_jumpered = bool(order_row.get("is_jumpered"))
@@ -1668,6 +1669,8 @@ def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list
             }))
             continue
 
+        if close_day is None:
+            continue
         m_day = date.fromisoformat(m["move_date"])
         # Portal closeouts usually post on move_date through +5 days (e.g., 53h strip after pumping)
         ref_dt = parse_dt(m.get("line_cleared_at")) or parse_dt(m.get("completed_at"))
@@ -1773,14 +1776,8 @@ def import_line_segment_csv(
         for onbr, rows in grouped.items()
     }
 
-    # Explicit movement lookup if operator already typed bostco_order_nbr on a movement
-    explicit_move_by_order = {
-        int(m["bostco_order_nbr"]): mid
-        for mid, m in ds.movements.items()
-        if m.get("bostco_order_nbr") is not None
-    }
-
     inserted = 0
+    updated = 0
     skipped = 0
     isos: list[str] = []
 
@@ -1798,59 +1795,72 @@ def import_line_segment_csv(
         seq = int(str(r.get("ORDER_SEQUENCE_NBR") or "10").strip() or "10")
         seg = (r.get("Line Segment") or "").strip()
         term_nbr = (r.get("TERM_NBR") or "024").strip()
-        linked_mid = explicit_move_by_order.get(onbr)
-
-        cur = conn.execute(
-            """INSERT OR IGNORE INTO bostco_line_events (
-                movement_id, event_ts, event_iso, line_segment, volume_bbl, uom,
-                container, product, alt_product, before_status, after_status,
-                term_nbr, order_nbr, order_dtl_nbr, order_sequence_nbr, order_full,
-                tracked, gauge_link, corridor_id, source_file
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                linked_mid,
-                dt_raw,
-                iso,
-                seg,
-                vol,
+        key = (term_nbr, onbr, dtl, seq, seg)
+        values = (dt_raw, iso, vol,
                 (r.get("UOM") or "BBL").strip(),
                 (r.get("Container") or "").strip(),
                 (r.get("Product") or "FUEL OIL").strip(),
                 (r.get("ALT Product") or r.get("Alternative Product") or "").strip(),
                 (r.get("Before Status") or "").strip(),
                 (r.get("After Status") or "").strip(),
-                term_nbr,
-                onbr,
-                dtl,
-                seq,
                 (r.get("Order #") or r.get("Order") or f"{onbr}-{seq}").strip(),
                 (r.get("Tracked?") or "Y").strip(),
-                (r.get("Gauge Link") or "").strip(),
-                order_corridor.get(onbr, "SPINE_XFER"),
-                source_file,
-            ),
-        )
-        if cur.rowcount == 1:
+                (r.get("Gauge Link") or "").strip())
+        columns = ("event_ts", "event_iso", "volume_bbl", "uom", "container", "product", "alt_product",
+                   "before_status", "after_status", "order_full", "tracked", "gauge_link")
+        existing = conn.execute(
+            "SELECT * FROM bostco_line_events WHERE term_nbr=? AND order_nbr=? AND order_dtl_nbr=? "
+            "AND order_sequence_nbr=? AND line_segment=?", key).fetchone()
+        if not existing:
+            conn.execute(f"INSERT INTO bostco_line_events(term_nbr,order_nbr,order_dtl_nbr,order_sequence_nbr,"
+                         f"line_segment,{','.join(columns)},corridor_id,source_file) "
+                         f"VALUES({','.join('?' for _ in range(len(columns)+7))})",
+                         (*key, *values, order_corridor[onbr], source_file))
             inserted += 1
+        elif tuple(existing[c] for c in columns) != values:
+            conn.execute(f"UPDATE bostco_line_events SET {','.join(c+'=?' for c in columns)},source_file=? WHERE id=?",
+                         (*values, source_file, existing["id"]))
+            updated += 1
         else:
             skipped += 1
 
     # Auto-link high-confidence unambiguous orders that are still unlinked
     auto_linked = 0
-    if auto_link and grouped:
+    out = ir.result()
+    if grouped:
         orders = portal_orders_rollup(conn, ds)
         used_mids = {o["movement_id"] for o in orders if o.get("movement_id")}
+        held = {r[0] for r in conn.execute("SELECT order_nbr FROM bostco_unlinked_orders")}
+        def candidate(o):
+            c = o["candidates"]
+            if o["order_nbr"] in held or not c or o.get("multiple_links"):
+                return None
+            if c[0]["confidence"] == "exact":
+                return c[0] if len(c) == 1 or c[1]["confidence"] != "exact" else None
+            if auto_link and c[0]["confidence"] == "high" and (len(c) == 1 or
+                    (c[1]["confidence"] != "high" and c[0]["score"] - c[1]["score"] > 8)):
+                return c[0]
+            return None
+        proposed = {o["order_nbr"]: candidate(o) for o in orders if o["order_nbr"] in grouped and not o["movement_id"]}
         for o in orders:
-            if o.get("movement_id") or o["order_nbr"] not in grouped:
+            n = o["order_nbr"]
+            if n not in grouped:
                 continue
-            cands = o.get("candidates") or []
-            if cands and cands[0]["confidence"] in ("exact", "high"):
-                second_high = len(cands) > 1 and cands[1]["confidence"] in ("exact", "high")
-                target_mid = cands[0]["movement_id"]
-                if not second_high and target_mid not in used_mids:
-                    link_portal_order(conn, o["order_nbr"], target_mid, fill_milestones=True)
-                    used_mids.add(target_mid)
+            mid = o["movement_id"]
+            if not mid:
+                c = proposed.get(n)
+                if c and c["movement_id"] not in used_mids and not any(
+                    other_n != n and other and other["movement_id"] == c["movement_id"] and
+                    (c["confidence"] != "exact" or other["confidence"] == "exact") for other_n, other in proposed.items()
+                ) and ds.movements[c["movement_id"]].get("bostco_order_nbr") in (None, n):
+                    mid = c["movement_id"]
+                    used_mids.add(mid)
                     auto_linked += 1
+            if mid:
+                res = link_portal_order(conn, n, mid, manual=False)
+                out = ir.merge(out, res["integration"])
+            else:
+                out["review"].append({**ir.source("line", n, f"Order {n}"), "candidates": o["candidates"]})
 
     conn.execute(
         """INSERT INTO bostco_import_batches
@@ -1868,6 +1878,7 @@ def import_line_segment_csv(
     )
 
     return {
+        "integration": out, "rows_updated": updated,
         "filename": source_file,
         "rows_processed": len(all_rows),
         "rows_inserted": inserted,
@@ -1879,41 +1890,39 @@ def import_line_segment_csv(
     }
 
 
-def link_portal_order(conn, order_nbr: int, movement_id: int | None, fill_milestones: bool = True) -> None:
-    """Link (or unlink when None) all bostco_line_events for order_nbr to a HELM movement."""
-    conn.execute(
-        "UPDATE bostco_line_events SET movement_id = ? WHERE order_nbr = ?",
-        (movement_id, order_nbr),
-    )
+def order_observations(conn, n):
+    events = conn.execute("SELECT * FROM bostco_line_events WHERE order_nbr=? ORDER BY id", (n,)).fetchall()
+    if not events:
+        raise ValueError(f"Order {n} not found")
+    routing = topo.classify_order_routing([e["line_segment"] for e in events], [e["volume_bbl"] for e in events])
+    cid = routing["corridor_id"]
+    indirect = routing["is_jumpered"] or routing["is_dock_line_transfer"] or (
+        cid == "SD12_SEG" and (routing.get("dock_id") or "").startswith("BD"))
+    physical = [e for e in events if e["line_segment"].strip().upper() not in ("", "NO LINE")]
+    times = [parse_dt(e["event_iso"]) if re.search(r"\d{1,2}:\d{2}", e["event_ts"]) else None for e in physical]
+    return events, {"bostco_order_nbr": n, "corridor_id": cid if not indirect and cid in CORRIDOR_BY_ID else None,
+                    "line_cleared_at": max(times).strftime("%Y-%m-%dT%H:%M") if times and all(times)
+                    and all(e["after_status"].strip().upper() == "EMPTY" for e in physical) else None}
+
+
+def link_portal_order(conn, order_nbr, movement_id, fill_milestones=True, *, manual=True):
+    events, values = order_observations(conn, order_nbr)
+    if manual:
+        if movement_id is None:
+            conn.execute("INSERT OR IGNORE INTO bostco_unlinked_orders VALUES(?)", (order_nbr,))
+        else:
+            conn.execute("DELETE FROM bostco_unlinked_orders WHERE order_nbr=?", (order_nbr,))
+    conn.execute("UPDATE bostco_line_events SET movement_id=? WHERE order_nbr=? AND movement_id IS NOT ?",
+                 (movement_id, order_nbr, movement_id))
+    out = ir.result()
     if movement_id is not None:
-        evs = conn.execute(
-            "SELECT event_iso, corridor_id, line_segment, volume_bbl FROM bostco_line_events WHERE order_nbr = ? ORDER BY id",
-            (order_nbr,),
-        ).fetchall()
-        if evs:
-            ev = evs[0]
-            routing = topo.classify_order_routing(
-                [e["line_segment"] or "" for e in evs],
-                [float(e["volume_bbl"]) if e["volume_bbl"] is not None else None for e in evs],
-            )
-            row = conn.execute(
-                "SELECT corridor_id, line_cleared_at, bostco_order_nbr FROM movements WHERE id = ?",
-                (movement_id,),
-            ).fetchone()
-            if row:
-                updates: dict[str, Any] = {"bostco_order_nbr": order_nbr}
-                cid = routing["corridor_id"] or ev["corridor_id"]
-                cross_dock_or_xfer = (
-                    routing["is_jumpered"]
-                    or routing["is_dock_line_transfer"]
-                    or (cid == "SD12_SEG" and (routing.get("dock_id") or "").startswith("BD"))
-                )
-                if not row["corridor_id"] and not cross_dock_or_xfer and cid in CORRIDOR_BY_ID:
-                    updates["corridor_id"] = cid
-                if fill_milestones and not row["line_cleared_at"]:
-                    updates["line_cleared_at"] = ev["event_iso"]
-                cols = ", ".join(f"{k} = ?" for k in updates)
-                conn.execute(f"UPDATE movements SET {cols} WHERE id = ?", (*updates.values(), movement_id))
+        m = dict(conn.execute("SELECT * FROM movements WHERE id=?", (movement_id,)).fetchone())
+        ref = ir.source("line", order_nbr, f"Order {order_nbr}", m)
+        ir.linked(conn, out, ref, all(e["movement_id"] != movement_id for e in events))
+        if not fill_milestones:
+            values.pop("line_cleared_at")
+        out["changed"], out["review"] = ir.reconcile(conn, ref, m, values)
+    return {"order_nbr": order_nbr, "movement_id": movement_id, "integration": out}
 
 
 def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
@@ -1924,8 +1933,8 @@ def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
             """SELECT
                    order_nbr,
                    MIN(order_full) AS order_full,
-                   MIN(event_iso) AS closeout_iso,
-                   MIN(event_ts) AS closeout_display,
+                   MAX(event_iso) AS closeout_iso,
+                   MAX(event_iso) AS closeout_display,
                    corridor_id,
                    COUNT(*) AS segment_count,
                    ROUND(SUM(volume_bbl), 1) AS total_linefill_bbl,
@@ -1935,7 +1944,8 @@ def portal_orders_rollup(conn, ds) -> list[dict[str, Any]]:
                      || ' -> ' ||
                    COALESCE(MAX(CASE WHEN UPPER(TRIM(line_segment)) != 'NO LINE' THEN after_status END), MAX(after_status)) AS status_transition,
                    MAX(tracked) AS tracked,
-                   MAX(movement_id) AS movement_id
+                   COUNT(DISTINCT movement_id)>1 AS multiple_links,
+                   CASE WHEN COUNT(DISTINCT movement_id)=1 THEN MAX(movement_id) END AS movement_id
                FROM bostco_line_events
                GROUP BY order_nbr
                ORDER BY closeout_iso ASC, order_nbr ASC"""

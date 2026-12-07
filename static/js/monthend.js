@@ -2,7 +2,7 @@
 // reconciliation notes, and month-end reconciliation paperwork.
 import { get, post, put, upload } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, options, toast, parseNumber } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, options, toast, parseNumber, linkageList } from './util.js';
 import { closeDrawer, openDoc, copyDoc, wireDrop, summarizeUpload } from './drawer.js';
 import { locClass } from './colorkey.js';
 
@@ -16,6 +16,27 @@ const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
 let current = null;
 let unassigned = [];
 let loadSeq = 0;
+let gaugeForm = null;
+let restoringDraft = null; // survive a same-month refresh while Back's first GET is in flight
+
+// Keep the raw text (including blanks, shorthand and invalid input) only where
+// the operator changed a field. Other fields must come from the next GET.
+function changedFields({ t, input, notes }) {
+  const fields = {};
+  if (parseNumber(input.value) !== (t.gauged_bbl ?? null)) fields.gauge = input.value;
+  if (notes.value.trim() !== (t.gauge_notes || '').trim()) fields.notes = notes.value;
+  return fields;
+}
+
+export function monthEndDraft() {
+  if (!gaugeForm || state.drawerMonth !== gaugeForm.month) return null;
+  const entries = {};
+  for (const row of gaugeForm.rows) {
+    const fields = changedFields(row);
+    if (Object.keys(fields).length) entries[row.t.tank_id] = fields;
+  }
+  return Object.keys(entries).length ? { month: gaugeForm.month, entries } : null;
+}
 
 export function fmtMonthLong(ym) {
   if (!ym || ym.length < 7) return ym || '';
@@ -43,9 +64,10 @@ export function initMonthEnd() {
   });
 }
 
-export async function openMonthEndDrawer(ym) {
+export async function openMonthEndDrawer(ym, draft = null) {
   const sameMonth = state.drawerMonth === ym;
-  if (!sameMonth) closeDrawer();
+  if (!sameMonth) { closeDrawer(); gaugeForm = null; restoringDraft = null; }
+  if (draft?.month === ym) restoringDraft = draft;
   state.drawerId = null;
   state.drawerMonth = ym;
   const el = drawerEl();
@@ -60,8 +82,10 @@ export async function openMonthEndDrawer(ym) {
     if (mySeq !== loadSeq || state.drawerMonth !== ym) return;
     current = detail;
     unassigned = waiting || [];
-    render();
+    render(restoringDraft || monthEndDraft());
+    restoringDraft = null;
   } catch (err) {
+    if (mySeq !== loadSeq || state.drawerMonth !== ym) return;
     toast(err.message, { kind: 'error' });
     closeDrawer();
   }
@@ -73,14 +97,15 @@ export async function reloadMonthEndIfOpen(ym) {
   }
 }
 
-function render() {
+function render(draft = monthEndDraft()) {
   const el = drawerEl();
   if (!current || state.drawerMonth !== current.month) return;
   const scrollTop = el.querySelector('.drawer-body')?.scrollTop ?? 0;
   el.replaceChildren(
     renderHead(),
     h('div', { class: 'drawer-body' },
-      renderGaugesSection(),
+      renderGaugesSection(draft?.month === current.month ? draft.entries : {}),
+      renderLinkagesSection(),
       renderNotesSection(),
       renderDocumentsSection(),
     ),
@@ -122,6 +147,13 @@ function renderHead() {
       title: 'Net gain / loss across all gauged tanks (BOSTCO gauge − book)',
     }, `Net ${fmtSigned(me.net_variance_bbl, 2)} bbl`));
   }
+  if (me.lsfo_linkage || me.hsfo_linkage) {
+    const bits = [
+      me.lsfo_linkage ? `LS ${me.lsfo_linkage}` : null,
+      me.hsfo_linkage ? `HS ${me.hsfo_linkage}` : null,
+    ].filter(Boolean);
+    metaBits.push(h('span', { class: 'code', title: 'Month-end adjustment linkage numbers' }, bits.join(' · ')));
+  }
   if (isRec && me.reconciled_at) {
     metaBits.push(h('span', { class: 'changed-by' }, `reconciled ${fmtDateTime(me.reconciled_at)}${me.updated_by ? ` by ${me.updated_by}` : ''}`));
   } else if (me.updated_at && me.updated_by) {
@@ -136,9 +168,10 @@ function renderHead() {
     h('div', { class: 'meta-line' }, metaBits));
 }
 
-function renderGaugesSection() {
+function renderGaugesSection(draft) {
   const me = current;
   const rows = [];
+  gaugeForm = { month: me.month, rows };
   const totalBookEl = h('td', { class: 'num' });
   const totalGaugeEl = h('td', { class: 'num' });
   const totalVarEl = h('td', { class: 'num' });
@@ -165,10 +198,7 @@ function renderGaugesSection() {
           hasAnyVar = true;
         }
       }
-      const origG = r.t.gauged_bbl == null ? null : Number(r.t.gauged_bbl);
-      const origN = (r.t.gauge_notes || '').trim();
-      const curN = r.notes.value.trim();
-      if ((validNum ? v : null) !== origG || curN !== origN) dirty = true;
+      if (Object.keys(changedFields(r)).length) dirty = true;
     }
     totalBookEl.textContent = hasAnyBook ? fmtNum(sumBook, 2) : '—';
     totalGaugeEl.textContent = countGauge ? fmtNum(sumGauge, 2) : '—';
@@ -180,19 +210,30 @@ function renderGaugesSection() {
   const doSave = async () => {
     const entries = [];
     for (const r of rows) {
+      const fields = changedFields(r);
+      if (!Object.keys(fields).length) continue;
       const v = parseNumber(r.input.value);
       if (Number.isNaN(v)) {
         toast(`${r.t.tank_id}: "${r.input.value}" is not a number`, { kind: 'error' });
         r.input.focus();
         return;
       }
-      entries.push({ tank_id: r.t.tank_id, gauged_bbl: v, notes: r.notes.value.trim() || null });
+      if (v == null && fields.notes?.trim() && r.t.gauged_bbl == null) {
+        toast(`${r.t.tank_id}: enter a gauge to save its note`, { kind: 'error' });
+        r.input.focus();
+        return;
+      }
+      const entry = { tank_id: r.t.tank_id };
+      if ('gauge' in fields) entry.gauged_bbl = v;
+      if ('notes' in fields) entry.notes = fields.notes.trim() || null;
+      entries.push(entry);
     }
+    if (!entries.length) return;
     saveBtn.disabled = true;
     try {
-      current = await post(`/month-ends/${me.month}/gauges`, { entries });
+      const saved = await post(`/month-ends/${me.month}/gauges`, { partial: true, entries });
+      if (state.drawerMonth === me.month) { current = saved; render(null); }
       await refreshBoard();
-      render();
       toast(`BOSTCO ending gauges saved for ${fmtDate(me.end_date, true)}`);
     } catch (err) {
       toast(err.message, { kind: 'error' });
@@ -207,12 +248,12 @@ function renderGaugesSection() {
       type: 'text',
       class: 'num',
       placeholder: t.book_bbl != null ? fmtNum(t.book_bbl, 2) : 'gauged bbl',
-      value: t.gauged_bbl != null ? String(t.gauged_bbl) : '',
+      value: draft[t.tank_id]?.gauge ?? (t.gauged_bbl != null ? String(t.gauged_bbl) : ''),
     });
     const notes = h('input', {
       type: 'text',
       placeholder: 'notes',
-      value: t.gauge_notes || '',
+      value: draft[t.tank_id]?.notes ?? (t.gauge_notes || ''),
     });
     const varCell = h('td', { class: 'num' });
 
@@ -248,7 +289,13 @@ function renderGaugesSection() {
         h('td', { class: 'num muted' }, t.book_bbl == null ? '—' : fmtNum(t.book_bbl, 2)),
         h('td', { style: { width: '132px' } }, input),
         varCell,
-        h('td', {}, notes)),
+        h('td', {}, notes),
+        h('td', {}, h('button', {
+          class: 'btn xs', title: `Trace ${t.tank_id} movements and balances through ${fmtDate(me.end_date, true)}`,
+          onclick: () => document.dispatchEvent(new CustomEvent('open-projection', {
+            detail: { tankId: t.tank_id, date: me.end_date, month: me.month },
+          })),
+        }, 'Trace ›'))),
     });
     updateRow();
   }
@@ -267,17 +314,71 @@ function renderGaugesSection() {
           h('th', { class: 'num' }, 'Book EOD'),
           h('th', {}, 'BOSTCO Gauge'),
           h('th', { class: 'num', title: 'BOSTCO gauge − book closing balance' }, 'Gain / loss'),
-          h('th', {}, 'Notes'))),
+          h('th', {}, 'Notes'), h('th', {}, 'Projection'))),
         h('tbody', {}, rows.map((r) => r.tr)),
         h('tfoot', {}, h('tr', { class: 'me-gauge-total' },
           h('td', {}, h('b', {}, 'Total')),
           totalBookEl,
           totalGaugeEl,
           totalVarEl,
-          h('td', {})))),
+          h('td', { colspan: 2 })))),
       h('div', { class: 'me-gauge-actions' },
         saveBtn,
         dirtyHint)));
+}
+
+function renderLinkagesSection() {
+  const me = current;
+  const saveLinkage = (fieldKey, label) => async (raw) => {
+    const normalized = linkageList(raw).join(' / ') || null;
+    if (normalized === (me[fieldKey] || null)) return;
+    try {
+      current = await put(`/month-ends/${me.month}`, { [fieldKey]: normalized });
+      await refreshBoard();
+      render();
+      toast(normalized ? `${label} linkage saved: ${normalized}` : `${label} linkage cleared`);
+    } catch (err) {
+      toast(err.message, { kind: 'error' });
+    }
+  };
+
+  const makeInput = (fieldKey, label, placeholder) => {
+    const inp = h('input', {
+      type: 'text',
+      class: 'mono',
+      placeholder,
+      value: me[fieldKey] || '',
+    });
+    const commit = () => saveLinkage(fieldKey, label)(inp.value);
+    inp.addEventListener('change', commit);
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); inp.blur(); }
+    });
+    return inp;
+  };
+
+  const varBadge = (v) => (v == null ? null : h('span', {
+    class: `me-var-tag ${Math.abs(v) < 0.5 ? 'even' : v < 0 ? 'neg' : 'pos'}`,
+    title: 'Gain / loss vs book across gauged tanks of this grade',
+  }, `${fmtSigned(v, 2)} bbl`));
+
+  return h('div', { class: 'section' },
+    h('header', {}, 'Adjustment Linkages',
+      h('span', { class: 'small muted' }, 'Low Sulfur (LSFO) & High Sulfur (HSFO) gain/loss adjustment')),
+    h('div', { class: 'content' },
+      h('div', { class: 'form-grid two me-lk-grid' },
+        h('div', { class: 'f' },
+          h('label', { class: 'me-lk-lbl' },
+            h('span', { class: 'grade-tag grade-LSFO' }, 'LSFO'),
+            h('span', {}, 'Low Sulfur Linkage #'),
+            varBadge(me.lsfo_variance_bbl)),
+          makeInput('lsfo_linkage', 'LSFO', 'e.g. 048845FUO')),
+        h('div', { class: 'f' },
+          h('label', { class: 'me-lk-lbl' },
+            h('span', { class: 'grade-tag grade-HSFO' }, 'HSFO'),
+            h('span', {}, 'High Sulfur Linkage #'),
+            varBadge(me.hsfo_variance_bbl)),
+          makeInput('hsfo_linkage', 'HSFO', 'e.g. 048846FUO')))));
 }
 
 function renderNotesSection() {

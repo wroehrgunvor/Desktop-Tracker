@@ -114,3 +114,22 @@ table.grid.tank-ledger tr.today-row td, table.grid.tank-ledger tr.today-row:hove
   .tank-top { grid-template-columns: 280px minmax(0, 1fr) 350px; }
   .tv-big { font-size: 25px; }
 }
+
+/* ---------- tank snapshot export modal ---------- */
+.snap-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  margin-bottom: 10px;
+}
+.snap-controls label {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12.5px; color: var(--muted); white-space: nowrap;
+}
+.snap-controls input[type=date] { padding: 3px 6px; font-size: 12.5px; }
+.snap-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  padding: 6px 10px; margin-bottom: 8px; border-radius: 5px;
+  background: #f8fafc; border: 1px solid var(--line-soft);
+  font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+table.sub.snap-preview td { padding: 5px 6px; font-variant-numeric: tabular-nums; }
+table.sub.snap-preview .warn-text { color: #a85d00; }

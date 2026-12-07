@@ -42,14 +42,14 @@ export async function showTodo() {
   }
 }
 
-const openMovement = (id) => document.dispatchEvent(new CustomEvent('open-movement', { detail: id }));
+const openMovement = (movementId, target) => document.dispatchEvent(new CustomEvent('open-movement', { detail: { movementId, target } }));
 const today = () => data?.todo.today || state.meta.today;
 
 // ---------------------------------------------------------------- the list
 
 const GROUPS = [
   ['overdue', 'Overdue'], ['today', 'Today'], ['tomorrow', 'Tomorrow'], ['week', 'This week'], ['later', 'Later'],
-  ['closeout', 'To close out', 'already moved — still open'],
+  ['closeout', 'To close out', 'actuals, documents and settlement'],
 ];
 
 /** Tick a line off by hand (HELM cannot know a COA was sent), or put a ticked-off line back. */
@@ -68,14 +68,14 @@ async function setDone(x, done) {
   }
 }
 
-function todoRow(x, same) {
+export function todoRow(x, same) {
   const late = x.group === 'overdue' ? daysBetween(x.due, today()) : 0;
   const age = x.group === 'closeout' ? daysBetween(x.move_date, today()) : 0;
   const stamp = x.done ? `${fmtDateTime(x.done.at)}${x.done.by ? ` · ${x.done.by}` : ''}` : '';
   return h('tr', {
     class: `${same ? 'same' : ''} ${x.is_potential ? 'tentative' : ''} ${x.done ? 'done' : ''}`,
     title: `${x.move_code} — click to open it`,
-    onclick: () => openMovement(x.movement_id),
+    onclick: () => openMovement(x.movement_id, x.target),
   },
     h('td', { class: 'tick' }, h('button', {
       class: 'todo-check',
@@ -85,10 +85,12 @@ function todoRow(x, same) {
     }, '✓')),
     h('td', { class: 'date-cell' }, fmtDay(x.due),
       late ? h('span', { class: 'age-badge warn', title: `Needed ${late} day${late > 1 ? 's' : ''} ago` }, `${late}d late`) : null,
-      age ? h('span', { class: `age-badge ${age >= 14 ? 'warn' : ''}`, title: `${age} day${age > 1 ? 's' : ''} since it moved` }, `${age}d`) : null),
+      age ? h('span', { class: `age-badge ${age >= 14 ? 'warn' : ''}`, title: `${age} day${age > 1 ? 's' : ''} since the movement date` }, `${age}d`) : null),
     h('td', {}, h('span', { class: `who ${x.by}`, title: x.by === 'us' ? 'Ours to do' : 'Waiting on the counterparty' }, x.by === 'us' ? 'Us' : 'Waiting')),
     h('td', { class: 'what', title: x.detail || null },
-      x.severity ? h('span', { class: `status ${x.severity}` }, x.text) : h('span', { class: 'txt' }, x.text),
+      h('button', { class: x.severity ? `status ${x.severity}` : 'linkbtn', onclick: (e) => {
+        e.stopPropagation(); openMovement(x.movement_id, x.target);
+      } }, x.text),
       x.done ? h('span', { class: 'done-by' }, stamp) : null),
     // a movement with several lines is named once
     h('td', { class: 'mv' }, same ? null : h('div', { class: 'mv-line', title: [x.move_code, x.description, x.transport].filter(Boolean).join(' · ') },
@@ -100,6 +102,7 @@ function todoRow(x, same) {
 }
 
 function renderList() {
+  const top = els.list.querySelector('.scroll')?.scrollTop || 0;
   const items = data.todo.items;
   const ticked = data.todo.done;
   const shown = who === 'done' ? ticked : items.filter((x) => who === 'all' || x.by === who);
@@ -123,7 +126,7 @@ function renderList() {
   }, `${label} ${count(key)}`);
   els.list.replaceChildren(
     h('h3', {}, `To do (${items.length})`,
-      h('span', { class: 'small muted' }, 'in the order it is needed · a line goes when its data is in, or tick it off with ✓ · click a line to open its movement'),
+      h('span', { class: 'small muted' }, 'Select an action to work on it. Ticking a flag acknowledges it; the movement still shows the issue.'),
       h('span', { class: 'todo-filter' },
         pick('all', 'All', 'Every open action'),
         pick('us', 'Ours', 'What we have to do'),
@@ -135,6 +138,7 @@ function renderList() {
           h('tbody', {}, rows))
       : h('div', { class: 'empty' }, who === 'done' ? 'Nothing is ticked off.'
         : items.length ? 'Nothing here.' : '✓ Nothing to do. (Movements before the date set in Settings are not tracked.)')));
+  els.list.querySelector('.scroll').scrollTop = top;
 }
 
 // ---------------------------------------------------------------- documents waiting for a movement

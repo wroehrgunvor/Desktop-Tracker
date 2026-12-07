@@ -44,7 +44,11 @@ log = logging.getLogger("tracker.db")
 #     Prepaid 1x Shell Throughput / lease metadata on tanks, and idempotent Kinder Morgan Line Segment CSV events.
 # 18: blend_components.source_blend_id + 'BLEND' source_kind so saved blends can be used as inputs into new blends
 #     with live upstream drift detection & sync.
-SCHEMA_VERSION = 18
+# 19: separate observed hose-off and retain source-specific import review decisions.
+# 20: keep forecast versions, source provenance and immutable lab report revisions.
+# 21: Studio quantity-entry preference and optional per-stream railcar size.
+# 22: blend_components.solvency_role for desk solvency / compatibility screening.
+SCHEMA_VERSION = 22
 _active_path: Path | None = None
 
 
@@ -64,6 +68,37 @@ CREATE TABLE IF NOT EXISTS documents (
     notes TEXT
 )"""
 DOCUMENTS_INDEX = "CREATE INDEX IF NOT EXISTS ix_documents_movement ON documents (movement_id)"
+
+COMPONENT_PROVENANCE = {
+    "source_lot": "TEXT", "feedstock_origin": "TEXT", "feedstock_family": "TEXT",
+    "solvency_role": "TEXT", "source_ref": "TEXT", "source_evidence": "TEXT", "source_forecast_id": "INTEGER",
+}
+FORECAST_TABLE = """
+CREATE TABLE IF NOT EXISTS blend_forecasts (
+    id INTEGER PRIMARY KEY,
+    blend_id INTEGER NOT NULL REFERENCES blends(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    captured_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now','localtime')),
+    model_version TEXT,
+    timing TEXT NOT NULL,
+    coa_high_water INTEGER,
+    document_high_water INTEGER,
+    snapshot TEXT NOT NULL,
+    UNIQUE(blend_id, version)
+)"""
+REPORT_TABLE = """
+CREATE TABLE IF NOT EXISTS blend_reports (
+    id INTEGER PRIMARY KEY,
+    blend_id INTEGER NOT NULL REFERENCES blends(id) ON DELETE CASCADE,
+    forecast_id INTEGER REFERENCES blend_forecasts(id) ON DELETE CASCADE,
+    series_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    coa_id INTEGER,
+    recorded_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now','localtime')),
+    timing TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    UNIQUE(blend_id, series_key, revision)
+)"""
 
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS meta (
@@ -128,6 +163,11 @@ CREATE TABLE IF NOT EXISTS movements (
     berthed_at TEXT,
     commenced_at TEXT,
     completed_at TEXT,
+    departed_at TEXT,
+    hose_off_at TEXT,
+    vessel_loa_ft REAL,
+    vessel_beam_ft REAL,
+    vessel_rate_cap_bph REAL,
     line_cleared_at TEXT,
     pause_hours REAL,
     pause_reason TEXT,
@@ -275,9 +315,11 @@ CREATE TABLE IF NOT EXISTS blends (
     receiving_tank_id TEXT REFERENCES tanks(id) ON DELETE SET NULL,
     include_heel INTEGER NOT NULL DEFAULT 1,
     target_total_bbl REAL,
+    quantity_entry_unit TEXT,
     sell_price_per_bbl REAL,
     movement_id INTEGER REFERENCES movements(id) ON DELETE SET NULL,
     actual_coa_id INTEGER,
+    active_report_id INTEGER,
     predicted_specs TEXT NOT NULL DEFAULT '[]',
     pinned INTEGER NOT NULL DEFAULT 0,
     notes TEXT,
@@ -296,10 +338,12 @@ CREATE TABLE IF NOT EXISTS blend_components (
     delivery_unit_id INTEGER REFERENCES delivery_units(id) ON DELETE SET NULL,
     source_blend_id INTEGER REFERENCES blends(id) ON DELETE SET NULL,
     coa_id INTEGER,
+    {', '.join(k + ' ' + typ for k, typ in COMPONENT_PROVENANCE.items())},
     label TEXT NOT NULL,
     volume_bbl REAL NOT NULL DEFAULT 0,
     input_qty REAL,
     input_unit TEXT NOT NULL DEFAULT 'BBL' CHECK (input_unit IN {_in(BLEND_UNITS)}),
+    bbl_per_unit REAL,
     min_bbl REAL,
     max_bbl REAL,
     is_fixed INTEGER NOT NULL DEFAULT 0,
@@ -308,6 +352,8 @@ CREATE TABLE IF NOT EXISTS blend_components (
     sort_order INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_blend_components_blend ON blend_components (blend_id, sort_order, id);
+{FORECAST_TABLE};
+{REPORT_TABLE};
 
 -- Structured operational delay & hold records (linked to a movement, or standalone historical/post-mortem records).
 CREATE TABLE IF NOT EXISTS movement_delays (
@@ -363,6 +409,13 @@ CREATE TABLE IF NOT EXISTS bostco_line_events (
 CREATE INDEX IF NOT EXISTS ix_bostco_line_order ON bostco_line_events (order_nbr, order_sequence_nbr);
 CREATE INDEX IF NOT EXISTS ix_bostco_line_move ON bostco_line_events (movement_id);
 
+CREATE TABLE IF NOT EXISTS import_review_choices (
+    movement_id INTEGER NOT NULL REFERENCES movements(id) ON DELETE CASCADE,
+    source TEXT NOT NULL, source_id INTEGER NOT NULL, field TEXT NOT NULL, token TEXT NOT NULL,
+    PRIMARY KEY (movement_id,source,source_id,field)
+);
+CREATE TABLE IF NOT EXISTS bostco_unlinked_orders (order_nbr INTEGER PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS bostco_import_batches (
     id INTEGER PRIMARY KEY,
     filename TEXT NOT NULL,
@@ -380,6 +433,8 @@ CREATE TABLE IF NOT EXISTS month_ends (
     month TEXT PRIMARY KEY,
     reconciled INTEGER NOT NULL DEFAULT 0,
     reconciled_at TEXT,
+    lsfo_linkage TEXT,
+    hsfo_linkage TEXT,
     notes TEXT,
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now', 'localtime')),
     updated_by TEXT
@@ -506,11 +561,23 @@ def pending_upgrades(conn) -> list[str]:
         steps.append("tank_critical_heel")
     if (tank_cols and not set(TANK_V17_COLUMNS) <= tank_cols) or not set(MOVEMENT_V17_COLUMNS) <= columns:
         steps.append("bostco_delays_v17")
+    if "hose_off_at" not in columns:
+        steps.append("separate_hose_off")
+    me_cols = {r[1] for r in conn.execute("PRAGMA table_info(month_ends)")}
+    if me_cols and not {"lsfo_linkage", "hsfo_linkage"} <= me_cols:
+        steps.append("month_end_linkages")
     bc_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'blend_components'").fetchone()
     if bc_row:
         bc_cols = {r[1] for r in conn.execute("PRAGMA table_info(blend_components)")}
         if "'BLEND'" not in bc_row[0] or "source_blend_id" not in bc_cols:
             steps.append("blend_source_kind_v18")
+        if (not COMPONENT_PROVENANCE.keys() <= bc_cols or
+                "active_report_id" not in {r[1] for r in conn.execute("PRAGMA table_info(blends)")} or
+                "document_high_water" not in {r[1] for r in conn.execute("PRAGMA table_info(blend_forecasts)")}):
+            steps.append("blend_provenance_v20")
+        if "bbl_per_unit" not in bc_cols or "quantity_entry_unit" not in {
+                r[1] for r in conn.execute("PRAGMA table_info(blends)")}:
+            steps.append("blend_quantity_entry")
     # Only schema 5 kept MT quantities in thousands of metric tons. Nothing in the shape shows it, so the version decides.
     try:
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -591,7 +658,7 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
         return []
     deal_cols = {r[1] for r in conn.execute("PRAGMA table_info(deal_legs)")}
     additive_only = (
-        set(steps) <= {"adjustments", "tank_critical_heel", "bostco_delays_v17"}
+        set(steps) <= {"adjustments", "tank_critical_heel", "bostco_delays_v17", "month_end_linkages", "separate_hose_off", "blend_quantity_entry"}
         and ("adjustments" not in steps or {"api_gravity", "api_slider", "visc_slider"} <= deal_cols)
     )
     copy = _safety_copy(conn) if (safety_copy and not additive_only) else None
@@ -610,6 +677,51 @@ def upgrade(conn, safety_copy: bool = True) -> list[str]:
     log.info("Database upgraded to schema %s (%s); copy of the previous state: %s",
              SCHEMA_VERSION, ", ".join(steps), copy or "not taken")
     return steps
+
+
+def _upgrade_blend_provenance(conn):
+    """Keep the saved values, not today's recomputation. An old link proves neither sample type nor timing."""
+    conn.execute(FORECAST_TABLE)
+    conn.execute(REPORT_TABLE)
+    if "document_high_water" not in {r[1] for r in conn.execute("PRAGMA table_info(blend_forecasts)")}:
+        conn.execute("ALTER TABLE blend_forecasts ADD COLUMN document_high_water INTEGER")
+    have = {r[1] for r in conn.execute("PRAGMA table_info(blend_components)")}
+    for key, typ in COMPONENT_PROVENANCE.items():
+        if key not in have:
+            conn.execute(f"ALTER TABLE blend_components ADD COLUMN {key} {typ}")
+    if "active_report_id" not in {r[1] for r in conn.execute("PRAGMA table_info(blends)")}:
+        conn.execute("ALTER TABLE blends ADD COLUMN active_report_id INTEGER")
+
+    def unpack(raw, default):
+        try:
+            return json.loads(raw) if raw else default
+        except (ValueError, TypeError):
+            return raw  # preserve even unrecognized historical content
+
+    for b in conn.execute("SELECT * FROM blends b WHERE NOT EXISTS "
+                          "(SELECT 1 FROM blend_forecasts f WHERE f.blend_id=b.id)"):
+        recipe = []
+        for r in conn.execute("SELECT * FROM blend_components WHERE blend_id=? ORDER BY sort_order,id", (b["id"],)):
+            c = dict(r)
+            c["specs"] = unpack(c.pop("specs_snapshot"), [])
+            recipe.append(c)
+        snapshot = {"predicted_specs": unpack(b["predicted_specs"], []), "recipe": recipe,
+                    "model_config": unpack(b["model_config"], {}), "spec_profile": b["spec_profile"],
+                    "custom_limits": unpack(b["custom_limits"], {}), "target_total_bbl": b["target_total_bbl"],
+                    "blend_mode": b["blend_mode"], "last_saved_at": b["updated_at"]}
+        fid = conn.execute("INSERT INTO blend_forecasts (blend_id,version,timing,snapshot) "
+                           "VALUES (?,1,'historical_unknown',?)", (b["id"], json.dumps(snapshot))).lastrowid
+        cid = b["actual_coa_id"]
+        if cid is not None:
+            lab = conn.execute("SELECT c.tank_id,c.sample_date,c.lab,c.document_id,c.specs,d.filename,d.sha256 "
+                               "FROM coas c LEFT JOIN documents d ON c.document_id=d.id WHERE c.id=?", (cid,)).fetchone()
+            report = dict(lab) if lab else {}
+            report.update(measured_specs=unpack(report.pop("specs", None), []), sample_type="unknown",
+                          actual_basis="unknown", actual_recipe=[], source_missing=not bool(lab))
+            rid = conn.execute("INSERT INTO blend_reports (blend_id,forecast_id,series_key,revision,coa_id,timing,snapshot) "
+                               "VALUES (?,?,?,1,?,'historical_unknown',?)",
+                               (b["id"], fid, f"coa:{cid}", cid, json.dumps(report))).lastrowid
+            conn.execute("UPDATE blends SET active_report_id=? WHERE id=?", (rid, b["id"]))
 
 
 def _run_upgrade(conn, steps: list[str]) -> None:
@@ -646,6 +758,20 @@ def _run_upgrade(conn, steps: list[str]) -> None:
         if "blend_source_kind_v18" in steps:
             _rebuild(conn, "blend_components")
             conn.execute("CREATE INDEX IF NOT EXISTS ix_blend_components_source_blend ON blend_components (source_blend_id)")
+        if "blend_provenance_v20" in steps:
+            _upgrade_blend_provenance(conn)
+        if "blend_quantity_entry" in steps:
+            if "quantity_entry_unit" not in {r[1] for r in conn.execute("PRAGMA table_info(blends)")}:
+                conn.execute("ALTER TABLE blends ADD COLUMN quantity_entry_unit TEXT")
+            if "bbl_per_unit" not in {r[1] for r in conn.execute("PRAGMA table_info(blend_components)")}:
+                conn.execute("ALTER TABLE blend_components ADD COLUMN bbl_per_unit REAL")
+            # Also applies if the source-kind migration already rebuilt the table.
+            # Old saves kept the resolved barrels and car count, but not a custom car size.
+            conn.execute("UPDATE blend_components SET bbl_per_unit=volume_bbl/input_qty "
+                         "WHERE bbl_per_unit IS NULL AND input_unit='CARS' AND volume_bbl>0 AND input_qty>0 "
+                         "AND ABS(volume_bbl-550*input_qty)>0.01")
+        if "separate_hose_off" in steps and "hose_off_at" not in {r[1] for r in conn.execute("PRAGMA table_info(movements)")}:
+            conn.execute("ALTER TABLE movements ADD COLUMN hose_off_at TEXT")
         if "tank_critical_heel" in steps:
             tank_cols = {r[1] for r in conn.execute("PRAGMA table_info(tanks)")}
             if "critical_heel" not in tank_cols:
@@ -689,6 +815,12 @@ def _run_upgrade(conn, steps: list[str]) -> None:
                         tid,
                     ),
                 )
+        if "month_end_linkages" in steps:
+            me_cols = {r[1] for r in conn.execute("PRAGMA table_info(month_ends)")}
+            if "lsfo_linkage" not in me_cols:
+                conn.execute("ALTER TABLE month_ends ADD COLUMN lsfo_linkage TEXT")
+            if "hsfo_linkage" not in me_cols:
+                conn.execute("ALTER TABLE month_ends ADD COLUMN hsfo_linkage TEXT")
         if "mt_single_tons" in steps:
             # 7 MT (thousand metric tons in schema 5) goes back to 7,000 MT; bbl per metric ton stays as it is.
             # 100 or more was typed in single tons while schema 5 was in use, so it is already right.

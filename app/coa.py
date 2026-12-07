@@ -5,6 +5,7 @@ text is only ever a proposal that the user checks before it is saved. Nothing in
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -22,9 +23,9 @@ def _viscosity_key(line: str) -> str:
     """Viscosity is quoted at a temperature; the temperature decides which spec it is."""
     if re.search(r"\b50\s*(?:°|deg\.?)?\s*C\b|\b122\s*(?:°|deg\.?)?\s*F\b", line, re.I):
         return "visc50"
-    if re.search(r"\b40\s*(?:°|deg\.?)?\s*C\b|\b10[04]\s*(?:°|deg\.?)?\s*F\b", line, re.I):
+    if re.search(r"\b40\s*(?:°|deg\.?)?\s*C\b|\b104\s*(?:°|deg\.?)?\s*F\b", line, re.I):
         return "visc40"
-    if re.search(r"\b100\s*(?:°|deg\.?)?\s*C\b|\b21[02]\s*(?:°|deg\.?)?\s*F\b", line, re.I):
+    if re.search(r"\b100\s*(?:°|deg\.?)?\s*C\b|\b212\s*(?:°|deg\.?)?\s*F\b", line, re.I):
         return "visc100"
     return "visc"
 
@@ -45,10 +46,24 @@ SPECS = {
     "aniline": ("Aniline point", "", (-40, 400)),
     "water": ("Water", "vol%", (0, 100)),
     "bsw": ("BS&W", "vol%", (0, 100)),
-    "sediment": ("Sediment", "wt%", (0, 10)),
+    "tsp": ("TSP (potential total sediment)", "wt%", (0, 10)),
+    "tsa": ("TSA (accelerated total sediment)", "wt%", (0, 10)),
+    "tse": ("TSE (existent total sediment)", "wt%", (0, 10)),
+    "sediment": ("Sediment (unspecified)", "wt%", (0, 10)),
     "ash": ("Ash", "wt%", (0, 10)),
     "carbon": ("Carbon residue", "wt%", (0, 40)),
     "asphaltenes": ("Asphaltenes", "wt%", (0, 40)),
+    "asphaltenes_c5": ("C5 asphaltenes", "wt%", (0, 100)),
+    "asphaltenes_c7": ("C7 asphaltenes", "wt%", (0, 100)),
+    "saturates": ("Saturates (SARA)", "wt%", (0, 100)),
+    "n_paraffins": ("n-Paraffins", "wt%", (0, 100)),
+    "aromatics": ("Aromatics", "wt%", (0, 100)),
+    "resins": ("Resins", "wt%", (0, 100)),
+    "sbn": ("Solubility Blending Number (SBN)", "", (0, 250)),
+    "in_num": ("Insolubility Number (IN)", "", (0, 150)),
+    "s_value": ("S-value (ASTM D7157)", "", (0.5, 10)),
+    "p_value": ("P-value (Shell stability)", "", (0.5, 10)),
+    "spot_test": ("Spot test (ASTM D4740)", "rating", (1, 5)),
     "vanadium": ("Vanadium", "mg/kg", (0, 3000)),
     "sodium": ("Sodium", "mg/kg", (0, 3000)),
     "alsi": ("Aluminium + silicon", "mg/kg", (0, 3000)),
@@ -107,6 +122,9 @@ _ALIASES = {
     "bs&w": "bsw",
     "bsw": "bsw",
     "sed": "sediment",
+    "sediment": "sediment",
+    "total sediment": "sediment",
+    "tsp / sediment": "sediment",  # historical display label, not a reported test
     "mcr": "carbon",
     "ccr": "carbon",
     "micro carbon": "carbon",
@@ -116,6 +134,22 @@ _ALIASES = {
     "carbon residue (mcr)": "carbon",
     "asph": "asphaltenes",
     "asphaltene": "asphaltenes",
+    "saturates": "saturates",
+    "total saturates": "saturates",
+    "sbn": "sbn",
+    "solubility blending number": "sbn",
+    "in": "in_num",
+    "in_num": "in_num",
+    "insolubility number": "in_num",
+    "s-value": "s_value",
+    "s value": "s_value",
+    "p-value": "p_value",
+    "p value": "p_value",
+    "peptization value": "p_value",
+    "spot": "spot_test",
+    "spot test": "spot_test",
+    "spot rating": "spot_test",
+    "d4740": "spot_test",
     "v": "vanadium",
     "na": "sodium",
     "al+si": "alsi",
@@ -143,6 +177,35 @@ _ALIASES = {
     "tan": "tan",
 }
 
+_SED = r"(?:total[\s-]+)?sediment"
+_AGING = r"ag(?:e)?ing"
+_JOIN = r"[\s,()\-:]+"
+_ASSAY_NAMES = [
+    (key, rf"\b(?:{adj}[\s-]+{_SED}|{_SED}{_JOIN}{adj}|{key})\b"
+          + (rf"|\b{_SED}{_JOIN}(?:(?:after|by){_JOIN})?{aging}{_JOIN}{_AGING}\b" if aging else ""))
+    for key, adj, aging in (("tsp", "potential", "thermal"), ("tsa", "accelerated", "chemical"),
+                            ("tse", "existent", None))
+] + [
+    (key, rf"\b(?:{solvent}[\s-]+(?:insolubles?|asphaltenes?)|asphaltenes?{_JOIN}(?:(?:by|in){_JOIN})?{solvent})\b")
+    for key, solvent in (("asphaltenes_c5", r"(?:c[\s-]*5|(?:n[\s-]*)?pentane)"),
+                         ("asphaltenes_c7", r"(?:c[\s-]*7|(?:n[\s-]*)?heptane)"))
+] + [
+    ("saturates", r"\b(?:total\s+)?saturat(?:es|ed\s+hydrocarbons?)\b"),
+    ("n_paraffins", r"\b(?:n[\s-]*|normal[\s-]+)paraffins?\b"),
+    ("aromatics", r"\b(?:total\s+)?aromatics\b"),
+    ("resins", r"\bresins\b"),
+    ("sbn", r"\bsolubility\s+blending\s+(?:number|no\.?)\b|\bS_?BN\b"),
+    ("in_num", r"\binsolubility\s+(?:number|no\.?)\b|\bI_N\b"),
+    ("s_value", r"\bS[\s-]+value\b"),
+    ("p_value", r"\bP[\s-]+value\b|\bpeptization\s+value\b|\bSMS[\s-]*1600\b"),
+    ("spot_test", r"\bspot\s*(?:test|rating|compatibility|number|no\.?)\b|\bASTM\s*D[\s-]*4740\b"),
+    ("sediment", rf"\b{_SED}(?:\s+by\s+extraction)?\b"),
+    ("asphaltenes", r"\basphaltenes?\b"),
+]
+_ASSAY_RES = [(k, re.compile(p, re.I)) for k, p in _ASSAY_NAMES]
+_ASSAY_KEYS = {k for k, _ in _ASSAY_NAMES}
+_AMBIGUOUS_SED = re.compile(r"\btsp\s*/\s*(?:total\s+)?sediment\b", re.I)
+
 # How each spec is named on a certificate, most specific first (H2S before sulfur, BS&W before water...).
 _NAMES = [
     ("h2s_vapor", r"hydrogen\s+sul(?:f|ph)ide[^\n]*\bvapo(?:u)?r\b|\bH2S\b[^\n]*\bvapo(?:u)?r\b"),
@@ -158,11 +221,10 @@ _NAMES = [
     ("pour", r"\bpour\s*point\b"),
     ("cloud", r"\bcloud\s*point\b"),
     ("aniline", r"\baniline\s*point\b"),
-    ("sediment", r"\bsediment\b|\bTS[PEA]\b"),
+    *_ASSAY_NAMES,
     ("water", r"\bwater\b"),
     ("ash", r"\bash\b"),
     ("carbon", r"carbon\s+residue|\bMCR\b|\bCCR\b|\bconradson\b|\bmicro\s+(?:method\s+)?carbon\b|\bramsbottom\b"),
-    ("asphaltenes", r"\basphaltenes?\b"),
     ("vanadium", r"\bvanadium\b"),
     ("sodium", r"\bsodium\b"),
     ("aluminium", r"\balumin(?:i)?um\b"),
@@ -185,7 +247,7 @@ _NAME_RES = [(key, re.compile(pattern, re.I)) for key, pattern in _NAMES]
 _NOT_A_SPEC = re.compile(
     r"free\s+water|water\s*cut|fresh\s*water|sea\s*water|ballast|water\s+measurements|"
     r"low\s+sul(?:f|ph)ur\s+fuel|high\s+sul(?:f|ph)ur\s+fuel|sul(?:f|ph)ur\s+cap|"
-    r"sample\s*(?:n[°o]\.?|id\b|#)|^\s*after\s+load\s*$|after\s+load\s+sample|\brunning\s+after\s+load\b",
+    r"sample\s*(?:n[°o]\.?|id\b|#)|^\s*(?:after\s+load\s*$|notes?\s*:)|after\s+load\s+sample|\brunning\s+after\s+load\b",
     re.I,
 )
 
@@ -196,8 +258,10 @@ _UNITS = [
     (r"\bcSt\b|mm[2²]\s*/\s*s", "cSt"),
     (r"kg\s*/\s*m[3³]", "kg/m³"),
     (r"kg\s*/\s*l\b|g\s*/\s*ml|g\s*/\s*cm[3³]", "kg/L"),
-    (r"%\s*\(?\s*(?:m/m|mass|wt|w/w)|\b(?:wt|mass|m/m|w/w)\.?\s*%", "wt%"),
-    (r"%\s*\(?\s*(?:v/v|vol)|\bvol\.?\s*%", "vol%"),
+    (r"%\s*\(?\s*(?:m/m|mass|wt|w/w)|\b(?:wt|weight|mass|m/m|w/w)\.?\s*%", "wt%"),
+    (r"%\s*\(?\s*(?:v/v|vol)|\bvol(?:ume)?\.?\s*%", "vol%"),
+    (r"\bmol(?:e)?\.?\s*%|%\s*mol(?:e)?\b", "mol%"),
+    (r"\barea\s*%|%\s*area\b", "area%"),
     (r"°\s*C\b|\bdeg\.?\s*C\b", "°C"),
     (r"°\s*F\b|\bdeg\.?\s*F\b", "°F"),
 ]
@@ -224,10 +288,13 @@ _TRAILING_ZERO_LATAM = re.compile(rf"({_UNIT_TOKEN_PAT}\s+[<>≤≥]?\s*-?\d[\d,
 # Other numbers on a result line that are not the result: test methods, limits, footnote symbols.
 # A limit written "0.50 max" is removed before one written "max 0.50", so that the result which follows
 # "0.50 max" in the next column is not mistaken for a "max <number>" limit.
-_NOISE_PRE = _TEST_TEMPS + [
+_METHOD = re.compile(
+    r"\b(?:ASTM|ISO|IP|EN|UOP|IEC|DIN|GOST|API\s+MPMS)\b[\s\-:]*[A-Z]{0,2}\s*-?\s*\d+"
+    r"(?:[\-/.:]\d+)*[a-z]?\d*(?:-\d+[a-z0-9]*)?"
+    r"|\bD\s?-?\d{2,5}(?:[\-/]\d+)?[a-z]{0,2}\b", re.I)
+_PROCEDURE = re.compile(r"\b(?:proc(?:edure)?\.?[\s:#-]+[A-Z0-9]+|(?:thermal|chemical)\s+ag(?:e)?ing)\b", re.I)
+_NOISE_PRE = [_METHOD, _PROCEDURE] + _TEST_TEMPS + [
     re.compile(r"[⁽(]\s*\d+(?:\s*,\s*\d+)*\s*[⁾)]"),  # footnote markers like ⁽⁵⁾, ⁽¹¹⁾, ⁽12⁾
-    re.compile(r"\b(?:ASTM|ISO|IP|EN|UOP|IEC|DIN|GOST|API\s+MPMS)\b[\s\-:]*[A-Z]{0,2}\s*\d+(?:[\-/.:]\d+)*[a-z]?\d*(?:-\d+[a-z0-9]*)?", re.I),
-    re.compile(r"\bD\s?-?\d{2,5}(?:[\-/]\d+)?[a-z]{0,2}\b", re.I),
     re.compile(r"[<>≤≥]?\s*-?\d[\d,]*\.?\d*\s*(?:max|min)(?:imum)?\b\.?", re.I),
     re.compile(r"\b(?:max|min)(?:imum)?\b\.?\s*:?\s*[<>≤≥]?\s*-?\d[\d,]*\.?\d*", re.I),
 ]
@@ -235,7 +302,15 @@ _NOISE_POST = [
     re.compile(r"\([^()]*[A-Za-z%][^()]{0,20}\)"),     # (T), (Al+Si), (PMCC), (procedure B), (5g), (10% residue)
     re.compile(r"\bH2S\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|g\s*/\s*cm[3³]", re.I),
 ]
-_NUMBER = re.compile(r"(?<![\w.])([<>≤≥]?\s*-?\d[\d,]*\.?\d*)(?![\d/]|\.\d)")
+_NUMBER = re.compile(r"(?<![\w.])((?:[<>]=?|[≤≥])?\s*-?(?:\d[\d,]*\.?\d*|\.\d+))(?![\d/]|\.\d)")
+_QUALIFIER = re.compile(r"^(?:[<>]=?|[≤≥=])")
+_STATE = re.compile(r"\b(?:(?P<pending>pending|awaiting\s+result[s]?)|(?P<nd>not[\s-]+detected|"
+                    r"non[\s-]*detect(?:ed)?|below\s+(?:the\s+)?detection\s+limit|N[./]?D\.?(?!\w)))(?!\w)", re.I)
+_ND_LIMIT = re.compile(r"\s*\(?\s*(?:[<≤]=?)\s*(?:\d+(?:\.\d+)?|\.\d+)\s*\)?")
+_SAMPLE = re.compile(r"\bsample\s*(?:id\b|no\.?|number|#)(?:\s*[:#]\s*|\s+)([A-Z0-9][A-Z0-9_./-]*)", re.I)
+_REV_TOKEN = (r"(?:rev(?:ision)?\.?|version)\s*(?:no\.?|#)?\s*[:#-]?\s*"
+              r"([RV]?\d+(?:\.\d+)*[A-Z]?|[A-Z]\b)")
+_REVISION = re.compile(r"(?:^[ \t]*|\b(?:CO[AQ]|report|certificate)\s+)" + _REV_TOKEN, re.I | re.M)
 _TEMP_VALUE_SPECS = {"flash", "pour", "cloud", "aniline"}
 _MGKG_SPECS = {
     "vanadium", "sodium", "alsi", "aluminium", "silicon", "calcium",
@@ -267,12 +342,12 @@ def _unit_in(text: str) -> str | None:
 def _raw_numbers(text: str, keep_temps: bool = False) -> list[tuple[str, float]]:
     out = []
     for match in _NUMBER.finditer(_strip_noise(text, keep_temps=keep_temps)):
-        raw = re.sub(r"\s+", "", match.group(1)).replace("≤", "<").replace("≥", ">").rstrip(",.")
+        raw = re.sub(r"\s+", "", match.group(1)).rstrip(",.")
         try:
-            number = float(raw.lstrip("<>").replace(",", ""))
+            number = float(raw.lstrip("<>≤≥=").replace(",", ""))
         except ValueError:
             continue
-        norm = raw.replace(",", "") if re.fullmatch(r"[<>]?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw) else raw
+        norm = raw.replace(",", "") if re.fullmatch(r"(?:[<>]=?|[≤≥])?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?", raw) else raw
         out.append((norm, number))
     return out
 
@@ -283,13 +358,19 @@ def _numbers(text: str, bounds, keep_temps: bool = False) -> list[str]:
 
 
 def _spec_on(line: str):
-    """(key, where the name ends) for the first spec this line names, or None."""
+    """Canonical key and original label span; a method number alone is not a sediment test."""
     if _NOT_A_SPEC.search(line):
         return None
     for key, pattern in _NAME_RES:
         match = pattern.search(line)
         if match:
-            return (_viscosity_key(line) if key == "visc" else key), match.end()
+            if key == "tsp" and (ambiguous := _AMBIGUOUS_SED.search(line)):
+                return "sediment", ambiguous.start(), ambiguous.end()
+            if key == "visc":
+                key = _viscosity_key(line)
+            if key == "asphaltenes" and re.search(r"\b(?:D[\s-]*6560|IP[\s-]*143)\b", line, re.I):
+                key = "asphaltenes_c7"  # specifically heptane insolubles
+            return key, match.start(), match.end()
     return None
 
 
@@ -399,7 +480,7 @@ def _update_table_layout(
 
 
 def _mean_value(vals: list[str]) -> str:
-    if len(set(vals)) == 1 or any(v.startswith(("<", ">")) for v in vals):
+    if len(set(vals)) == 1 or any(_QUALIFIER.match(v) for v in vals):
         return vals[0]
     nums = [Decimal(v.replace(",", "")) for v in vals]
     dp = max((len(v.split(".")[1]) if "." in v else 0) for v in vals)
@@ -423,15 +504,124 @@ def _pick_row_value(
     return values[0] if result_first else values[-1]
 
 
-def read_specs(text: str) -> list[dict]:
+def _text_result(cell):
+    """Keep the lab's wording, including an explicit ND detection limit; never turn ND into zero."""
+    m = _STATE.search(cell)
+    if not m:
+        return None
+    limit = _ND_LIMIT.match(cell, m.end()) if m.group("nd") else None
+    return cell[m.start():limit.end() if limit else m.end()].strip()
+
+
+def _sediment_procedure_key(method, procedure):
+    p = (procedure or "").lower()
+    if "thermal" in p:
+        return "tsp"
+    if "chemical" in p:
+        return "tsa"
+    if re.fullmatch(r"ISO[\s-]*10307-2", method or "", re.I):
+        # ISO 10307-2 Procedure A is thermal ageing, B is chemical ageing.
+        letter = re.fullmatch(r"proc(?:edure)?\.?[\s:#-]+([ab])", p)
+        if letter:
+            return "tsp" if letter[1] == "a" else "tsa"
+    return None
+
+
+def _level_cells(text, bounds):
+    """Keep row order with interleaved numeric results, bounds, ND and pending cells."""
+    states = [(m.start(), _text_result(text[m.start():])) for m in _STATE.finditer(text)]
+    if not states:
+        return _numbers(text, bounds)
+    for start, state in reversed(states):
+        text = text[:start] + " __STATE__ " + text[start + len(state):]
+    cells = []
+    for i, part in enumerate(text.split("__STATE__")):
+        if i:
+            cells.append(states[i - 1][1])
+        cells.extend(_numbers(part, bounds))
+    return cells
+
+
+def _reported_assay_label(line, start, end):
+    """Keep the original property wording, not the result, unit or method columns.
+
+    The distinguishing token can appear in the middle or at the end of the label,
+    e.g. "Total Sediment after ageing (TSP)" or "Asphaltenes (C7 insolubles)".
+    """
+    prefix = _METHOD.sub("|", line[:start]).rsplit("|", 1)[-1].lstrip(" \t|:-")
+    prefix = prefix if re.match(r"(?:total|sediment|asphaltenes?|existing|normal|potential|accelerated)\b", prefix, re.I) else ""
+    tail = line[end:]
+    stop = len(tail)
+    for pattern in [_METHOD, _PROCEDURE, _STATE, _NUMBER, *(p for p, _ in _UNIT_RES), re.compile(r"[|%\t]")]:
+        marker = pattern.search(tail)
+        if marker:
+            stop = min(stop, marker.start())
+    return (prefix + line[start:end] + tail[:stop]).strip().rstrip(" \t:,-|(")[:120]
+
+
+def _result_fields(value):
+    state = _STATE.match(value)
+    qualifier = _QUALIFIER.match(value)
+    return {
+        "status": ("pending" if state.group("pending") else "nondetect") if state else "reported",
+        **({"qualifier": qualifier[0]} if qualifier else {}),
+    }
+
+
+def _reading_id(row):
+    # Distinct methods for the same property and distinct samples are allowed. Revision is
+    # NOT an identity field: it updates a reading, not the sample size.
+    return (row["key"], *(re.sub(r"\s+", "", str(row.get(k) or "")).casefold() for k in ("method", "procedure")),
+            *(str(row.get(k) or "").strip() for k in ("sample_id", "replicate_id")))
+
+
+def _revision_order(value):
+    """Order explicit numeric versions (5, R6, 6.1, 6A), or letters (A/B), only within a family."""
+    m = re.fullmatch(r"[RV]?(\d+(?:\.\d+)*)([A-Z]?)", value.upper())
+    if m:
+        parts = [int(x) for x in m[1].split(".")]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return "number", tuple(parts), m[2]
+    return ("letter", (), value.upper()) if re.fullmatch(r"[A-Za-z]", value) else None
+
+
+def _header_sample_ids(lines):
+    ids = {}
+    for i, line in enumerate(lines):
+        m = _SAMPLE.search(line)
+        if m and m[1].lower().rstrip(".") not in {"type", "date", "client", "sample", "test", "method"}:
+            ids[i] = m[1]
+        elif re.search(r"\bsample\s+(?:id|no\.?|number)\s*[:,]?(?:\s+type.*)?$", line, re.I) and i + 1 < len(lines):
+            # AmSpec: "Sample Sample ID, Type & Description" then "124-26-02262-006 HB#2"
+            m = re.match(r"(?=[\w/.-]*\d)([\w/.-]+)(?=\s|$)", lines[i + 1])
+            if m:
+                ids[i] = m[1]
+    return ids
+
+
+def read_specs(text: str, filename: str = "") -> list[dict]:
     """Specs found in a certificate's text. Handles "name ... result" on one line and one cell per line."""
     lines = [line.strip() for line in text.splitlines()]
-    found: dict[str, dict] = {}
+    found = {}
+    samples = _header_sample_ids(lines)
+    sample_id = None
+    sample_is_level = False
+    rev = _REVISION.search(text) or re.search(r"\b" + _REV_TOKEN, filename.replace("_", " "), re.I)
+    if not rev:
+        rev = re.search(r"(?:^|[\s_.-])v(\d+)(?=[\s_.-]|$)", filename, re.I)
+    revision = rev[1] if rev else None
     result_first = False
     level_cols = 0
+    level_names = []
     level_avg_idx: int | None = None
     saw_result_only_hdr = False
     for i, line in enumerate(lines):
+        if i in samples:
+            sample_id = samples[i]
+            desc = line if sample_id in line else (lines[i + 1] if i + 1 < len(lines) else "")
+            sample_is_level = bool(re.search(r"\b(?:upper|middle|lower|suction|(?:dead )?bottom|top)\b",
+                                             desc.split(sample_id, 1)[-1], re.I))
         if not line or len(line) > 220:
             continue
         hit = _spec_on(line)
@@ -439,16 +629,32 @@ def read_specs(text: str) -> list[dict]:
             result_first, level_cols, level_avg_idx, saw_result_only_hdr = _update_table_layout(
                 line, result_first, level_cols, level_avg_idx, saw_result_only_hdr
             )
+            header_levels = [w for w in re.findall(r"[a-z]+", line.lower()) if w in _LEVEL_WORDS | _COMP_WORDS]
+            if level_cols and len(header_levels) == level_cols:
+                level_names = header_levels
+            elif not level_cols:
+                level_names = []
             continue
         saw_result_only_hdr = False
-        key, name_end = hit
+        key, name_start, name_end = hit
+        reported_label = line[name_start:name_end]
+        if key in {"visc", "visc40", "visc50", "visc100"}:
+            temp = re.search(r"\b\d+(?:\.\d+)?\s*(?:°|deg(?:rees?)?\.?)?\s*(?:C(?:elsius)?|F(?:ahrenheit)?)\b", line, re.I)
+            if temp:
+                reported_label += " @ " + temp[0]
+        if key in _ASSAY_KEYS:
+            alias = re.match(r"\s*\((?:TSP|TSA|TSE|C[57])\)", line[name_end:], re.I)
+            if alias:
+                name_end += alias.end()
+            reported_label = _reported_assay_label(line, name_start, name_end)
+        row_text = [line]
         if key == "h2s":
             if not re.search(r"\bIP\s*570\b|\bliquid\b|mg\s*/\s*kg", line, re.I):
                 above_ctx = " ".join(lines[max(0, i - 2):i + 1])
                 below_ctx = " ".join(lines[i:min(len(lines), i + 4)])
                 if re.search(r"\bvapo(?:u)?r\b|\bD\s?-?5705\b", above_ctx, re.I) or re.search(r"\bv/v\b|\bppm\s*vol", below_ctx, re.I):
                     key = "h2s_vapor"
-        if key in found:
+        if key not in _ASSAY_KEYS and key in found:
             continue
         keep_temps = key in _TEMP_VALUE_SPECS
         bounds = SPECS[key][2]
@@ -456,7 +662,7 @@ def read_specs(text: str) -> list[dict]:
         if not keep_temps and unit in ("°C", "°F"):
             unit = None
         values = _numbers(line[name_end:], bounds, keep_temps=keep_temps)
-        value = _pick_row_value(values, result_first, level_cols, level_avg_idx)
+        value = _text_result(line[name_end:]) or _pick_row_value(values, result_first, level_cols, level_avg_idx)
         if value is None:
             # One cell per line: the result follows, after any method / unit / "typical" / "**" cells.
             seen = 0
@@ -464,11 +670,16 @@ def read_specs(text: str) -> list[dict]:
                 if not nxt:
                     continue
                 seen += 1
-                if seen > 7 or _spec_on(nxt) or _NOT_A_SPEC.search(nxt):
+                if seen > 7 or _spec_on(nxt) or _NOT_A_SPEC.search(nxt) or _REVISION.search(nxt):
                     break
+                row_text.append(nxt)
                 nxt_unit = _unit_in(nxt)
                 if keep_temps or nxt_unit not in ("°C", "°F"):
                     unit = unit or nxt_unit
+                state_result = _text_result(nxt)
+                if state_result:
+                    value = state_result
+                    break
                 raw_nums = _raw_numbers(nxt, keep_temps=keep_temps)
                 if raw_nums and not re.search(r"[A-Za-z]{4,}", _strip_noise(nxt, keep_temps=keep_temps)):
                     in_bounds = [raw for raw, num in raw_nums if bounds[0] <= num <= bounds[1]]
@@ -481,23 +692,61 @@ def read_specs(text: str) -> list[dict]:
                 # the unit cell often comes right after the result
                 after = [x for x in lines[i + 1:i + 12] if x]
                 for nxt in after[:seen + 2]:
+                    if _spec_on(nxt) or _NOT_A_SPEC.search(nxt):
+                        break
                     nxt_unit = _unit_in(nxt)
                     if keep_temps or nxt_unit not in ("°C", "°F"):
                         unit = unit or nxt_unit
         if value is None:
             continue
         label, default_unit, _ = SPECS[key]
-        if key == "density" and unit in (None, "kg/m³", "kg/L"):
-            unit = "kg/L" if float(value.lstrip("<>")) < 2 else "kg/m³"
+        if key == "density" and unit in (None, "kg/m³", "kg/L") and spec_number(value) is not None:
+            unit = "kg/L" if spec_number(value) < 2 else "kg/m³"
         if key in ("api", "sg", "ccai"):
             unit = default_unit
         if key in _MGKG_SPECS and unit == "ppm":
             unit = "mg/kg"
-        found[key] = {"key": key, "label": label, "value": value, "unit": unit if unit is not None else default_unit}
+        source = " ".join(row_text)
+        method, procedure = _METHOD.search(source), _PROCEDURE.search(source)
+        if key == "sediment" and procedure:
+            key = _sediment_procedure_key(method[0] if method else None, procedure[0]) or key
+            label = SPECS[key][0]
+        if key == "asphaltenes" and method and re.search(r"\b(?:D[\s-]*6560|IP[\s-]*143)\b", method[0], re.I):
+            key = "asphaltenes_c7"
+            label = SPECS[key][0]
+        reading = {"key": key, "label": label, "value": value, "unit": unit if unit is not None else default_unit,
+                   "reported_label": reported_label, **_result_fields(value)}
+        if sample_is_level and key in {"tsp", "tsa", "tse", "sediment"}:
+            reading["evidence"] = "level_sample"
+        for field, val in (("method", method[0] if method else None), ("procedure", procedure[0] if procedure else None),
+                           ("sample_id", sample_id), ("coa_revision", revision)):
+            if val:
+                reading[field] = val
+        if key in {"tsp", "tsa", "tse", "sediment"} and level_cols >= 2:
+            # A mean of heights is not a measured composite, even if all levels agree.
+            # If layout is ambiguous leave it for manual review; never take the first cell as a tank result.
+            cells = _level_cells(line[name_end:], bounds)
+            if len(cells) < level_cols or len(level_names) != level_cols:
+                continue
+            vals = cells[:level_cols] if result_first else cells[-level_cols:]
+            comp = next((j for j, k in enumerate(level_names) if k in {"comp", "composite"}), None)
+            if comp is None:
+                for level, val in zip(level_names, vals):
+                    r = {**reading, "value": val, "sample_id": " ".join(filter(None, (sample_id, level))),
+                         "evidence": "level_sample", **_result_fields(val)}
+                    if not _QUALIFIER.match(val):
+                        r.pop("qualifier", None)
+                    found.setdefault(_reading_id(r), r)
+                continue
+            reading = {**reading, "value": vals[comp], **_result_fields(vals[comp])}
+            if not _QUALIFIER.match(vals[comp]):
+                reading.pop("qualifier", None)
+        found.setdefault(_reading_id(reading) if key in _ASSAY_KEYS else key, reading)
 
-    ordered = [found[k] for k in SPECS if k in found]
+    order = {k: i for i, k in enumerate(SPECS)}
+    ordered = sorted(found.values(), key=lambda s: order[s["key"]])
     if _D7845_HEADER_RE.search(text):
-        ordered.extend(_read_d7845_positives(lines, set(found.keys())))
+        ordered.extend(_read_d7845_positives(lines, {s["key"] for s in ordered}))
     return ordered
 
 
@@ -639,7 +888,7 @@ def propose(filename: str, text: str, tank_ids: list[str], today: date, sent=Non
         "sample_date": sample_date.isoformat() if sample_date else None,
         "date_source": source,
         "lab": find_lab(text, sender),
-        "specs": read_specs(text),
+        "specs": read_specs(text, filename),
         "text_found": len(text.strip()) > 40,
     }
 
@@ -882,7 +1131,7 @@ def spec_number(value) -> float | None:
     raw = str(value).strip()
     if not raw:
         return None
-    cleaned = raw.lstrip("<>≤≥ ").replace(",", "")
+    cleaned = raw.lstrip("<>≤≥= ").replace(",", "")
     try:
         num = float(cleaned)
     except ValueError:
@@ -1196,6 +1445,143 @@ def composite_summary(units: list[dict]) -> dict:
 
 # --------------------------------------------------------------------------- saving, and how current it is
 
+def _assay_label_key(label):
+    low = label.lower().strip()
+    if _AMBIGUOUS_SED.search(low):
+        return "sediment"
+    if low in _ASSAY_KEYS:
+        return low
+    return next((k for k, pattern in _ASSAY_RES if pattern.search(label)), None)
+
+
+_META_TEXT = {"reported_label": 120, "method": 100, "procedure": 100, "sample_id": 100,
+              "coa_revision": 60, "evidence": 60, "replicate_id": 100, "bound_kind": 30}
+
+_VISC_KEYS = {"visc", "visc40", "visc50", "visc100"}
+VISC_TRACE_FIELDS = {"visc_basis", "coverage_volume_pct", "visc_note", "viscosity_sources", "visc_trace_for"}
+
+
+def _trace_number(v, field, *, pct=False):
+    if v is None:
+        return None  # explicitly unknown is NOT zero or 100% represented
+    try:
+        n = float(v)
+        if isinstance(v, bool) or not math.isfinite(n) or (pct and not 0 <= n <= 100):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"Invalid viscosity {field}") from None
+    return n
+
+
+def _trace_text(v, limit):
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError("Invalid viscosity trace text")
+    return v[:limit]
+
+
+def _viscosity_source(raw):
+    """Only store the immediate stream, never recursively copy a whole child forecast."""
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid viscosity source")
+    src = {}
+    for k, limit in (("source", 160), ("method", 60), ("evidence", 60), ("note", 2048)):
+        if k in raw:
+            src[k] = _trace_text(raw[k], limit)
+    for k in ("value_cst", "target_temp_c", "walther_slope", "coverage_volume_pct", "coverage_mass_pct"):
+        if k in raw:
+            src[k] = _trace_number(raw[k], k, pct=k.endswith("_pct"))
+    for k in ("source_temps_c", "source_values_cst", "source_evidence"):
+        if k in raw:
+            if not isinstance(raw[k], list) or len(raw[k]) > 2:
+                raise ValueError(f"Invalid viscosity {k}")
+            src[k] = [(_trace_text(x, 60) if k == "source_evidence" else _trace_number(x, k)) for x in raw[k]]
+    lengths = {len(src[k]) for k in ("source_temps_c", "source_values_cst", "source_evidence") if k in src}
+    if len(lengths) > 1:
+        raise ValueError("Viscosity source temperatures and readings must correspond")
+    return src
+
+
+def _viscosity_meta(item, key, value, unit, meta):
+    if key not in _VISC_KEYS:
+        if "visc_trace_for" in item:  # a stored viscosity row was relabelled as another property
+            return {"evidence": "assumed", "_override": True,
+                    **({"coverage_mass_pct": 0.0} if "coverage_mass_pct" in item else {})}
+        return {}
+    if not VISC_TRACE_FIELDS.intersection(item) and meta.get("evidence") not in {"estimated", "predicted"}:
+        return {}
+    # A cached trace applies only to the reading as stored. Old callers that copy a
+    # whole row and then edit its value/unit must not attach the old model evidence.
+    bound = _QUALIFIER.match(value)
+    op = bound[0] if bound else ""
+    numeric = spec_number(value)
+    # Formatting-only edits (251 vs 251.0, cSt vs CST) are still the same result.
+    result = ({"<=": "≤", ">=": "≥", "=": ""}.get(op, op) + repr(numeric)
+              if numeric is not None and math.isfinite(numeric) else value)
+    sig = [key, result, unit.strip().casefold(), meta.get("reported_label", "").casefold()]
+    if (item.get("_override") or meta.get("evidence") in {"assumed", "assumption"}
+            or ("visc_trace_for" in item and item["visc_trace_for"] != sig)):
+        return {"evidence": "assumed", "_override": True, "coverage_volume_pct": 0.0,
+                **({"coverage_mass_pct": 0.0} if "coverage_mass_pct" in item else {})}
+    out = {"visc_trace_for": sig}
+    if "visc_basis" in item:
+        if item["visc_basis"] not in ("vol", "mass", "linear"):
+            raise ValueError("Invalid viscosity mixing basis")
+        out["visc_basis"] = item["visc_basis"]
+    for k in ("coverage_volume_pct", "coverage_mass_pct"):
+        if k in item:
+            out[k] = _trace_number(item[k], k, pct=True)
+    if "visc_note" in item:
+        out["visc_note"] = _trace_text(item["visc_note"], 8192)
+    if "viscosity_sources" in item:
+        if not isinstance(item["viscosity_sources"], list):
+            raise ValueError("Viscosity sources must be a list")
+        out["viscosity_sources"] = [_viscosity_source(s) for s in item["viscosity_sources"]]
+    return out
+
+
+def _clean_reading(item, value):
+    meta = {}
+    for k, limit in _META_TEXT.items():
+        if item.get(k) is not None:
+            s = " ".join(str(item[k]).split())[:limit]
+            if s:
+                meta[k] = s
+    if item.get("source_document_id") is not None:
+        doc_id = item["source_document_id"]
+        if type(doc_id) is not int or doc_id <= 0:
+            raise ValueError("Source document ID must be a positive integer")
+        meta["source_document_id"] = doc_id
+    for k in ("user_override", "_override"):
+        if item.get(k) is True:
+            meta[k] = True
+    if item.get("coverage_mass_pct") is not None:
+        try:
+            pct = float(item["coverage_mass_pct"])
+            if isinstance(item["coverage_mass_pct"], bool) or not 0 <= pct <= 100:
+                raise ValueError
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("Mass coverage must be a percentage from 0 to 100") from None
+        meta["coverage_mass_pct"] = pct
+    status = str(item.get("status") or "").lower().strip()
+    if not value and status in {"pending", "nondetect"}:
+        value = "Pending" if status == "pending" else "ND"
+    fields = _result_fields(value)
+    if status in {"pending", "nondetect"} and fields["status"] != status:
+        raise ValueError(f"{status} conflicts with the reported value {value}")
+    qualifier = str(item.get("qualifier") or "").strip()
+    if qualifier and fields["status"] == "reported":
+        if not re.fullmatch(r"[<>]=?|[≤≥=]", qualifier):
+            raise ValueError("Invalid result qualifier")
+        if "qualifier" in fields and fields["qualifier"] != qualifier:
+            raise ValueError("The qualifier conflicts with the reported value")
+        if "qualifier" not in fields:
+            value = qualifier + value
+            fields["qualifier"] = qualifier
+    return value, {**meta, **fields}
+
+
 def clean_specs(raw) -> list[dict]:
     """Specs as typed in the review dialog -> what is stored. Raises ValueError with a message for the user."""
     if not isinstance(raw, list):
@@ -1209,6 +1595,7 @@ def clean_specs(raw) -> list[dict]:
             label = SPECS[item["key"]][0]
         value = " ".join(str(item.get("value") if item.get("value") is not None else "").split())[:40]
         unit = " ".join(str(item.get("unit") or "").split())[:20]
+        value, meta = _clean_reading(item, value)
         if not label and not value:
             continue  # an empty row in the dialog
         if not label:
@@ -1216,11 +1603,26 @@ def clean_specs(raw) -> list[dict]:
         if not value:
             raise ValueError(f"Enter a value for {label}, or remove the row")
         low = label.lower()
-        key = item.get("key") if item.get("key") in SPECS and SPECS[item["key"]][0].lower() == low else None
-        key = key or _LABEL_TO_KEY.get(low) or _ALIASES.get(low) or "x_" + re.sub(r"[^a-z0-9]+", "_", low).strip("_")
-        if key in seen:
+        key = _LABEL_TO_KEY.get(low) or _ALIASES.get(low) or _assay_label_key(label)
+        if item.get("key") in _ASSAY_KEYS:
+            key = item["key"]
+        if key in {"sediment", "asphaltenes"} and not item.get("user_override"):
+            # Only explicit lab wording can resolve a historical generic reading. A method
+            # alone or our old "TSP / Sediment" display label is not sufficient.
+            resolved = _assay_label_key(meta.get("reported_label") or label)
+            if key == "sediment" and resolved in (None, "sediment"):
+                resolved = _sediment_procedure_key(meta.get("method"), meta.get("procedure"))
+            family = {"tsp", "tsa", "tse"} if key == "sediment" else {"asphaltenes_c5", "asphaltenes_c7"}
+            if resolved in family:
+                key = resolved
+        key = key or "x_" + re.sub(r"[^a-z0-9]+", "_", low).strip("_")
+        if (key in _ASSAY_KEYS and label != SPECS[key][0] and not meta.get("_override")
+                and meta.get("evidence") in (None, "measured", "reported_bound")):
+            meta.setdefault("reported_label", label)
+        identity = _reading_id({"key": key, **meta})
+        if identity in seen:
             raise ValueError(f"{SPECS[key][0] if key in SPECS else label} is listed twice")
-        seen.add(key)
+        seen.add(identity)
         default_unit = SPECS[key][1] if key in SPECS else ""
         final_unit = unit or default_unit
         # Normalize temperature units ('f' -> '°F', 'c' -> '°C') or inline '208 F' / '>110 °C' on temperature specs
@@ -1240,11 +1642,36 @@ def clean_specs(raw) -> list[dict]:
             "label": SPECS[key][0] if key in SPECS else label,
             "value": value,
             "unit": final_unit,
+            **meta,
+            **_viscosity_meta(item, key, value, final_unit, meta),
         })
     if len(out) > MAX_SPECS:
         raise ValueError(f"At most {MAX_SPECS} specs per certificate")
     order = {k: i for i, k in enumerate(SPECS)}
     return sorted(out, key=lambda s: order.get(s["key"], len(order)))
+
+
+def merge_revised_specs(existing, incoming):
+    """Merge a re-read/revised certificate for the *same* unit. Not for deliberate full-list edits.
+
+    An absent row is not a deletion. Assay readings with another method, procedure or
+    sample remain separate; explicit user overrides survive automated re-reads.
+    """
+    rows = list(clean_specs(existing or []))
+    indices = {_reading_id(row): i for i, row in enumerate(rows)}
+    for new in clean_specs(incoming or []):
+        ident = _reading_id(new)
+        if ident not in indices:
+            indices[ident] = len(rows)
+            rows.append(new)
+        else:
+            i = indices[ident]
+            old = rows[i]
+            before, after = (_revision_order(r.get("coa_revision", "")) for r in (old, new))
+            if old.get("user_override") or (before and after and before[0] == after[0] and before > after):
+                continue
+            rows[i] = new
+    return clean_specs(rows)
 
 
 def received_since(ds, tank_id: str, sample_date: str, today: date) -> dict:

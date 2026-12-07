@@ -36,9 +36,13 @@ The first run of `run_tracker.bat` creates `.venv` and installs the packages. If
 | **To Do** | `3` | Every open action in the order it is needed, plus documents not yet linked to a movement. |
 | **Term Contracts** | `4` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
 | **COAs** | `5` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
-| **Charybdis** | `6` | Blending workbench: Refutas/ASTM D7152 viscosity and OMS flash/pour models, 2-component sweeps, LP recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
+| **Charybdis** | `6` | Blending workbench: multi-stream sensitivity previews, Refutas/ASTM D7152 viscosity and OMS flash/pour models, recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
 | **Terminal** | `7` | BOSTCO physical **Site map** and **Pipe lanes** schematic, berth/line schedule, pre-arrival readiness gates, cross-terminal Delay Ledger, and Kinder Morgan Portal & Dock Log reconciliation (can also pop out to its own window). |
 | **Calculator** *(top bar)* | `C` | Pop-over scratchpad over any view or open movement: convert units by API gravity, density ↔ API, and work out API or viscosity price sliders. Nothing typed there is saved. |
+
+**Checking blend quality.** Charybdis keeps potential (TSP), accelerated (TSA), existent (TSE), and unspecified sediment separate. A calculated sediment value covers only the indicated fraction of blend mass; even 100% input coverage is not a tested blend. In a saved blend's lab comparison, record the sample type, actual recipe and COA revision against the frozen forecast. A saved blend used as a new input carries its prediction and coverage, not a new lab measurement. See the [offline 200-7 × 100-16 TSP trial](docs/tsp-pilot/README.md) for what to collect and how to score a nonlinear curve without changing live predictions.
+
+**Exploring a recipe.** In Studio’s **Blend sensitivity** panel, choose a stream and move the preview slider. **One vs. rest** redistributes barrels across the other active, adjustable streams in their current proportions; **Pair exchange** changes only two streams. The horizontal axis is the selected stream’s share of the adjustable barrels, not its percentage of the entire cargo. Read the whole-recipe shares beside the barrels and compare quality and cost at the same split. For a split between sampled points, enter the percentage and choose **Model exact %**. Only **Apply preview** changes the draft; **Undo** restores it. The Excel blend sheet includes the modeled scenarios.
 
 ### Editing the schedule
 
@@ -175,6 +179,12 @@ exactly what is still missing.
 
 The **Attention** bar above the grid counts each flag; click one to show only those rows.
 
+### Following one BOSTCO movement
+1. **Start from the lifting.** Open its deal leg from Term Contracts or match the recap to the existing movement. Its quota month is a commercial choice; the physical date drives inventory.
+2. **Allocate and nominate.** The tank row shows the balance immediately before and after this movement, including earlier movements that day. Select the balance to inspect its projection. Review changes in Charybdis before applying planned draws. At nomination, check the shore sample or the named cargo certificate: a predicted blend is not a lab result.
+3. **Record what happened.** The import receipt separates linked evidence, changed fields and items requiring review. An unresolved difference is not a new accepted timestamp. Hose-off, vessel departure and shore-line clearance are separate events; a delay recorded on the movement also appears in Terminal.
+4. **Close and reconcile.** Follow the movement’s outstanding actuals, linkage, final report and per-leg settlement. Select a tank in month-end reconciliation to trace signed plans, actuals and gauge resets, then use **Back** to return to the same month. Inspecting the trace does not post a gauge.
+
 ### To Do
 
 The **To Do** tab lines up what every movement still needs, one line per action, in the order it is needed:
@@ -190,7 +200,7 @@ Overdue, Today, Tomorrow, This week, Later, and To close out.
 
 - **Us** means it is ours to do; **Waiting** means the counterparty has to act. That comes from the incoterm on the
   deal leg, so set one. The buttons at the top show only one or the other.
-- Click a line to open its movement. A line goes by itself when its data is in.
+- Click an action to open its field, tank, parcel or deal leg over the list. Closing the movement returns to the same filter. The movement header prioritizes unresolved flags, then the earliest due action, and shows who owns it.
 - For what HELM cannot see, such as a COA you have sent, click the **✓** at the start of the line to tick it off.
   It leaves the list and the counts; **Undo** on the message puts it straight back.
 - **Done** at the top shows the ticked-off lines with who ticked each and when; click a ✓ there to put its line
@@ -199,10 +209,9 @@ Overdue, Today, Tomorrow, This week, Later, and To close out.
   movement's checklist still shows what is missing.
 - Movements before the "Track open paperwork from" date in Settings are left out.
 
-**Term contracts** sit beside the list as a quick monthly summary for active contracts, while full management lives in
-the **Term Contracts** tab (see below).
+**BOSTCO closeout** requires evidence: a completed pumping milestone, all shore legs actual, a final report, or an operator-set In Progress/Actualized stage on or after the scheduled day. A late nomination without those signals stays open for execution. A bookout does not need a transport, tank, inspector or T4.
 
-**Documents with no movement** appear under that, only when there are any, with **Auto-Match** to suggest the
+**Documents with no movement** appear alongside the list only when there are any, with **Auto-Match** to suggest the
 movement each belongs to.
 
 ### Term Contracts
@@ -279,8 +288,7 @@ The **COAs** tab (`5`) has two views switched at the top, plus a **Not yet filed
 
 ### Calculator (`C`)
 
-Three calculators side by side in a pop-over modal accessible from any tab or open movement. What is typed stays in memory until HELM is closed; nothing is saved, backed up
-or sent anywhere.
+Calculator opens over any tab or movement. Opening it with `C` keeps your scratchpad; opening a new settlement task starts a fresh worksheet for that deal leg. If more than one parcel could apply, choose the evidence or enter final figures manually. For split contracts, the suggested quantity is the **leg’s nominated barrels**, not the whole cargo. Check final barrels, prices and slider terms before using the result. Nothing typed here is saved.
 
 - **Convert by API** — type an API gravity or a specific gravity (either fills the other) and a quantity in mt, bbl
   or kb. It gives the specific gravity, pounds per gallon, barrels per metric ton, and the quantity in barrels and
@@ -298,7 +306,7 @@ or sent anywhere.
 
 ### Terminal (BOSTCO)
 
-The **Terminal** tab (`8`, or popped out at `?popout=terminal`) models physical execution at BOSTCO alongside a
+The **Terminal** tab (`7`, or popped out at `?popout=terminal`) models physical execution at BOSTCO alongside a
 cross-terminal **Delay Ledger** and Kinder Morgan **Portal & Dock Log** reconciliation.
 
 #### BOSTCO Flow & Schedule

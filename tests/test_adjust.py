@@ -205,10 +205,10 @@ class AdjustTest(unittest.TestCase):
                 ("Work out the viscosity adjustment with Buyer Co", f"visc_adj:leg{sell['id']}", "closeout", "us"),
                 ("Work out the flash point adjustment with Buyer Co", f"flash_adj:leg{sell['id']}", "closeout", "us")])
             hint = next(x["detail"] for x in c.get("/api/todo").json()["items"] if x["key"] == "api_adj")
-            self.assertIn("Adjustments tab", hint)
+            self.assertIn("Calculator", hint)
             flash_hint = next(x["detail"] for x in c.get("/api/todo").json()["items"]
                               if x["movement_id"] == ahead["id"] and x["key"] == "flash_adj")
-            self.assertNotIn("Adjustments tab", flash_hint)
+            self.assertNotIn("Calculator", flash_hint)
             self.assertIn("tick this line off", flash_hint)
             # Nothing about an adjustment is stored, so its line goes when it is ticked off, and comes back when put back.
             line = {"movement_id": ahead["id"], "line": f"api_adj:leg{sell['id']}"}

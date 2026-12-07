@@ -13,7 +13,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from . import coa, config, db, domain
-from .constants import STAGE_LABELS
+from .blend_math import SEDIMENT_LABELS
+from .constants import GAL_PER_BBL, LB_PER_MT, STAGE_LABELS, WATER_LB_PER_GAL
+from .platts_specs import _sediment_reading, component_sediment_specs
+from .quality_evidence import predicted as predicted_source
+
+_SOURCE_FIELDS = {
+    "source_lot": "Source lot", "feedstock_origin": "Feedstock origin", "feedstock_family": "Stated feedstock family",
+    "source_ref": "Source reference", "source_evidence": "Source evidence", "source_forecast_id": "Source forecast ID",
+    "solvency_role": "Solvency role",
+}
 
 EXPORT_NAME = "Fuel Oil Schedule - Latest.xlsx"
 HEADER_FILL = PatternFill("solid", fgColor="FFDC6D")
@@ -89,7 +98,13 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
             if me and me.get("notes"):
                 desc = f"{desc} · {me['notes'].splitlines()[0]}"
             doc_note = f"{len(me_docs)} reconciliation doc{'s' if len(me_docs) != 1 else ''}" if me_docs else ""
-            row = [domain.parse_date(day), stage_lbl, "", "MONTH END", desc, "", "", "", "", "BOSTCO", "", ""]
+            lk_parts = []
+            if me and me.get("lsfo_linkage"):
+                lk_parts.append(f"LS: {me['lsfo_linkage']}")
+            if me and me.get("hsfo_linkage"):
+                lk_parts.append(f"HS: {me['hsfo_linkage']}")
+            lk_text = " / ".join(lk_parts)
+            row = [domain.parse_date(day), stage_lbl, "", "MONTH END", desc, "", "", "", "", "BOSTCO", lk_text, ""]
             row += [obj[t]["gauged_bbl"] if t in obj else None for t in tank_ids] + [None] + [running[t] for t in tank_ids] + [doc_note, f"ME-{ym}" if ym else ""]
             ws.append(row)
             for c in range(1, len(headers) + 1):
@@ -223,6 +238,7 @@ def build_workbook(conn, today: date | None = None) -> Workbook:
     # Cargo & Parcel COAs
     unit_records = domain_unit_records(ds)
     _append_cargo_parcel_sheet(wb, unit_records)
+    _append_sediment_inputs(wb, unit_records)
 
     # Documents
     ws = _sheet(wb, "Documents", ["Move Code", "Type", "Filename", "Path (relative to cloud root)", "Added"],
@@ -313,7 +329,7 @@ QUALITY_SPEC_COLS = [
     ("nitrogen", "Nitrogen (ppm)", 13, "#,##0", "other"),
     ("ash", "Ash (wt%)", 11, "0.000", "other"),
     ("asphaltenes", "Asphaltenes (wt%)", 15, "0.00", "other"),
-    ("sediment", "Sediment (wt%)", 13, "0.000", "other"),
+    *((key, f"{label} (wt%)", 23, "0.0000", "other") for key, label in SEDIMENT_LABELS.items()),
     ("water", "Water (vol%)", 12, "0.00", "other"),
     ("bsw", "BS&W (vol%)", 12, "0.00", "other"),
     ("_flash_f", "Flash (°F)", 12, "0.0", "other"),
@@ -423,6 +439,25 @@ def domain_unit_records(ds: domain.Dataset) -> list[dict]:
 
 
 def _unit_spec_cell(rec: dict, key: str):
+    if key in SEDIMENT_LABELS:
+        rows = [s for s in rec.get("specs") or [] if s.get("key") == key]
+        if len(rows) > 1:
+            return "Multiple readings — see Sediment Inputs"
+        if rows:
+            reading = rows[0]
+            value = _reported_sediment(reading)
+            unit = str(reading.get("unit") or "").lower().replace(" ", "")
+            if unit not in ("", "wt%", "%wt", "%", "%m/m", "%(m/m)", "mass%", "%mass"):
+                value = f"{value} {reading['unit']}"
+            if reading.get("_override") or reading.get("evidence") in ("assumption", "assumed"):
+                return f"{value} (assumed, unverified)"
+            if reading.get("evidence") == "baseline" or _derived_source(rec):
+                return f"{value} (baseline, unverified)"
+            if reading.get("evidence") in ("inherited", "predicted"):
+                return f"{value} ({reading['evidence']}, unverified)"
+            return value
+        value = _sediment_cell_value(rec["spec_map"].get(key))
+        return f"{value} (baseline, unverified)" if value is not None and _derived_source(rec) else value
     if key == "api":
         raw = rec["spec_map"].get("api")
         return _cell_spec_val(raw) if raw is not None else rec.get("api")
@@ -458,7 +493,7 @@ def _append_cargo_parcel_sheet(wb: Workbook, records: list[dict]) -> None:
     core_keys = [c for c in QUALITY_SPEC_COLS if c[0] in (
         "api", "sg", "visc50", "visc100", "sulfur", "carbon", "_metals_total",
         "vanadium", "nickel", "sodium", "iron", "_alsi_eff", "calcium", "zinc",
-        "ash", "asphaltenes", "sediment", "water", "_flash_f", "_flash_c", "_pour_f", "_pour_c", "h2s", "ccai",
+        "ash", "asphaltenes", *SEDIMENT_LABELS, "water", "_flash_f", "_flash_c", "_pour_f", "_pour_c", "h2s", "ccai",
     )]
     tail_headers = [("Location", 12), ("Trade #", 18), ("Lab", 12), ("COA File", 28), ("Notes", 34)]
     headers = [h for h, _ in fixed_headers] + [h for _, h, _, _, _ in core_keys] + [h for h, _ in tail_headers]
@@ -546,6 +581,12 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     thin_bottom = Border(bottom=Side(style="thin", color="CBD5E1"))
 
     def stat_for(key: str, field: str):
+        if key in SEDIMENT_LABELS and any(
+            _unit_spec_cell(rec, key) is not None and not isinstance(_unit_spec_cell(rec, key), (int, float))
+            for rec in records
+        ):
+            # Preserve the individual readings; don't roll bounds or baselines into point statistics.
+            return None
         if key == "_metals_total":
             return metals_stat.get(field) if metals_stat else None
         if key == "_alsi_eff":
@@ -647,9 +688,208 @@ def build_quality_tracking_workbook(records: list[dict], summary: dict, filter_l
     last_row = max(ws.max_row, header_row)
     ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_row}"
 
+    _append_sediment_inputs(wb, records)
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()
+
+
+def _viscosity_label(cfg):
+    return {"linear": "Linear average, volume-weighted", "mass": "ASTM D7152-style (+0.7), mass-weighted"}.get(
+        (cfg or {}).get("visc_basis"), "Refutas VBI (+0.8), volume-weighted")
+
+
+def _sediment_cell_value(raw):
+    """Keep inequalities, qualifiers and pending texts verbatim; point values remain numeric."""
+    if raw is None or raw == "":
+        return None
+    try:
+        value = float(raw)
+        if 0 <= value <= 100:
+            return value
+    except (ValueError, TypeError):
+        pass
+    return str(raw)
+
+
+def _derived_source(rec):
+    return bool(rec.get("source_blend_id") or rec.get("predicted") or rec.get("source_kind") in ("BLEND", "COUNTERPARTY_AVG")
+                or rec.get("source_evidence") in ("predicted", "historical_average") or predicted_source(rec))
+
+
+def _reported_sediment(reading):
+    raw = str(reading.get("value") if reading.get("value") is not None else "").strip()
+    q = reading.get("qualifier")
+    if q in ("<", ">", "≤", "≥", "<=", ">=") and isinstance(_sediment_cell_value(raw), (int, float)):
+        raw = f"{q}{raw}"
+    if reading.get("status") in ("pending", "nondetect") and not coa.is_censored(raw):
+        if not raw:
+            return reading["status"]
+        if isinstance(_sediment_cell_value(raw), (int, float)):
+            return f"{reading['status']} ({raw})"
+    return _sediment_cell_value(raw)
+
+
+def _append_sediment_inputs(wb, records):
+    """One row per original reading: no last-record-wins across samples or certificate revisions."""
+    ws = None
+    for rec in records:
+        for s in rec.get("specs") or []:
+            if not isinstance(s, dict) or s.get("key") not in SEDIMENT_LABELS:
+                continue
+            if ws is None:
+                ws = _sheet(wb, "Sediment Inputs", [
+                    "Stream / Parcel", "Source", "Assay", "Reported name", "Reading", "Unit", "Evidence",
+                    "Represented mass of this input (%)", "Method", "Procedure", "Sample ID", "COA revision",
+                    "Replicate", "Lab", "Sample date", "COA file", "COA ID", "Source document ID",
+                ], [30, 20, 32, 32, 18, 12, 32, 23, 24, 21, 24, 18, 16, 20, 16, 40, 14, 20])
+            prepared, = component_sediment_specs([s], synthetic=_derived_source(rec))
+            parsed = _sediment_reading(s["key"], prepared)
+            coverage = parsed["coverage_mass_pct"] if parsed else 0
+            if prepared.get("evidence") == "assumption":
+                ev = "Assumed input · not measured"
+            elif not parsed:
+                ev = "No usable assay result"
+            elif sum(row.get("key") == s["key"] for row in rec["specs"] if isinstance(row, dict)) > 1:
+                ev, coverage = "Multiple readings · no representative result", 0
+            elif parsed["evidence"] == "baseline":
+                ev = "Planning baseline · not measured on blend"
+            else:
+                ev = "Reported bound" if parsed["op"] else s.get("evidence") or "COA-reported input"
+            ws.append([rec.get("label") or rec.get("name"), rec.get("move_code") or rec.get("source_kind"),
+                       SEDIMENT_LABELS[s["key"]], s.get("reported_label") or s.get("label"),
+                       _reported_sediment(s), s.get("unit"), ev, coverage,
+                       s.get("method"), s.get("procedure"), s.get("sample_id"), s.get("coa_revision"),
+                       s.get("replicate_id"), rec.get("lab"), rec.get("sample_date"), rec.get("filename"),
+                       rec.get("coa_id"), s.get("source_document_id") or rec.get("document_id")])
+    if ws:
+        ws.auto_filter.ref = ws.dimensions
+
+
+def _sediment_readout(result, key):
+    if result.get("sediment_evidence") is not None:
+        # Current results are authoritative, including the absence of an assay.
+        ev = result["sediment_evidence"].get(key, {})
+        raw, pct = ev.get("value"), ev.get("coverage_mass_pct", 0)
+    else:
+        specs = result.get("current_prediction_specs", result.get("predicted_specs"))
+        spec = next((s for s in specs or [] if s.get("key") == key), {})
+        row = next((r for r in (result.get("evaluation") or {}).get("rows") or [] if r.get("key") == key), {})
+        raw = spec.get("value") if spec.get("evidence") == "baseline" else None
+        pct = spec.get("coverage_mass_pct") if spec.get("evidence") == "baseline" else row.get("coverage_mass_pct")
+    if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not 0 <= pct <= 100:
+        pct = None
+    return _sediment_cell_value(raw), pct
+
+
+_SENSITIVITY_CORE = {
+    "visc50": "Viscosity @ 50°C (cSt)", "sulfur": "Sulfur (wt%)", "api": "API gravity (°API)",
+    "flash_f": "Flash point (°F)", "pour_f": "Pour point (°F)", "alsi": "Al + Si (mg/kg)",
+    "water": "Water (vol%)", "cost_per_bbl": "Blend cost ($/bbl)",
+}
+_SENSITIVITY_OPTIONAL = {
+    "margin_per_bbl": "Margin ($/bbl)", "net_sell_per_bbl": "Net sale price ($/bbl)",
+    "slider_adj_per_bbl": "Price adjustment ($/bbl)", "density": "Density @ 15°C (kg/m³)",
+    "ccai": "CCAI (index)", "bsw": "BS&W (vol%)", "ash": "Ash (wt%)", "carbon": "Carbon residue (wt%)",
+    "visc40": "Viscosity @ 40°C (cSt)", "visc100": "Viscosity @ 100°C (cSt)",
+}
+
+
+def _append_blend_sensitivity(wb, draft, result, comps):
+    """Write the evaluated scenarios, never an interpolation or another call to the model."""
+    s = result["sensitivity"]
+    points = s.get("points") or []
+    current = s.get("current") or {}
+    current_pct = current.get("pct", s.get("current_pct"))
+    preview = s.get("preview_pct", (draft.get("sensitivity") or {}).get("preview_pct"))
+    comps = comps or draft.get("components") or []
+    n_streams = max([len(comps), *(len(p["volumes_bbl"]) for p in points)])
+    names = [(comps[i].get("label") if i < len(comps) else None) or f"Stream {i + 1}" for i in range(n_streams)]
+    metrics = dict(_SENSITIVITY_CORE)
+    for k, label in _SENSITIVITY_OPTIONAL.items():
+        if any(p["values"].get(k) is not None or any(p["by_key"].get(k, {}).get(side) is not None
+               for side in ("lo", "hi")) for p in points):
+            metrics[k] = label
+    for k, meta in (s.get("metric_meta") or {}).items():
+        if k not in metrics and k not in _SENSITIVITY_OPTIONAL and k not in SEDIMENT_LABELS:
+            # Additional native assay keys are present only for active contract
+            # targets. Keep the column even when its values are all unknown.
+            metrics[k] = f"{meta['label']} ({meta['unit']})" if meta["unit"] else meta["label"]
+    headers = [
+        "Scenario", "Stream A share of variable pool (%)",
+        *(f"Stream {i + 1}: {name} (gross bbl)" for i, name in enumerate(names)),
+        "Modeled net blend (bbl)", *metrics.values(), "Price coverage (%)", "Model status", "Quantity blockers",
+        "Missing / unverified metrics", "Sediment verification",
+    ]
+    ws = _sheet(wb, "Blend Sensitivity", headers,
+                [32, 27, *[23 for _ in names], 22, *[21 for _ in metrics], 20, 17, 54, 65, 50])
+    ws.row_dimensions[1].height = 42
+
+    def append(row):
+        ws.append(row)
+        # Quantity blockers, stream names and assumptions are literal text, not Excel formulas.
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+
+    for p in points:
+        pct, vals, quality = p["pct"], p["values"], p["by_key"]
+        markers = [label for value, label in ((current_pct, "Current"), (preview, "Preview")) if value == pct]
+        notes = []
+        for key, label in metrics.items():
+            row = quality.get(key, {})
+            if vals.get(key) is None or row.get("status") == "unverified":
+                note = "not modeled" if vals.get(key) is None else "unverified"
+                cov = row.get("coverage_pct")
+                if cov is not None:
+                    pct_text = ">99.99" if 99.99 < cov < 100 else "<0.01" if 0 < cov < .01 else f"{cov:.2f}"
+                    note += f", {pct_text}% coverage"
+                notes.append(f"{label}: {note}")
+        notes.extend(f"{key}: unverified contract target" for key in p.get("other_unverified_targets", []))
+        sediment = [("unspecified sediment" if key == "sediment" else key.upper()) for key in SEDIMENT_LABELS if key in quality]
+        volumes = p["volumes_bbl"]
+        append([" + ".join(markers) or "Modeled", pct, *(volumes + [None] * (n_streams - len(volumes))), p.get("net_bbl"),
+                *(vals.get(k) for k in metrics), quality.get("cost_per_bbl", {}).get("coverage_pct"),
+                p.get("status"), "; ".join(p["issues"]) or None, "; ".join(notes) or None,
+                f"Unverified ({', '.join(sediment)}); representative blend lab test required." if sediment else None])
+        if markers:
+            ws.cell(ws.max_row, 1).font = Font(bold=True, color="1E40AF")
+        if p["issues"]:
+            ws.cell(ws.max_row, len(headers) - 2).fill = WARN_FILL
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
+
+    def name(i):
+        return f"#{i + 1}: {names[i]}" if type(i) is int and 0 <= i < len(names) else None
+
+    a, b = s.get("comp_a_idx"), s.get("comp_b_idx")
+    current_vols = current.get("volumes_bbl") or [c.get("volume_bbl") or 0 for c in comps]
+    balancing = ([b] if name(b) else []) if s.get("mode") == "pair" else [
+        i for i in s.get("adjustable_indices", []) if i != a and name(i) and i < len(current_vols) and (current_vols[i] or 0) > 0]
+    held = [i for i in range(len(names)) if i != a and i not in balancing]
+    ws.append([])
+    append(["Sensitivity settings", "Value"])
+    for c in ws[ws.max_row][:2]:
+        c.font, c.fill = Font(bold=True), HEADER_FILL
+    for key, value in [
+        ("Mode", s.get("mode")), ("Stream A", name(a)),
+        ("Balancing streams", "; ".join(name(i) for i in balancing) or None),
+        ("Held streams", "; ".join(name(i) for i in held) or None),
+        ("Quantity basis", "Stream A's share of the variable pool of gross input barrels (0–100), before shrinkage."),
+        ("Balance rule", "Only A and B exchange barrels." if s.get("mode") == "pair" else
+         "Other active adjustable streams retain their current gross-barrel proportions; inactive streams stay at zero."),
+        ("Variable pool (gross bbl)", s.get("pool_bbl")), ("Whole recipe (gross bbl)", s.get("total_bbl")),
+        ("Current modeled blend (net bbl)", result.get("total_bbl")),
+        ("Current share (%)", current_pct), ("Requested preview (%)", preview),
+        ("Unavailable reason", s.get("reason")), ("Operating mode", draft.get("blend_mode") or "in_tank"),
+        ("Target date", draft.get("target_date")), ("Draft target (bbl)", draft.get("target_total_bbl")),
+        ("Quality profile", (result.get("profile") or {}).get("code")),
+        ("Viscosity model", _viscosity_label(result.get("model_config"))),
+        ("Whole railcars", draft.get("whole_railcars", True)),
+        ("Sell price ($/bbl)", draft.get("sell_price_per_bbl")),
+        ("Model settings", result.get("model_config")), ("Contract limits", draft.get("custom_limits")),
+        ("Quality sliders", draft.get("sliders")), ("Pricing sliders", draft.get("econ_sliders")),
+    ]:
+        append([key, json.dumps(value, ensure_ascii=False, sort_keys=True) if isinstance(value, dict) else value])
 
 
 def build_charybdis_blend_workbook(
@@ -746,6 +986,7 @@ def build_charybdis_blend_workbook(
             "#", "Source", "Stream / Tank", "Volume (bbl)", "% of Target", "Vol %",
             "Mass (mt)", "Wt %", "Max Drainable (bbl)", "Cost ($/bbl)", "Stream Cost ($)",
             "API (°API)", "SG", "Visc @ 50°C (cSt)", "Sulfur (wt%)", "Flash (°F)", "Pour (°F)", "Al+Si (mg/kg)",
+            *_SOURCE_FIELDS.values(), "Viscosity input evidence / source temperature",
         ]
         hdr_row = r_cur
         for ci, text in enumerate(comp_headers, start=1):
@@ -756,7 +997,14 @@ def build_charybdis_blend_workbook(
             cell.alignment = Alignment(vertical="center", wrap_text=True, horizontal="right" if ci >= 4 else "left")
         ws.row_dimensions[hdr_row].height = 24
 
-        comps = eval_res.get("components") or []
+        raw_comps = draft.get("components") or []
+        comps = []
+        for i, c in enumerate(eval_res.get("components") or []):
+            # predict_blend enriches streams in input order and infers feedstock_family.
+            # Refer to the request, never the inferred family, for stated provenance.
+            idx = c.get("index", i)
+            raw = raw_comps[idx] if 0 <= idx < len(raw_comps) else {}
+            comps.append({**c, **{k: raw.get(k) for k in _SOURCE_FIELDS}, "specs": c.get("specs", raw.get("specs"))})
         first_data_row = hdr_row + 1
         tot_row = first_data_row + max(len(comps), 1)
         tgt_cell_val = tgt_bbl if (tgt_bbl and tgt_bbl > 0) else None
@@ -771,6 +1019,10 @@ def build_charybdis_blend_workbook(
                 alsi_num = c.get("alsi") if c.get("alsi") is not None else coa.spec_number(by_k.get("alsi"))
                 vol_v = float(c.get("volume_bbl") or 0.0)
                 cost_r = c.get("cost_per_bbl")
+                vsrc = c.get("viscosity_source") or {}
+                vsource_text = " · ".join(filter(None, (vsrc.get("evidence"), vsrc.get("note")
+                    or ", ".join(f"{v:g} cSt @ {t}°C" for t, v in zip(
+                        vsrc.get("source_temps_c", []), vsrc.get("source_values_cst", []))))))
                 vals = [
                     idx_c,
                     c.get("source_kind") or "TANK",
@@ -790,9 +1042,12 @@ def build_charybdis_blend_workbook(
                     c.get("flash_f"),
                     c.get("pour_f"),
                     alsi_num,
+                    *(c.get(k) for k in _SOURCE_FIELDS), vsource_text or "Not documented",
                 ]
                 for ci, val in enumerate(vals, start=1):
                     ws.cell(r_cur, ci, val).border = thin_line
+                    if ci > 18 and isinstance(val, str):
+                        ws.cell(r_cur, ci).data_type = "s"
                 ws.cell(r_cur, 4).number_format = "#,##0.0"
                 ws.cell(r_cur, 5).number_format = "0.0%"
                 ws.cell(r_cur, 6).number_format = "0.0%"
@@ -820,7 +1075,8 @@ def build_charybdis_blend_workbook(
             ws.cell(r_cur, 6, 1.0).number_format = "0.0%"
             ws.cell(r_cur, 7, f"=SUM(G{first_data_row}:G{last_comp_row})").number_format = "#,##0.00"
             ws.cell(r_cur, 8, 1.0).number_format = "0.0%"
-            if any(c.get("cost_per_bbl") is not None for c in comps):
+            if (any(c.get("cost_per_bbl") is not None for c in comps) and
+                    (not isinstance(eval_res.get("sensitivity"), dict) or econ.get("all_costed"))):
                 ws.cell(r_cur, 10, econ.get("avg_cost_per_bbl")).number_format = "$#,##0.00"
                 ws.cell(r_cur, 11, f"=SUM(K{first_data_row}:K{last_comp_row})").number_format = "$#,##0"
         ws.cell(r_cur, 12, hl.get("api")).number_format = "0.00"
@@ -839,7 +1095,8 @@ def build_charybdis_blend_workbook(
         r_cur += 2
         ws.cell(r_cur, 1, "2. BLENDED QUALITY VS. TARGET SPECS").font = Font(bold=True, size=11, color="0F172A")
         r_cur += 1
-        q_headers = ["Property", "Blended Value", "Unit", "Target Min", "Target Max", "Margin / Variance", "Basis / Correlation"]
+        q_headers = ["Property", "Blended Value", "Unit", "Target Min", "Target Max", "Margin / Verification",
+                     "Basis / Correlation", "Measured input mass (%)", "Input mass without matching assay (%)"]
         for ci, text in enumerate(q_headers, start=1):
             c_cell = ws.cell(r_cur, ci, text)
             c_cell.font = Font(bold=True, color="0F172A")
@@ -848,8 +1105,16 @@ def build_charybdis_blend_workbook(
             c_cell.alignment = Alignment(horizontal="right" if ci in (2, 4, 5, 6) else "left", vertical="center")
 
         cfg = eval_res.get("model_config") or draft.get("model_config") or {}
-        cl = draft.get("custom_limits") or {}
-        visc_basis_lbl = {"linear": "Linear Volume Avg", "mass": "ASTM D7152 Mass VBI"}.get(cfg.get("visc_basis"), "Refutas VBI (Volumetric)")
+        cl = dict(draft.get("custom_limits") or {})
+        envelope = (eval_res.get("profile") or {}).get("envelope") or {}
+        for rule in (eval_res.get("evaluation") or {}).get("rows") or []:
+            if rule.get("key") in SEDIMENT_LABELS:
+                cl.setdefault(rule["key"], {"min": rule.get("lo"), "max": rule.get("hi")})
+        for key in SEDIMENT_LABELS:
+            bounds = {side: envelope[f"{key}_{side}"] for side in ("min", "max") if envelope.get(f"{key}_{side}") is not None}
+            if bounds:
+                cl.setdefault(key, bounds)
+        visc_basis_lbl = _viscosity_label(cfg)
         flash_basis_lbl = {"min": "Conservative Min", "texaco": "OMS Texaco (-0.07)", "custom": f"Custom Rankine (x={cfg.get('flash_exponent')})"}.get(cfg.get("flash_method"), "OMS Ethyl (-0.06)")
         pour_basis_lbl = {"max": "Worst-Case Max", "generic": "ASTM D5949 Generic", "custom": f"Custom Rankine (x={cfg.get('pour_exponent')})"}.get(cfg.get("pour_method"), "OMS Ethyl (+0.08)")
         trace_lbl = "Mass-wt (missing diluted as 0)" if cfg.get("missing_spec_mode") == "zero_trace" else "Mass-wt"
@@ -864,7 +1129,8 @@ def build_charybdis_blend_workbook(
             ("pour", "Pour Point", hl.get("pour_f"), "°F", "0.0", 1, pour_basis_lbl),
             ("alsi", "Al + Si (Cat Fines)", hl.get("alsi"), "mg/kg", "0.0", 1, trace_lbl),
             ("water", "Water", hl.get("water"), "vol%", "0.00", 2, "Vol-wt"),
-            ("sediment", "TSP / Sediment", hl.get("sediment"), "wt%", "0.00", 2, trace_lbl),
+            *((k, label, _sediment_readout(eval_res, k)[0], "wt%", "0.0000", 4,
+               "Planning baseline on represented input mass only") for k, label in SEDIMENT_LABELS.items()),
             ("carbon", "Carbon Residue (MCR)", hl.get("carbon"), "wt%", "0.00", 2, "Mass-wt"),
             ("ash", "Ash", hl.get("ash"), "wt%", "0.000", 3, trace_lbl),
             ("vanadium", "Vanadium", hl.get("vanadium"), "mg/kg", "0.0", 1, trace_lbl),
@@ -873,7 +1139,9 @@ def build_charybdis_blend_workbook(
         ]
         for key, lbl, val, unit, nfmt, dp, basis_txt in q_rows:
             lim = cl.get(key) or {}
-            if val is None and not lim and key not in ("sulfur", "visc50", "api", "density", "flash", "pour", "alsi"):
+            observed_input = key in SEDIMENT_LABELS and any(c.get("volume_bbl", 0) > 0
+                        and any(s.get("key") == key for s in c.get("specs") or []) for c in comps)
+            if val is None and not lim and not observed_input and key not in ("sulfur", "visc50", "api", "density", "flash", "pour", "alsi"):
                 continue
             r_cur += 1
             t_min = lim.get("min")
@@ -883,7 +1151,14 @@ def build_charybdis_blend_workbook(
                 t_max = round(float(t_max) * 9.0 / 5.0 + 32.0, 1) if t_max is not None else None
             margin_txt = None
             is_over = False
-            if val is not None and (t_min is not None or t_max is not None):
+            if key in SEDIMENT_LABELS:
+                margin_txt = "Unverified · blend lab needed"
+                _, pct = _sediment_readout(eval_res, key)
+                ws.cell(r_cur, 8, pct if pct is not None else "Unavailable")
+                ws.cell(r_cur, 9, (100 - pct) if pct is not None else "Unavailable")
+                if val is None:
+                    basis_txt = "No matching input baseline"
+            elif val is not None and (t_min is not None or t_max is not None):
                 fv = float(val)
                 if t_max is not None and fv > float(t_max) + 1e-9:
                     margin_txt = f"+{fv - float(t_max):.{dp}f} over max"
@@ -913,7 +1188,9 @@ def build_charybdis_blend_workbook(
                 c_hi.number_format = nfmt
             c_m = ws.cell(r_cur, 6, margin_txt)
             c_m.alignment = Alignment(horizontal="right")
-            if margin_txt:
+            if key in SEDIMENT_LABELS:
+                c_m.fill = WARN_FILL
+            elif margin_txt:
                 c_m.font = over_font if is_over else ok_font
             ws.cell(r_cur, 7, basis_txt)
             for ci in range(1, 8):
@@ -930,7 +1207,7 @@ def build_charybdis_blend_workbook(
             ("Walther Temp Extrapolation Slope (B)", cfg.get("walther_slope", 3.5)),
             ("Flash Point Correlation", flash_basis_lbl),
             ("Pour Point Correlation", pour_basis_lbl),
-            ("Unreported Trace Specs", "Dilute missing as 0 (clean cutter)" if cfg.get("missing_spec_mode") == "zero_trace" else "Average reported streams only"),
+            ("Unreported Trace Specs (excludes sediment)", "Dilute missing as 0 (clean cutter)" if cfg.get("missing_spec_mode") == "zero_trace" else "Average reported streams only"),
             ("Non-Detect (< X) COA Readings", cfg.get("censored_mode", "at_limit")),
             ("Volume Shrinkage (%)", f"{hl.get('shrinkage_pct', cfg.get('shrinkage_pct', 0))}% ({'Auto API' if cfg.get('auto_shrinkage') else 'Manual'})"),
             ("Shore Tank Drain Floor", "Min Circulation Floor" if cfg.get("drain_floor_mode") == "min_circ" else "Critical Zone Heel (1-3 kb)"),
@@ -945,22 +1222,79 @@ def build_charybdis_blend_workbook(
             ws.cell(r_cur, 3).fill = sub_fill
             r_cur += 1
 
-        col_widths = [5, 11, 26, 15, 13, 10, 12, 10, 18, 12, 14, 11, 10, 16, 13, 11, 11, 13]
+        compat = eval_res.get("compatibility")
+        if isinstance(compat, dict) and compat:
+            r_cur += 1
+            ws.cell(r_cur, 1, "4. COMPATIBILITY & SEDIMENT STABILITY SCREEN (SCREENING ONLY — NOT A TSP VERIFICATION)").font = Font(bold=True, size=11, color="0F172A")
+            r_cur += 1
+            roles = compat.get("roles") or {}
+            sbn_in = compat.get("sbn_in") or {}
+            sara = compat.get("sara") or {}
+            pval = compat.get("p_value") or {}
+            spot = compat.get("spot_test") or {}
+            compat_rows = [
+                ("Screen Status", f"{compat.get('label') or 'Unscreened'} — {compat.get('summary') or ''}"),
+                ("Desk Solvency Mix (vol%)",
+                 f"Stabilizer {roles.get('stabilizer_vol_pct', 0):g}% · Asphaltenic {roles.get('asphaltenic_vol_pct', 0):g}% · "
+                 f"Neutral {roles.get('neutral_vol_pct', 0):g}% · Paraffinic {roles.get('paraffinic_vol_pct', 0):g}% · "
+                 f"Unspecified {roles.get('unspecified_vol_pct', 0):g}%"),
+            ]
+            if sbn_in:
+                compat_rows.append((
+                    "ASTM D7157 SBN / IN",
+                    f"SBN mix {sbn_in.get('sbn_mix') if sbn_in.get('sbn_mix') is not None else '—'} ({sbn_in.get('sbn_coverage_vol_pct', 0):g}% vol) vs "
+                    f"Max IN {sbn_in.get('max_in') if sbn_in.get('max_in') is not None else '—'} ({sbn_in.get('in_coverage_vol_pct', 0):g}% vol)"
+                    + (f" · Ratio {sbn_in['ratio']:.2f} (margin {sbn_in['margin']:+g})" if sbn_in.get("ratio") is not None else ""),
+                ))
+            if sara:
+                compat_rows.append((
+                    "SARA / Colloidal Instability Index (CII)",
+                    (f"CII {sara['cii']:.2f} ({sara.get('status')}, {sara.get('coverage_mass_pct', 0):g}% mass, {sara.get('asphaltene_basis') or 'asph'})"
+                     if sara.get("cii") is not None else "Incomplete SARA fractions")
+                    + f" · Sat {sara.get('saturates_wt') if sara.get('saturates_wt') is not None else '—'} / "
+                      f"Arom {sara.get('aromatics_wt') if sara.get('aromatics_wt') is not None else '—'} / "
+                      f"Res {sara.get('resins_wt') if sara.get('resins_wt') is not None else '—'} / "
+                      f"Asph {sara.get('asphaltenes_wt') if sara.get('asphaltenes_wt') is not None else '—'} wt%",
+                ))
+            if pval:
+                compat_rows.append((
+                    "Min Component P-value",
+                    f"{pval.get('min_value'):g} ({pval.get('min_stream')}) · not linearly averaged",
+                ))
+            if spot:
+                compat_rows.append((
+                    "Worst Input Spot Test (D4740)",
+                    f"#{spot.get('max_rating'):g} ({spot.get('worst_stream')})",
+                ))
+            compat_rows.append(("Disclaimer", compat.get("disclaimer") or "Screening indicator only; verify contractual TSP via lab COA."))
+            for k_lbl, v_lbl in compat_rows:
+                ws.cell(r_cur, 1, k_lbl).font = Font(bold=True, color="475569")
+                ws.cell(r_cur, 3, v_lbl)
+                fill_use = DANGER_FILL if (k_lbl == "Screen Status" and compat.get("level") == "high") else (
+                    WARN_FILL if (k_lbl == "Screen Status" and compat.get("level") == "watch") else sub_fill
+                )
+                for ci in (1, 2, 3):
+                    ws.cell(r_cur, ci).fill = fill_use
+                r_cur += 1
+
+        col_widths = [33, 18, 26, 15, 13, 32, 52, 23, 36, 12, 14, 11, 10, 16, 13, 11, 11, 13, 21, 24, 28, 20, 26, 24, 22, 65]
         for ci, w in enumerate(col_widths, start=1):
             ws.column_dimensions[get_column_letter(ci)].width = w
 
-        # Optional Tab 2: 2-Stream Mixing Curve
+        # Current full-recipe report takes precedence, including a reason-only response.
         sw = eval_res.get("sweep")
-        if sw and sw.get("points"):
+        if isinstance(eval_res.get("sensitivity"), dict):
+            _append_blend_sensitivity(wb, draft, eval_res, comps)
+        elif sw and sw.get("points"):
             ws_sw = _sheet(
                 wb,
                 "Mixing Curve",
                 [
                     "Stream A %", "Stream A (bbl)", "Stream B (bbl)",
-                    "Visc @ 50°C (Refutas)", "Visc @ 50°C (Linear)", "Sulfur (wt%)",
+                    f"Visc @ 50°C (cSt) · {visc_basis_lbl}", "Visc @ 50°C (cSt) · Linear volume average (unadjusted)", "Sulfur (wt%)",
                     "API (°API)", "Flash (°F)", "Pour (°F)", "Cost ($/bbl)",
                 ],
-                [13, 15, 15, 20, 19, 14, 12, 12, 12, 13],
+                [13, 15, 15, 52, 52, 14, 12, 12, 12, 13],
             )
             for pt in sw["points"]:
                 ws_sw.append([
@@ -987,6 +1321,8 @@ def build_charybdis_blend_workbook(
                 ws_sw.cell(rr, 9).number_format = "0.0"
                 ws_sw.cell(rr, 10).number_format = "$#,##0.00"
 
+        _append_sediment_inputs(wb, comps)
+
     # Saved Blends Tab (when exporting from Hub / Library or when saved blends exist)
     if saved_blends is not None and (hub_only or len(saved_blends) > 0):
         ws_b = _sheet(
@@ -996,12 +1332,21 @@ def build_charybdis_blend_workbook(
                 "Blend Code", "Name", "Status", "Mode", "Blend Date", "Location", "Grade",
                 "Receiving Tank", "Total (bbl)", "Total (mt)", "API (°API)", "Visc @ 50°C (cSt)",
                 "Sulfur (wt%)", "Flash (°F)", "Pour (°F)", "Al+Si (mg/kg)", "Cost ($/bbl)", "Recipe Summary",
+                "Viscosity method / basis", "Sediment planning baselines (unverified)",
             ],
-            [14, 28, 12, 13, 12, 11, 9, 14, 13, 11, 11, 16, 13, 11, 11, 13, 12, 44],
+            [14, 28, 12, 13, 12, 11, 9, 14, 13, 11, 11, 16, 13, 11, 11, 13, 12, 44, 44, 84],
         )
         for b in saved_blends:
             b_hl = b.get("headline") or {}
             b_ec = b.get("economics") or {}
+            targets = set(b.get("custom_limits") or {}) | {r["key"] for r in (b.get("evaluation") or {}).get("rows") or []}
+            sed_notes = []
+            for key, label in SEDIMENT_LABELS.items():
+                value, pct = _sediment_readout(b, key)
+                if value is not None or key in targets:
+                    coverage = (f"{pct:g}% measured input mass · {100 - pct:g}% without matching assay"
+                                if pct is not None else "measured coverage unavailable")
+                    sed_notes.append(f"{label}: {str(value) + ' wt%' if value is not None else 'no baseline'} · {coverage}")
             recipe_txt = " + ".join(
                 f"{c.get('label')}: {c.get('volume_bbl', 0):,.0f} bbl ({c.get('vol_pct', 0):.0f}%)"
                 for c in (b.get("components") or [])
@@ -1025,6 +1370,8 @@ def build_charybdis_blend_workbook(
                 b_hl.get("alsi"),
                 b_ec.get("avg_cost_per_bbl"),
                 recipe_txt,
+                _viscosity_label(b.get("model_config")),
+                "; ".join(sed_notes),
             ])
             rr = ws_b.max_row
             ws_b.cell(rr, 9).number_format = "#,##0"
@@ -1335,6 +1682,740 @@ def build_delay_workbook_bytes(conn, today: date | None = None, month: str | Non
     out = BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+# --------------------------------------------------------------------------- Tank Projection Snapshot (Volume + Latest COA Specs)
+
+_SNAPSHOT_CORE_SPEC_KEYS = {
+    "api", "sg", "density", "visc50", "visc100", "sulfur", "carbon",
+    "_metals_total", "vanadium", "nickel", "sodium", "iron", "_alsi_eff",
+    "water", "_flash_f", "_flash_c", "_pour_f", "_pour_c", "h2s", "ccai",
+}
+_SNAPSHOT_TEMP_KEYS = {
+    "flash": ("_flash_f", "Flash (°F)", "_flash_c", "Flash (°C)"),
+    "pour": ("_pour_f", "Pour (°F)", "_pour_c", "Pour (°C)"),
+    "cloud": ("_cloud_f", "Cloud (°F)", "_cloud_c", "Cloud (°C)"),
+    "aniline": ("_aniline_f", "Aniline (°F)", "_aniline_c", "Aniline (°C)"),
+}
+_SNAPSHOT_TEMP_LOOKUP = {
+    col_k: (base_k, col_k.endswith("_f"))
+    for base_k, (kf, _, kc, _) in _SNAPSHOT_TEMP_KEYS.items()
+    for col_k in (kf, kc)
+}
+
+
+def _safe_text(cell) -> None:
+    """Prevent Excel from interpreting user/lab text (e.g. '=...', '+...', '<0.5') as a formula."""
+    if isinstance(cell.value, str):
+        cell.data_type = "s"
+
+
+def _snapshot_receipts_since(
+    ds: domain.Dataset,
+    tank_id: str,
+    sample_date: str,
+    as_of_iso: str,
+    include_potential: bool = True,
+) -> dict:
+    """Positive receipts into `tank_id` strictly after `sample_date` and on or before `as_of_iso`."""
+    actual_bbl = 0.0
+    scheduled_bbl = 0.0
+    potential_bbl = 0.0
+    moves = []
+    for m in ds.movements.values():
+        d_str = m["move_date"]
+        if not (sample_date < d_str <= as_of_iso):
+            continue
+        is_pot = bool(m.get("is_potential"))
+        if is_pot and not include_potential:
+            continue
+        bbl = 0.0
+        for leg in ds.legs.get(m["id"], []):
+            if leg["tank_id"] == tank_id:
+                eff = domain.effective_bbl(leg)
+                if eff > 0:
+                    bbl += eff
+                    if is_pot:
+                        potential_bbl += eff
+                    elif leg.get("actual_bbl") is None:
+                        scheduled_bbl += eff
+                    else:
+                        actual_bbl += eff
+        if bbl > 0:
+            moves.append({
+                "move_code": m["move_code"],
+                "move_date": d_str,
+                "bbl": round(bbl, 2),
+                "is_potential": is_pot,
+            })
+    firm_bbl = actual_bbl + scheduled_bbl
+    total_bbl = firm_bbl + (potential_bbl if include_potential else 0.0)
+    return {
+        "total_bbl": round(total_bbl, 2),
+        "firm_bbl": round(firm_bbl, 2),
+        "actual_bbl": round(actual_bbl, 2),
+        "scheduled_bbl": round(scheduled_bbl, 2),
+        "potential_bbl": round(potential_bbl, 2),
+        "count": len(moves),
+        "moves": moves,
+    }
+
+
+def build_tank_snapshot_data(
+    conn,
+    on: date | None = None,
+    today: date | None = None,
+    include_potential: bool = True,
+) -> dict:
+    """Assemble date-true tank volumes and all specs from each tank's most recent COA on or before `on`."""
+    today = today or config.today_local()
+    as_of = on or today
+    as_of_iso = as_of.isoformat()
+    ds = domain.load(conn)
+
+    try:
+        doc_names = {
+            r["id"]: r["filename"]
+            for r in conn.execute("SELECT id, filename FROM documents WHERE id IN (SELECT document_id FROM coas)")
+        }
+    except Exception:
+        doc_names = {}
+
+    proj_end = max(as_of, today)
+    proj = domain.project(ds, proj_end, include_potential=include_potential)
+    proj_firm = proj if not include_potential else domain.project(ds, proj_end, include_potential=False)
+
+    last_gauge_by_tank: dict[str, dict] = {}
+    for g in ds.gauges:
+        if g["gauge_date"] <= as_of_iso:
+            last_gauge_by_tank[g["tank_id"]] = g
+
+    last_move_by_tank: dict[str, str] = {}
+    for m in ds.movements.values():
+        if m.get("is_potential") and not include_potential:
+            continue
+        if m["move_date"] <= as_of_iso:
+            for leg in ds.legs.get(m["id"], []):
+                last_move_by_tank[leg["tank_id"]] = m["move_date"]
+
+    tanks_out: list[dict] = []
+    for tk in ds.tanks:
+        tid = tk["id"]
+        bal = float(proj.balance(as_of, tid))
+        firm_bal = float(proj_firm.balance(as_of, tid))
+        gross_sf = float(tk["gross_safe_fill"])
+        net_sf = float(tk["net_safe_fill"])
+        min_circ = float(tk["min_circ"])
+        crit_heel = float(tk.get("critical_heel") if tk.get("critical_heel") is not None else domain.tank_critical_heel(tk))
+        ullage = gross_sf - bal
+        above_min_circ = bal - min_circ
+        drainable = max(0.0, bal - crit_heel)
+        pct_safe_fill = round((bal / gross_sf) * 100.0, 1) if gross_sf > 0 else None
+        state_str = domain.limit_state(tk, bal)
+
+        last_g = last_gauge_by_tank.get(tid)
+        gauged_on_date = bool(last_g and last_g["gauge_date"] == as_of_iso)
+        if gauged_on_date:
+            vol_basis = "Physical gauge (on date)"
+        else:
+            prefix = "Projected" if as_of > today else "Book"
+            vol_basis = f"{prefix} (from {last_g['gauge_date']} gauge)" if last_g else f"{prefix} (no prior gauge)"
+            if not include_potential:
+                vol_basis += " · firm only"
+
+        hist = ds.tank_coas_by_tank.get(tid, [])
+        coa_row = next((c for c in hist if (c.get("sample_date") or "") <= as_of_iso), None)
+        coa_obj = None
+        sg_val = None
+        if coa_row is not None:
+            specs = list(coa_row.get("specs_list") or [])
+            api_val, sg_val, api_src = coa.api_and_sg(specs)
+            mb = coa.metals_breakdown(specs)
+            spec_map: dict[str, str] = {}
+            for s in specs:
+                if isinstance(s, dict) and s.get("key") and s["key"] not in spec_map:
+                    spec_map[s["key"]] = s.get("value")
+            sample_d = domain.parse_date(coa_row["sample_date"])
+            age_days = (as_of - sample_d).days if sample_d else None
+            rec_since = _snapshot_receipts_since(ds, tid, coa_row["sample_date"], as_of_iso, include_potential=include_potential)
+            coa_obj = {
+                "id": coa_row["id"],
+                "document_id": coa_row["document_id"],
+                "sample_date": coa_row["sample_date"],
+                "age_days": age_days,
+                "lab": coa_row.get("lab") or "",
+                "filename": doc_names.get(coa_row["document_id"]) or "",
+                "notes": coa_row.get("notes") or "",
+                "specs": specs,
+                "spec_map": spec_map,
+                "spec_count": len(specs),
+                "api": round(api_val, 2) if api_val is not None else None,
+                "sg": round(sg_val, 4) if sg_val is not None else None,
+                "api_source": api_src,
+                "alsi_effective": mb["alsi_effective"],
+                "metals_total": mb["metals_total"],
+                "received_since": rec_since,
+            }
+
+        est_mass_mt = None
+        if sg_val is not None and 0.6 < sg_val < 1.3:
+            bpm = LB_PER_MT / (sg_val * WATER_LB_PER_GAL * GAL_PER_BBL)
+            est_mass_mt = round(bal / bpm, 2)
+
+        tanks_out.append({
+            "id": tid,
+            "grade": tk["grade"],
+            "volume_bbl": round(bal, 2),
+            "firm_bbl": round(firm_bal, 2),
+            "est_mass_mt": est_mass_mt,
+            "pct_safe_fill": pct_safe_fill,
+            "ullage_bbl": round(ullage, 2),
+            "above_min_circ_bbl": round(above_min_circ, 2),
+            "drainable_bbl": round(drainable, 2),
+            "gross_safe_fill": round(gross_sf, 2),
+            "net_safe_fill": round(net_sf, 2),
+            "min_circ": round(min_circ, 2),
+            "critical_heel": round(crit_heel, 2),
+            "limit_state": state_str,
+            "gauged_on_date": gauged_on_date,
+            "last_gauge_date": last_g["gauge_date"] if last_g else None,
+            "last_gauge_bbl": round(float(last_g["gauged_bbl"]), 2) if last_g else None,
+            "last_movement_date": last_move_by_tank.get(tid),
+            "volume_basis": vol_basis,
+            "coa": coa_obj,
+        })
+
+    def _sum_grade(grade: str | None, field: str) -> float:
+        return round(sum(t[field] for t in tanks_out if grade is None or t["grade"] == grade), 2)
+
+    def _sum_mt(grade: str | None) -> float | None:
+        vals = [t["est_mass_mt"] for t in tanks_out if (grade is None or t["grade"] == grade) and t["est_mass_mt"] is not None]
+        return round(sum(vals), 2) if vals else None
+
+    return {
+        "as_of_date": as_of_iso,
+        "today": today.isoformat(),
+        "is_future": as_of > today,
+        "include_potential": bool(include_potential),
+        "tanks": tanks_out,
+        "totals": {
+            "total_tanks": len(tanks_out),
+            "tanks_with_coa": sum(1 for t in tanks_out if t["coa"] is not None),
+            "total_bbl": _sum_grade(None, "volume_bbl"),
+            "lsfo_bbl": _sum_grade("LSFO", "volume_bbl"),
+            "hsfo_bbl": _sum_grade("HSFO", "volume_bbl"),
+            "total_firm_bbl": _sum_grade(None, "firm_bbl"),
+            "lsfo_firm_bbl": _sum_grade("LSFO", "firm_bbl"),
+            "hsfo_firm_bbl": _sum_grade("HSFO", "firm_bbl"),
+            "total_mt": _sum_mt(None),
+            "lsfo_mt": _sum_mt("LSFO"),
+            "hsfo_mt": _sum_mt("HSFO"),
+        },
+    }
+
+
+_QUALITY_SPEC_UNIT = {
+    "api": ("API Gravity", "°API"),
+    "sg": ("Specific Gravity (60/60°F)", ""),
+    "visc50": ("Viscosity @ 50°C", "cSt"),
+    "visc100": ("Viscosity @ 100°C", "cSt"),
+    "visc40": ("Viscosity @ 40°C", "cSt"),
+    "sulfur": ("Sulfur", "wt%"),
+    "carbon": ("Carbon Residue (MCR)", "wt%"),
+    "_metals_total": ("Metals Total", "ppm"),
+    "vanadium": ("Vanadium (V)", "ppm"),
+    "nickel": ("Nickel (Ni)", "ppm"),
+    "sodium": ("Sodium (Na)", "ppm"),
+    "iron": ("Iron (Fe)", "ppm"),
+    "_alsi_eff": ("Al + Si", "ppm"),
+    "aluminium": ("Aluminium (Al)", "ppm"),
+    "silicon": ("Silicon (Si)", "ppm"),
+    "calcium": ("Calcium (Ca)", "ppm"),
+    "zinc": ("Zinc (Zn)", "ppm"),
+    "phosphorus": ("Phosphorus (P)", "ppm"),
+    "potassium": ("Potassium (K)", "ppm"),
+    "copper": ("Copper (Cu)", "ppm"),
+    "chlorides": ("Chlorides", "ppm"),
+    "nitrogen": ("Nitrogen", "ppm"),
+    "ash": ("Ash", "wt%"),
+    "asphaltenes": ("Asphaltenes", "wt%"),
+    **{k: (label, "wt%") for k, label in SEDIMENT_LABELS.items()},
+    "water": ("Water", "vol%"),
+    "bsw": ("BS&W", "vol%"),
+    "_flash_f": ("Flash Point", "°F"),
+    "_flash_c": ("Flash Point", "°C"),
+    "_pour_f": ("Pour Point", "°F"),
+    "_pour_c": ("Pour Point", "°C"),
+    "_cloud_f": ("Cloud Point", "°F"),
+    "_cloud_c": ("Cloud Point", "°C"),
+    "_aniline_f": ("Aniline Point", "°F"),
+    "_aniline_c": ("Aniline Point", "°C"),
+    "density": ("Density @ 15°C", "kg/m³"),
+    "h2s": ("H2S (liquid)", "ppm"),
+    "h2s_vapor": ("H2S (vapor)", "ppm"),
+    "tan": ("Acid Number (TAN)", "mg KOH/g"),
+    "ccai": ("CCAI", ""),
+}
+
+
+def _tank_snapshot_spec_columns(tanks: list[dict]) -> list[tuple[str, str, int, str, str, str, str]]:
+    """Determine all spec columns for the Tank Snapshot sheet: core columns + every spec reported on any tank COA.
+
+    Each tuple is (key, col_header, width, num_fmt, group, matrix_prop, matrix_unit).
+    """
+    present_keys: set[str] = set()
+    spec_meta: dict[str, tuple[str, str]] = {}
+    for tk in tanks:
+        c = tk.get("coa")
+        if not c:
+            continue
+        for s in c.get("specs") or []:
+            if not isinstance(s, dict) or not s.get("key"):
+                continue
+            k = s["key"]
+            present_keys.add(k)
+            if k not in spec_meta:
+                spec_meta[k] = (s.get("label") or k, s.get("unit") or "")
+
+    cols: list[tuple[str, str, int, str, str, str, str]] = []
+    covered_raw_keys: set[str] = {"alsi", "flash", "pour"}
+    for k, hdr, width, nfmt, grp in QUALITY_SPEC_COLS:
+        if k in _SNAPSHOT_CORE_SPEC_KEYS or k in present_keys:
+            m_prop, m_unit = _QUALITY_SPEC_UNIT.get(k, (hdr, ""))
+            if k == "density" and spec_meta.get("density", ("", ""))[1]:
+                m_unit = spec_meta["density"][1]
+            cols.append((k, hdr, width, nfmt, grp, m_prop, m_unit))
+            covered_raw_keys.add(k)
+
+    # Add every remaining spec present on any tank's COA (canonical coa.SPECS order first, then custom x_*).
+    spec_order = {k: i for i, k in enumerate(coa.SPECS)}
+    remaining = sorted(
+        (k for k in present_keys if k not in covered_raw_keys),
+        key=lambda k: (spec_order.get(k, len(spec_order)), k),
+    )
+    for k in remaining:
+        if k in _SNAPSHOT_TEMP_KEYS:
+            kf, hf, kc, hc = _SNAPSHOT_TEMP_KEYS[k]
+            pf, uf = _QUALITY_SPEC_UNIT[kf]
+            pc, uc = _QUALITY_SPEC_UNIT[kc]
+            cols.append((kf, hf, 13, "0.0", "other", pf, uf))
+            cols.append((kc, hc, 13, "0.0", "other", pc, uc))
+            continue
+        if k in coa.SPECS:
+            base_lbl, default_unit, _ = coa.SPECS[k]
+            unit = spec_meta.get(k, (base_lbl, default_unit))[1] or default_unit
+            hdr = f"{base_lbl} ({unit})" if unit else base_lbl
+            cols.append((k, hdr, max(13, min(26, len(hdr) + 3)), "0.00", "other", base_lbl, unit))
+        else:
+            lbl, unit = spec_meta.get(k, (k, ""))
+            hdr = f"{lbl} ({unit})" if unit else lbl
+            cols.append((k, hdr, max(14, min(28, len(hdr) + 3)), "0.00", "custom", lbl, unit))
+    return cols
+
+
+def _tank_spec_cell(coa_obj: dict | None, key: str):
+    """Cell value for a tank's COA spec column: numeric float when uncensored, verbatim string when qualified/text."""
+    if not coa_obj:
+        return None
+    specs = coa_obj.get("specs") or []
+    spec_map = coa_obj.get("spec_map") or {}
+    if key in SEDIMENT_LABELS:
+        rows = [s for s in specs if isinstance(s, dict) and s.get("key") == key]
+        if len(rows) > 1:
+            return "Multiple readings — see All COA Readings"
+        if rows:
+            reading = rows[0]
+            val = _reported_sediment(reading)
+            unit = str(reading.get("unit") or "").lower().replace(" ", "")
+            if unit not in ("", "wt%", "%wt", "%", "%m/m", "%(m/m)", "mass%", "%mass"):
+                return f"{val} {reading['unit']}"
+            return val
+        return None
+    if key == "api":
+        raw = spec_map.get("api")
+        return _cell_spec_val(raw) if raw is not None else coa_obj.get("api")
+    if key == "sg":
+        raw = spec_map.get("sg")
+        return _cell_spec_val(raw) if raw is not None else coa_obj.get("sg")
+    if key == "_alsi_eff":
+        raw = spec_map.get("alsi")
+        return _cell_spec_val(raw) if raw is not None else coa_obj.get("alsi_effective")
+    if key == "_metals_total":
+        return coa_obj.get("metals_total")
+    if key in _SNAPSHOT_TEMP_LOOKUP:
+        base_key, want_f = _SNAPSHOT_TEMP_LOOKUP[key]
+        rows = [s for s in specs if isinstance(s, dict) and s.get("key") == base_key]
+        if not rows:
+            return None
+        if len(rows) > 1:
+            return "Multiple readings — see All COA Readings"
+        tp = coa.temp_pair(rows[0].get("value"), rows[0].get("unit"))
+        if tp is not None:
+            if tp["censored"]:
+                return tp["f"] if want_f else tp["c"]
+            return round(tp["f_num"] if want_f else tp["c_num"], 1)
+        return _cell_spec_val(rows[0].get("value")) if want_f else None
+    rows = [s for s in specs if isinstance(s, dict) and s.get("key") == key]
+    if not rows:
+        return None
+    if len(rows) > 1:
+        return "Multiple readings — see All COA Readings"
+    return _cell_spec_val(rows[0].get("value"))
+
+
+def _spec_num_fmt(key: str, val, default_fmt: str) -> str:
+    if key == "density" and isinstance(val, (int, float)) and val < 2:
+        return "0.0000"
+    return default_fmt
+
+
+def build_tank_snapshot_workbook(snapshot: dict) -> bytes:
+    """Unlocked 3-sheet Excel Tank Projection Snapshot (.xlsx):
+    1. Tank Snapshot    — one row per tank: EOD volume, capacity, COA metadata, all COA specs + grade totals.
+    2. Specs Matrix     — tanks as columns, volume + every reported COA spec as rows (side-by-side view).
+    3. All COA Readings — normalized table of every individual spec reading and lab metadata.
+    """
+    wb = Workbook()
+    tanks = snapshot.get("tanks") or []
+    totals = snapshot.get("totals") or {}
+    as_of_iso = str(snapshot.get("as_of_date") or "")[:10]
+    inc_pot = bool(snapshot.get("include_potential", True))
+    spec_cols = _tank_snapshot_spec_columns(tanks)
+
+    title_fill = PatternFill("solid", fgColor="1E293B")
+    sub_fill = PatternFill("solid", fgColor="F1F5F9")
+    tot_fill = PatternFill("solid", fgColor="EFF6FF")
+    sec_fill = PatternFill("solid", fgColor="E2E8F0")
+    header_border = Border(top=Side(style="medium", color="64748B"), bottom=Side(style="medium", color="64748B"))
+    thin_line = Border(bottom=Side(style="thin", color="CBD5E1"))
+    group_fills = {
+        "lead": PatternFill("solid", fgColor="E2E8F0"),
+        "vol": PatternFill("solid", fgColor="DCFCE7"),
+        "coa": PatternFill("solid", fgColor="EDE9FE"),
+        "grav": PatternFill("solid", fgColor="DBEAFE"),
+        "visc": PatternFill("solid", fgColor="E0F2FE"),
+        "sulf": PatternFill("solid", fgColor="FEF3C7"),
+        "mcr": PatternFill("solid", fgColor="FCE7F3"),
+        "metals": PatternFill("solid", fgColor="F3E8FF"),
+        "other": PatternFill("solid", fgColor="F1F5F9"),
+        "custom": PatternFill("solid", fgColor="F1F5F9"),
+    }
+
+    # ------------------------------------------------------------ Sheet 1: Tank Snapshot
+    ws = wb.active
+    ws.title = "Tank Snapshot"
+
+    lead_cols = [
+        ("Tank", 10, "lead"),
+        ("Grade", 9, "lead"),
+        ("Volume (bbl)", 15, "vol"),
+        ("Firm Volume (bbl)", 16, "vol"),
+        ("Est. Mass (mt)", 14, "vol"),
+        ("% Safe Fill", 11, "vol"),
+        ("Ullage (bbl)", 14, "vol"),
+        ("Above Min Circ (bbl)", 18, "vol"),
+        ("Drainable (bbl)", 15, "vol"),
+        ("Gross Safe Fill (bbl)", 18, "vol"),
+        ("Net Safe Fill (bbl)", 16, "vol"),
+        ("Min Circ (bbl)", 14, "vol"),
+        ("Critical Heel (bbl)", 16, "vol"),
+        ("Limit Status", 15, "vol"),
+        ("Volume Basis", 30, "vol"),
+        ("Last Gauge Date", 14, "vol"),
+        ("Last Gauge (bbl)", 15, "vol"),
+        ("COA Sample Date", 14, "coa"),
+        ("COA Age (days)", 13, "coa"),
+        ("Lab", 14, "coa"),
+        ("Receipts Since COA (bbl)", 20, "coa"),
+        ("COA File", 30, "coa"),
+    ]
+    headers = [h for h, _, _ in lead_cols] + [h for _, h, _, _, _, _, _ in spec_cols]
+    widths = [w for _, w, _ in lead_cols] + [w for _, _, w, _, _, _, _ in spec_cols]
+    for ci, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(ci)].width = w
+
+    basis_note = "End-of-Day incl. potential" if inc_pot else "End-of-Day firm only (potential excluded)"
+    ws["A1"] = f"TANK PROJECTION SNAPSHOT — As of {as_of_iso}{'' if inc_pot else ' (Firm Only)'}"
+    ws["A1"].font = Font(bold=True, size=13, color="FFFFFF")
+    ws.row_dimensions[1].height = 24
+    for ci in range(1, min(len(headers) + 1, 22)):
+        ws.cell(1, ci).fill = title_fill
+    ws["A2"] = (
+        f"Tanks: {totals.get('total_tanks', len(tanks))} ({totals.get('tanks_with_coa', 0)} with COA on or before {as_of_iso})  |  "
+        f"Total: {totals.get('total_bbl', 0):,.2f} bbl (LSFO: {totals.get('lsfo_bbl', 0):,.2f} · HSFO: {totals.get('hsfo_bbl', 0):,.2f})  |  "
+        f"Basis: {basis_note}  |  Exported {config.now_local():%Y-%m-%d %H:%M} from HELM"
+    )
+    ws["A2"].font = Font(italic=True, size=10, color="334155")
+    for ci in range(1, min(len(headers) + 1, 22)):
+        ws.cell(2, ci).fill = sub_fill
+
+    header_row = 4
+    for ci, text in enumerate(headers, start=1):
+        cell = ws.cell(header_row, ci, text)
+        cell.font = Font(bold=True, color="0F172A")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.border = header_border
+        grp = lead_cols[ci - 1][2] if ci <= len(lead_cols) else spec_cols[ci - len(lead_cols) - 1][4]
+        cell.fill = group_fills.get(grp, group_fills["other"])
+    ws.row_dimensions[header_row].height = 28
+    ws.freeze_panes = "C5"
+
+    limit_labels = {"danger": "Over safe fill", "warning": "Under min circ", None: "Within limits"}
+    first_data_row = header_row + 1
+    for tk in tanks:
+        c = tk.get("coa")
+        rec_since_bbl = (c.get("received_since") or {}).get("total_bbl") if c else None
+        pct_frac = (tk["volume_bbl"] / tk["gross_safe_fill"]) if tk.get("gross_safe_fill") else None
+        row_vals = [
+            tk["id"],
+            tk["grade"],
+            tk["volume_bbl"],
+            tk["firm_bbl"],
+            tk.get("est_mass_mt"),
+            pct_frac,
+            tk["ullage_bbl"],
+            tk["above_min_circ_bbl"],
+            tk["drainable_bbl"],
+            tk["gross_safe_fill"],
+            tk["net_safe_fill"],
+            tk["min_circ"],
+            tk["critical_heel"],
+            limit_labels.get(tk.get("limit_state"), "Within limits"),
+            tk.get("volume_basis"),
+            domain.parse_date(tk["last_gauge_date"]) if tk.get("last_gauge_date") else None,
+            tk.get("last_gauge_bbl"),
+            domain.parse_date(c["sample_date"]) if c and c.get("sample_date") else None,
+            c.get("age_days") if c else None,
+            c.get("lab") if c else None,
+            rec_since_bbl if (rec_since_bbl is not None and rec_since_bbl > 0) else (0.0 if c else None),
+            c.get("filename") if c else None,
+            *[_tank_spec_cell(c, k) for k, _, _, _, _, _, _ in spec_cols],
+        ]
+        ws.append(row_vals)
+        r_idx = ws.max_row
+        for cell in ws[r_idx]:
+            cell.border = thin_line
+            _safe_text(cell)
+        ws.cell(r_idx, 1).font = Font(bold=True, color="0F172A")
+        for col_i in (3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 17, 21):
+            cell = ws.cell(r_idx, col_i)
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = NUM
+        if isinstance(ws.cell(r_idx, 6).value, (int, float)):
+            ws.cell(r_idx, 6).number_format = "0.0%"
+        for date_col in (16, 18):
+            if ws.cell(r_idx, date_col).value is not None:
+                ws.cell(r_idx, date_col).number_format = "dd-mmm-yy"
+        if isinstance(ws.cell(r_idx, 19).value, (int, float)):
+            ws.cell(r_idx, 19).number_format = "#,##0"
+        st = tk.get("limit_state")
+        if st:
+            fill = DANGER_FILL if st == "danger" else WARN_FILL
+            ws.cell(r_idx, 3).fill = fill
+            ws.cell(r_idx, 14).fill = fill
+        if rec_since_bbl and rec_since_bbl > 0:
+            ws.cell(r_idx, 21).fill = WARN_FILL
+        for i, (k, _, _, nfmt, _, _, _) in enumerate(spec_cols):
+            sc = ws.cell(r_idx, len(lead_cols) + 1 + i)
+            if isinstance(sc.value, (int, float)):
+                sc.number_format = _spec_num_fmt(k, sc.value, nfmt)
+
+    last_tank_row = ws.max_row
+    if last_tank_row >= first_data_row:
+        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(headers))}{last_tank_row}"
+
+    # Grade totals + Grand total rows (volume & capacity sums only; specs stay per-tank)
+    if tanks:
+        ws.append([])
+        grades_present = list(dict.fromkeys(tk["grade"] for tk in tanks))
+        summary_groups = [(f"{g} Total", [tk for tk in tanks if tk["grade"] == g]) for g in grades_present]
+        if len(grades_present) > 1:
+            summary_groups.append(("All Tanks Total", tanks))
+        for label, grp_tanks in summary_groups:
+            vol_s = round(sum(t["volume_bbl"] for t in grp_tanks), 2)
+            firm_s = round(sum(t["firm_bbl"] for t in grp_tanks), 2)
+            mt_vals = [t["est_mass_mt"] for t in grp_tanks if t.get("est_mass_mt") is not None]
+            mt_s = round(sum(mt_vals), 2) if mt_vals else None
+            gross_s = round(sum(t["gross_safe_fill"] for t in grp_tanks), 2)
+            net_s = round(sum(t["net_safe_fill"] for t in grp_tanks), 2)
+            min_s = round(sum(t["min_circ"] for t in grp_tanks), 2)
+            heel_s = round(sum(t["critical_heel"] for t in grp_tanks), 2)
+            ullage_s = round(sum(t["ullage_bbl"] for t in grp_tanks), 2)
+            above_s = round(sum(t["above_min_circ_bbl"] for t in grp_tanks), 2)
+            drain_s = round(sum(t["drainable_bbl"] for t in grp_tanks), 2)
+            pct_s = (vol_s / gross_s) if gross_s > 0 else None
+            ws.append([
+                label,
+                f"{len(grp_tanks)} tank{'s' if len(grp_tanks) != 1 else ''}",
+                vol_s, firm_s, mt_s, pct_s, ullage_s, above_s, drain_s, gross_s, net_s, min_s, heel_s,
+            ])
+            rr = ws.max_row
+            for ci in range(1, len(lead_cols) + 1):
+                c_tot = ws.cell(rr, ci)
+                c_tot.fill = tot_fill
+                c_tot.font = Font(bold=True, color="0F172A")
+                c_tot.border = header_border if label == "All Tanks Total" else thin_line
+            for col_i in (3, 4, 5, 7, 8, 9, 10, 11, 12, 13):
+                if isinstance(ws.cell(rr, col_i).value, (int, float)):
+                    ws.cell(rr, col_i).number_format = NUM
+            if isinstance(ws.cell(rr, 6).value, (int, float)):
+                ws.cell(rr, 6).number_format = "0.0%"
+
+    # ------------------------------------------------------------ Sheet 2: Specs Matrix (Tanks as Columns)
+    ws_m = wb.create_sheet("Specs Matrix")
+    m_headers = ["Property", "Unit", *(f"{tk['id']} ({tk['grade']})" for tk in tanks)]
+    ws_m.column_dimensions["A"].width = 30
+    ws_m.column_dimensions["B"].width = 13
+    for idx_t in range(len(tanks)):
+        ws_m.column_dimensions[get_column_letter(3 + idx_t)].width = 18
+
+    ws_m["A1"] = f"TANK VOLUME & COA SPECS MATRIX — As of {as_of_iso}{'' if inc_pot else ' (Firm Only)'}"
+    ws_m["A1"].font = Font(bold=True, size=13, color="FFFFFF")
+    ws_m.row_dimensions[1].height = 24
+    for ci in range(1, max(len(m_headers) + 1, 8)):
+        ws_m.cell(1, ci).fill = title_fill
+    ws_m["A2"] = f"Side-by-side tank volumes and all specs from each tank's most recent COA on or before {as_of_iso}"
+    ws_m["A2"].font = Font(italic=True, size=10, color="334155")
+    for ci in range(1, max(len(m_headers) + 1, 8)):
+        ws_m.cell(2, ci).fill = sub_fill
+
+    for ci, text in enumerate(m_headers, start=1):
+        cell = ws_m.cell(4, ci, text)
+        cell.font = Font(bold=True, color="0F172A")
+        cell.fill = sec_fill
+        cell.border = header_border
+        cell.alignment = Alignment(vertical="center", horizontal="right" if ci >= 3 else "left", wrap_text=True)
+    ws_m.row_dimensions[4].height = 24
+    ws_m.freeze_panes = "C5"
+
+    def _matrix_section(title: str) -> None:
+        ws_m.append([title])
+        rr = ws_m.max_row
+        ws_m.cell(rr, 1).font = Font(bold=True, size=10, color="1E293B")
+        for ci in range(1, len(m_headers) + 1):
+            ws_m.cell(rr, ci).fill = sub_fill
+
+    def _matrix_row(prop: str, unit: str, values: list, nfmt: str | None = None, is_date: bool = False, bold_vals: bool = False) -> int:
+        ws_m.append([prop, unit, *values])
+        rr = ws_m.max_row
+        ws_m.cell(rr, 1).font = Font(bold=bold_vals, color="0F172A")
+        ws_m.cell(rr, 2).font = Font(color="475569")
+        for ci in range(1, len(m_headers) + 1):
+            cell = ws_m.cell(rr, ci)
+            cell.border = thin_line
+            _safe_text(cell)
+            if ci >= 3:
+                cell.alignment = Alignment(horizontal="right" if not isinstance(cell.value, str) else "right", vertical="center")
+                if bold_vals:
+                    cell.font = Font(bold=True, color="0F172A")
+                if is_date and cell.value is not None:
+                    cell.number_format = "dd-mmm-yy"
+                elif nfmt and isinstance(cell.value, (int, float)):
+                    cell.number_format = nfmt
+        return rr
+
+    _matrix_section("VOLUME & CAPACITY")
+    r_vol = _matrix_row(f"Volume as of {as_of_iso}", "bbl", [tk["volume_bbl"] for tk in tanks], NUM, bold_vals=True)
+    for idx_t, tk in enumerate(tanks):
+        if tk.get("limit_state"):
+            ws_m.cell(r_vol, 3 + idx_t).fill = DANGER_FILL if tk["limit_state"] == "danger" else WARN_FILL
+    _matrix_row("Firm Volume", "bbl", [tk["firm_bbl"] for tk in tanks], NUM)
+    _matrix_row("Est. Mass", "mt", [tk.get("est_mass_mt") for tk in tanks], NUM)
+    _matrix_row("% Safe Fill", "%", [(tk["volume_bbl"] / tk["gross_safe_fill"]) if tk.get("gross_safe_fill") else None for tk in tanks], "0.0%")
+    _matrix_row("Ullage (Room to Safe Fill)", "bbl", [tk["ullage_bbl"] for tk in tanks], NUM)
+    _matrix_row("Above Min Circulation", "bbl", [tk["above_min_circ_bbl"] for tk in tanks], NUM)
+    _matrix_row("Drainable to Crit Heel", "bbl", [tk["drainable_bbl"] for tk in tanks], NUM)
+    _matrix_row("Gross Safe Fill", "bbl", [tk["gross_safe_fill"] for tk in tanks], NUM)
+    _matrix_row("Net Safe Fill", "bbl", [tk["net_safe_fill"] for tk in tanks], NUM)
+    _matrix_row("Min Circulation", "bbl", [tk["min_circ"] for tk in tanks], NUM)
+    _matrix_row("Critical Heel", "bbl", [tk["critical_heel"] for tk in tanks], NUM)
+    _matrix_row("Limit Status", "", [limit_labels.get(tk.get("limit_state"), "Within limits") for tk in tanks])
+    _matrix_row("Volume Basis", "", [tk.get("volume_basis") for tk in tanks])
+    _matrix_row("Last Gauge Date", "", [domain.parse_date(tk["last_gauge_date"]) if tk.get("last_gauge_date") else None for tk in tanks], is_date=True)
+    _matrix_row("Last Gauge", "bbl", [tk.get("last_gauge_bbl") for tk in tanks], NUM)
+
+    _matrix_section(f"MOST RECENT COA (ON OR BEFORE {as_of_iso})")
+    _matrix_row("COA Sample Date", "", [domain.parse_date(tk["coa"]["sample_date"]) if tk.get("coa") else None for tk in tanks], is_date=True, bold_vals=True)
+    _matrix_row("COA Age (as of snapshot)", "days", [tk["coa"]["age_days"] if tk.get("coa") else None for tk in tanks], "#,##0")
+    _matrix_row("Lab", "", [tk["coa"]["lab"] if tk.get("coa") else None for tk in tanks])
+    r_rec = _matrix_row("Receipts Since COA", "bbl", [((tk["coa"].get("received_since") or {}).get("total_bbl") if tk.get("coa") else None) for tk in tanks], NUM)
+    for idx_t, tk in enumerate(tanks):
+        rec_v = ((tk.get("coa") or {}).get("received_since") or {}).get("total_bbl") or 0
+        if rec_v > 0:
+            ws_m.cell(r_rec, 3 + idx_t).fill = WARN_FILL
+    _matrix_row("COA File", "", [tk["coa"]["filename"] if tk.get("coa") else None for tk in tanks])
+    _matrix_row("COA Notes", "", [tk["coa"]["notes"] if (tk.get("coa") and tk["coa"].get("notes")) else None for tk in tanks])
+
+    _matrix_section("ALL COA SPECS")
+    any_spec_row = False
+    for k, _, _, nfmt, _, prop_name, unit_str in spec_cols:
+        vals = [_tank_spec_cell(tk.get("coa"), k) for tk in tanks]
+        if all(v is None for v in vals):
+            continue
+        any_spec_row = True
+        rr = _matrix_row(prop_name, unit_str, vals, nfmt, bold_vals=(k == "sulfur"))
+        for idx_t, v in enumerate(vals):
+            if isinstance(v, (int, float)):
+                ws_m.cell(rr, 3 + idx_t).number_format = _spec_num_fmt(k, v, nfmt)
+    if not any_spec_row:
+        ws_m.append([f"No COA specs on or before {as_of_iso}"])
+
+    # ------------------------------------------------------------ Sheet 3: All COA Readings (Normalized, 100% lossless)
+    ws_r = _sheet(
+        wb,
+        "All COA Readings",
+        [
+            "Tank", "Grade", "Volume (bbl)", "COA Sample Date", "Lab", "COA File",
+            "Spec Key", "Property", "Reported Label", "Value", "Unit",
+            "Status", "Qualifier", "Method", "Procedure", "Sample ID",
+            "COA Revision", "Replicate", "Evidence",
+        ],
+        [10, 9, 14, 14, 14, 30, 18, 26, 28, 16, 12, 12, 10, 20, 18, 20, 14, 14, 24],
+    )
+    for tk in tanks:
+        c = tk.get("coa")
+        if not c:
+            continue
+        sample_d = domain.parse_date(c["sample_date"]) if c.get("sample_date") else None
+        for s in c.get("specs") or []:
+            if not isinstance(s, dict):
+                continue
+            raw_val = s.get("value")
+            cell_val = _reported_sediment(s) if s.get("key") in SEDIMENT_LABELS else _cell_spec_val(raw_val)
+            ws_r.append([
+                tk["id"],
+                tk["grade"],
+                tk["volume_bbl"],
+                sample_d,
+                c.get("lab") or "",
+                c.get("filename") or "",
+                s.get("key") or "",
+                s.get("label") or s.get("key") or "",
+                s.get("reported_label") or "",
+                cell_val,
+                s.get("unit") or "",
+                s.get("status") or "",
+                s.get("qualifier") or "",
+                s.get("method") or "",
+                s.get("procedure") or "",
+                s.get("sample_id") or "",
+                s.get("coa_revision") or "",
+                s.get("replicate_id") or "",
+                s.get("evidence") or "",
+            ])
+            rr = ws_r.max_row
+            for cell in ws_r[rr]:
+                _safe_text(cell)
+            ws_r.cell(rr, 3).number_format = NUM
+            if sample_d is not None:
+                ws_r.cell(rr, 4).number_format = "dd-mmm-yy"
+    if ws_r.max_row >= 2:
+        ws_r.auto_filter.ref = f"A1:S{ws_r.max_row}"
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
 
 
 

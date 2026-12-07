@@ -138,10 +138,11 @@ async function guardedPut(path, body, source) {
 
 /** After an edit that completes what the next stage needs, offer the step — one click, never automatic. */
 function offerNextStage(detail) {
+  if (detail.next_action || (detail.bostco_check?.gates || []).some(g => g.status !== 'ok')) return;
   const i = detail.checklist.findIndex((s) => s.stage === detail.stage);
   const next = detail.checklist[i + 1];
   if (!next || !detail.checklist.slice(0, i + 2).every((s) => s.items.every((it) => it.ok))) return;
-  toast(`${detail.move_code} has everything ${stageName(next.stage)} needs`, {
+  toast(`${detail.move_code}: ${stageName(next.stage)} checklist filled in`, {
     timeout: 9000,
     action: {
       label: `Mark ${stageName(next.stage)}`,

@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -364,7 +365,7 @@ class TermContractsTest(unittest.TestCase):
             # Return to 48 KB (93 KB total, within ±5%) and verify Excel export shows Satisfied (in tol.) and 0 Left bbl
             c.put(f"/api/deals/{l2['deals'][0]['id']}", json={"contract_qty": 48})
             with db.session() as conn:
-                wb = export_xlsx.build_workbook(conn)
+                wb = export_xlsx.build_workbook(conn, today=date.fromisoformat(TODAY))
             ws = wb["Term Contracts"]
             rows = list(ws.iter_rows(values_only=True))
             self.assertEqual(rows[0][:5], ("Counterparty", "Grade", "Side", "Incoterm", "Status"))

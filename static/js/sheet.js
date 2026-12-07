@@ -1,6 +1,6 @@
 // The schedule drawn as a sheet: one line per movement, one cell per field, tank volumes in the tank columns
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
-import { post, upload } from './api.js';
+import { post, put, upload } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
 import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade, parseNumber } from './util.js';
 import { slug, openFields, typeClass, isAdded, incotermTip } from './colorkey.js';
@@ -125,6 +125,7 @@ function moveIndicatorText(m) {
   const parts = [];
   if (platts.length) {
     parts.push(multi ? `Platts deal (${platts.map(legWord).join(', ')})` : 'Platts deal');
+    if (m.platts_status?.unverified_assays?.length) parts.push(`${m.platts_status.unverified_assays.join(', ')} unverified`);
   }
   if (sliders.length) {
     if (multi) {
@@ -138,7 +139,7 @@ function moveIndicatorText(m) {
 }
 
 /** Compact deal indicators pinned to the far right of the Movement column: Platts and A/V/F price sliders. */
-function moveIndicators(m) {
+export function moveIndicators(m) {
   const multi = m.deals.length > 1;
   const platts = m.deals.filter((d) => d.is_platts_window);
   const sliders = m.deals.filter((d) => d.api_slider || d.visc_slider || d.flash_slider);
@@ -155,8 +156,11 @@ function moveIndicators(m) {
     const who = multi ? ` (${platts.map(legWord).join(', ')})` : '';
     const ps = m.platts_status;
     const isOffSpec = ps?.status === 'fail';
-    const toneCls = isOffSpec ? ' fail' : '';
-    const label = isOffSpec ? 'Platts !' : 'Platts';
+    const unresolved = ps?.unverified_assays?.join(', ');
+    const review = unresolved || ['warn', 'unverified'].includes(ps?.status);
+    const toneCls = isOffSpec ? ' fail' : review ? ' warn' : ps?.status === 'ok' ? ' ok' : '';
+    const label = isOffSpec ? 'Platts !' : unresolved ? `Platts · ${unresolved} unverified`
+      : review ? 'Platts · check' : ps?.status === 'pending' ? 'Platts · pending' : 'Platts';
     const baseTip = `Platts window deal${who}: loadport sales need terminal nomination 72 h before laycan`;
     const tip = ps?.tooltip ? `${baseTip}\n\n${ps.tooltip}` : baseTip;
     tags.push(h('span', {
@@ -218,7 +222,7 @@ function flagText(w) {
     const hit = /,\s*([\d,]+)\s+(over|under)/i.exec(w.detail || '');
     if (tank && hit) return hit[2].toLowerCase() === 'over' ? `${tank} +${hit[1]} over` : `${tank} −${hit[1]} low`;
   }
-  if (w.code === 'platts_spec') return w.short || 'Platts spec';
+  if (w.code === 'platts_spec' || w.code === 'platts_verify') return w.short || w.title;
   if (w.code === 'bostco_lockout') {
     if (/BD1/i.test(w.title)) return 'BD1 queue';
     if (/rail lockout/i.test(w.title)) return 'Rail lockout';
@@ -244,12 +248,20 @@ function flagText(w) {
   return w.title;
 }
 
-function flagsCell(col, m) {
+export function flagsCell(col, m) {
   const order = { danger: 0, warning: 1, info: 2 };
   const ws = [...m.warnings].sort((a, b) => order[a.severity] - order[b.severity]);
   const tip = [...ws.map((w) => `${w.title}: ${w.detail}`), m.doc_count ? `Documents: ${m.doc_types.join(', ')}` : null].filter(Boolean).join('\n');
   return cell(col, 'flags', [
-    ws.map((w) => h('span', { class: `status ${w.severity}` }, flagText(w))),
+    ws.map((w) => h('button', { class: `status ${w.severity}`, title: w.detail,
+      onclick: (event) => {
+        event.stopPropagation();
+        const key = w.code === 'paperwork'
+          ? ({ Linkage: 'linkage', 'Actual bbl': 'actuals' })[w.missing?.[0]] || 'report' : w.code;
+        document.dispatchEvent(new CustomEvent('open-movement', { detail: {
+          movementId: m.id, target: { key, tankId: w.tank_id, rule: w.rule },
+        } }));
+      } }, flagText(w))),
     m.doc_count ? h('span', { class: 'docs' }, `📎${m.doc_count}`) : null,
   ], tip);
 }
@@ -371,17 +383,106 @@ function monthEndFallback(ym) {
     month: ym,
     end_date: lastDayOfMonth(ym),
     reconciled: false,
+    lsfo_linkage: null,
+    hsfo_linkage: null,
     notes: null,
     tanks: {},
     tanks_list: [],
     gauged_count: 0,
     total_tanks: tanks.length,
     has_gauges: false,
+    lsfo_variance_bbl: null,
+    hsfo_variance_bbl: null,
     net_variance_bbl: null,
     doc_count: 0,
     doc_types: [],
     documents: [],
   };
+}
+
+function editMonthEndLinkages(td, ym) {
+  if (meEditing || isEditing()) return;
+  const me = state.board.month_ends?.[ym] || monthEndFallback(ym);
+  const oldLs = me.lsfo_linkage || '';
+  const oldHs = me.hsfo_linkage || '';
+
+  const lsInput = h('input', { type: 'text', class: 'mono', placeholder: 'e.g. 048845FUO', value: oldLs });
+  const hsInput = h('input', { type: 'text', class: 'mono', placeholder: 'e.g. 048846FUO', value: oldHs });
+  const saveBtn = h('button', { type: 'button', class: 'btn xs primary' }, 'Save');
+  const box = h('div', { class: 'me-lk-editor', onclick: (e) => e.stopPropagation() },
+    h('div', { class: 'me-lk-row' },
+      h('span', { class: 'grade-tag grade-LSFO' }, 'LSFO'),
+      lsInput),
+    h('div', { class: 'me-lk-row' },
+      h('span', { class: 'grade-tag grade-HSFO' }, 'HSFO'),
+      hsInput),
+    h('div', { class: 'me-lk-foot' },
+      h('span', { class: 'small muted' }, 'Adjustment linkages'),
+      saveBtn));
+
+  td.classList.add('cell-editing');
+  td.append(box);
+  meEditing = true;
+  let closed = false;
+  let busy = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    box.remove();
+    td.classList.remove('cell-editing');
+    meEditing = false;
+    if (pending) renderSheet(last);
+  };
+
+  const finish = async (save) => {
+    if (closed || busy) return;
+    if (save) {
+      const nextLs = linkageList(lsInput.value).join(' / ');
+      const nextHs = linkageList(hsInput.value).join(' / ');
+      if (nextLs !== oldLs || nextHs !== oldHs) {
+        busy = true;
+        try {
+          await put(`/month-ends/${ym}`, {
+            lsfo_linkage: nextLs || null,
+            hsfo_linkage: nextHs || null,
+          });
+          pushUndo(`Month-end linkages (${fmtMonthShort(ym)})`, () =>
+            put(`/month-ends/${ym}`, { lsfo_linkage: oldLs || null, hsfo_linkage: oldHs || null }));
+          await refreshBoard();
+          await reloadMonthEndIfOpen(ym);
+          toast(`Saved ${fmtMonthShort(ym)} adjustment linkages`);
+        } catch (err) {
+          toast(err.message, { kind: 'error' });
+          busy = false;
+          return;
+        }
+        busy = false;
+      }
+    }
+    close();
+  };
+
+  saveBtn.onclick = () => finish(true);
+  for (const inp of [lsInput, hsInput]) {
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        finish(false);
+      } else if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation();
+        finish(true);
+      }
+    });
+  }
+  box.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (!closed && !box.contains(document.activeElement)) finish(true);
+    }, 0);
+  });
+
+  lsInput.focus();
+  lsInput.select();
 }
 
 function editMonthEndTank(td, ym, tankId) {
@@ -509,6 +610,29 @@ function monthEndRow(ym) {
         me.doc_types?.length ? h('span', { class: 'me-doc-types' }, ` · ${me.doc_types.join(', ')}`) : null)
     : h('span', { class: 'me-doc-empty' }, 'Drop reconciliation paperwork or click to open');
 
+  const lsLk = me.lsfo_linkage || '';
+  const hsLk = me.hsfo_linkage || '';
+  const hasLk = !!(lsLk || hsLk);
+  const lkLines = [];
+  if (lsLk) lkLines.push(h('div', { class: 'me-lk-line' }, h('span', { class: 'me-lk-tag ls' }, 'LS'), h('span', { class: 't' }, lsLk)));
+  if (hsLk) lkLines.push(h('div', { class: 'me-lk-line' }, h('span', { class: 'me-lk-tag hs' }, 'HS'), h('span', { class: 't' }, hsLk)));
+  const lkTip = [
+    `${fmtMonthShort(ym)} adjustment linkages`,
+    `LSFO: ${lsLk || '—'}${me.lsfo_variance_bbl != null ? ` (var ${fmtSigned(me.lsfo_variance_bbl, 2)} bbl)` : ''}`,
+    `HSFO: ${hsLk || '—'}${me.hsfo_variance_bbl != null ? ` (var ${fmtSigned(me.hsfo_variance_bbl, 2)} bbl)` : ''}`,
+    'Click to edit LSFO & HSFO linkage numbers',
+  ].join('\n');
+
+  const gradeVarLines = [];
+  if (me.lsfo_variance_bbl != null) {
+    gradeVarLines.push(h('div', { class: `me-gv-line ${me.lsfo_variance_bbl < 0 ? 'neg' : 'pos'}` },
+      h('span', { class: 'me-lk-tag ls' }, 'LS'), fmtSigned(me.lsfo_variance_bbl)));
+  }
+  if (me.hsfo_variance_bbl != null) {
+    gradeVarLines.push(h('div', { class: `me-gv-line ${me.hsfo_variance_bbl < 0 ? 'neg' : 'pos'}` },
+      h('span', { class: 'me-lk-tag hs' }, 'HS'), fmtSigned(me.hsfo_variance_bbl)));
+  }
+
   const flagContent = [];
   if (me.reconciled) {
     flagContent.push(h('span', { class: 'status me-ok' }, '✓ Reconciled'));
@@ -522,11 +646,11 @@ function monthEndRow(ym) {
   }
 
   const tr = h('tr', {
-    class: `month-end-row ${me.reconciled ? 'is-reconciled' : ''} ${me.has_gauges ? 'has-gauges' : 'no-gauges'} ${isPast ? 'past' : 'future'}`,
+    class: `month-end-row ${me.reconciled ? 'is-reconciled' : ''} ${me.has_gauges ? 'has-gauges' : 'no-gauges'} ${isPast ? 'past' : 'future'} ${lkLines.length > 1 || gradeVarLines.length > 1 ? 'me-tall' : ''}`,
     dataset: { month: ym, date: me.end_date },
   },
     h('td', { class: 'me-rowhead' }, h('button', {
-      title: `Open ${fmtMonthShort(ym)} Month-End Reconciliation — BOSTCO ending gauges & paperwork`,
+      title: `Open ${fmtMonthShort(ym)} Month-End Reconciliation — BOSTCO ending gauges, linkages & paperwork`,
       onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); openMe(); },
     }, '›')),
     h('td', { class: 'me-cell me-date', title: `Last calendar day of ${fmtMonthShort(ym)}: ${fmtDate(me.end_date, true)}`, onclick: openMe },
@@ -536,7 +660,7 @@ function monthEndRow(ym) {
     h('td', { class: 'me-cell me-type', onclick: openMe },
       h('div', { class: 'c' }, 'Month End')),
     h('td', {
-      class: 'me-cell me-label', colspan: 3,
+      class: 'me-cell me-label',
       title: [
         `BOSTCO Month-End Gauges & Reconciliation — ${fmtMonthShort(ym)} (${fmtDate(me.end_date, true)})`,
         me.has_gauges ? `${me.gauged_count}/${me.total_tanks} tanks gauged` : 'No BOSTCO ending gauges entered yet',
@@ -548,19 +672,38 @@ function monthEndRow(ym) {
     },
       h('div', { class: 'c me-label-wrap' },
         h('span', { class: 'me-title' }, `${fmtMonthShort(ym)} Month End`),
-        h('span', { class: 'me-sub' }, 'BOSTCO ending gauges'),
+        h('span', { class: 'me-sub' }, 'BOSTCO gauges'),
         varPill,
         noteSnippet ? h('span', { class: 'me-note-snip' }, noteSnippet) : null)),
-    h('td', { class: 'me-cell fill loc-bostco me-loc', onclick: openMe },
-      h('div', { class: 'c' }, 'BOSTCO')),
-    h('td', { class: 'me-cell me-paperwork', colspan: 3, onclick: openMe },
+    h('td', { class: 'me-cell me-paperwork', colspan: 2, onclick: openMe },
       h('div', { class: 'c me-pw-wrap' },
         docSummary,
         h('button', {
           class: 'me-open-btn',
-          title: `Edit BOSTCO gauges & attach reconciliation paperwork for ${fmtMonthShort(ym)}`,
+          title: `Edit BOSTCO gauges, adjustment linkages & paperwork for ${fmtMonthShort(ym)}`,
           onclick: (e) => { e.stopPropagation(); e.currentTarget.blur(); openMe(); },
         }, me.has_gauges ? 'Reconcile ›' : 'Enter gauges ›'))),
+    h('td', { class: 'me-cell fill loc-bostco me-loc', onclick: openMe },
+      h('div', { class: 'c' }, 'BOSTCO')),
+    h('td', {
+      class: `me-cell mono me-gvar ${gradeVarLines.length > 1 ? 'stack' : ''}`,
+      title: gradeVarLines.length
+        ? [
+            me.lsfo_variance_bbl != null ? `LSFO gain / loss: ${fmtSigned(me.lsfo_variance_bbl, 2)} bbl` : null,
+            me.hsfo_variance_bbl != null ? `HSFO gain / loss: ${fmtSigned(me.hsfo_variance_bbl, 2)} bbl` : null,
+          ].filter(Boolean).join('\n')
+        : 'LSFO / HSFO gain-loss variance appears here once gauges are entered',
+      onclick: openMe,
+    }, h('div', { class: 'c' }, gradeVarLines.length ? gradeVarLines : null)),
+    h('td', {
+      class: `me-cell mono me-linkage ${hasLk ? 'me-lk-filled' : ''} ${lkLines.length > 1 ? 'stack' : ''}`,
+      title: lkTip,
+      onclick: (e) => {
+        e.stopPropagation();
+        editMonthEndLinkages(e.currentTarget, ym);
+      },
+    }, h('div', { class: 'c' }, hasLk ? lkLines : h('span', { class: 'ph' }, 'LS / HS link'))),
+    h('td', { class: 'me-cell me-insp', onclick: openMe }, h('div', { class: 'c' }, null)),
     tanks.map((t, i) => {
       const info = me.tanks?.[t.id];
       const gauged = info?.gauged_bbl != null;
@@ -633,7 +776,7 @@ function monthEndRow(ym) {
 function monthEndMatchesSearch(ym, me, terms) {
   const parts = [
     'month end', 'month-end', 'bostco', 'gauge', 'gauges', 'reconciliation',
-    ym, me.end_date, fmtMonthShort(ym), me.notes,
+    ym, me.end_date, fmtMonthShort(ym), me.lsfo_linkage, me.hsfo_linkage, me.notes,
     ...(me.documents || []).flatMap((d) => [d.filename, d.doc_type]),
   ];
   const hay = parts.filter(Boolean).join(' ').toLowerCase();
@@ -669,7 +812,7 @@ export function renderSheet(view) {
   if (view.showMonthEnds) {
     for (const g of groups) monthEndSet.add(g.date.slice(0, 7));
     for (const [ym, me] of Object.entries(boardMes)) {
-      if (!(me.has_gauges || me.doc_count > 0 || me.notes || me.reconciled)) continue;
+      if (!(me.has_gauges || me.doc_count > 0 || me.notes || me.reconciled || me.lsfo_linkage || me.hsfo_linkage)) continue;
       if (view.from && me.end_date < view.from) continue;
       if (view.to && me.end_date > view.to) continue;
       monthEndSet.add(ym);

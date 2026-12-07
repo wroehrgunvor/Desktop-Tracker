@@ -369,20 +369,23 @@ class BostcoDockLogTest(unittest.TestCase):
             self.assertEqual(m_k["berthed_at"], "2026-11-02T16:10")
             self.assertEqual(m_k["commenced_at"], "2026-11-02T18:15")
             self.assertEqual(m_k["completed_at"], "2026-11-03T02:05")
-            self.assertEqual(m_k["departed_at"], "2026-11-03T02:25")
+            self.assertEqual(m_k["hose_off_at"], "2026-11-03T02:25")
+            self.assertIsNone(m_k["departed_at"])
 
             # CBC 339 & 7037 (id=3): its stale line went to Barge Dock 1, the log shows Barge Dock 3 -> LSFO line 3A
             m_cbc = dict(conn.execute("SELECT * FROM movements WHERE id = 3").fetchone())
-            self.assertEqual(m_cbc["corridor_id"], "BD3A")
+            self.assertEqual(m_cbc["corridor_id"], "BD1A")  # a different dock suggests review, not overwrite
+            self.assertTrue(any(e.get("field") == "corridor_id" and e["movement_id"] == 3
+                                for e in res["integration"]["review"]))
             self.assertEqual(m_cbc["berthed_at"], "2026-11-28T08:45")
             self.assertEqual(m_cbc["commenced_at"], "2026-11-30T13:10")
-            self.assertEqual(m_cbc["departed_at"], "2026-12-01T01:45")
+            self.assertEqual(m_cbc["hose_off_at"], "2026-12-01T01:45")
 
-            # GM 1015 / GM 3007 (id=4) sets BD1B, multi_grade=1, inspector='AMSPEC'
+            # GM 1015 / GM 3007 (id=4) fills its blank line. Explicit N/A and stored flags need review.
             m_gm = dict(conn.execute("SELECT * FROM movements WHERE id = 4").fetchone())
             self.assertEqual(m_gm["corridor_id"], "BD1B")
-            self.assertEqual(m_gm["multi_grade"], 1)
-            self.assertEqual(m_gm["inspector"], "AMSPEC")
+            self.assertEqual(m_gm["multi_grade"], 0)  # stored 0 is indistinguishable from an explicit single-grade choice
+            self.assertEqual(m_gm["inspector"], "N/A")
 
             # WEB 280 & 281 matched id=5 (not id=6), and completed_at left None because Finish == Start
             m_web = dict(conn.execute("SELECT * FROM movements WHERE id = 5").fetchone())
@@ -390,7 +393,7 @@ class BostcoDockLogTest(unittest.TestCase):
             self.assertEqual(m_web["corridor_id"], "BD1A")
             self.assertEqual(m_web["commenced_at"], "2026-11-22T13:55")
             self.assertIsNone(m_web["completed_at"])
-            self.assertEqual(m_web["departed_at"], "2026-11-24T14:55")
+            self.assertEqual(m_web["hose_off_at"], "2026-11-24T14:55")
             self.assertIsNone(m_web_decoy["berthed_at"])
 
             # DAIQIRI (id=7), ECOFUTURE (id=8), Lokholmen (id=9)
@@ -399,7 +402,7 @@ class BostcoDockLogTest(unittest.TestCase):
             m_lok = dict(conn.execute("SELECT * FROM movements WHERE id = 9").fetchone())
             self.assertEqual(m_daiq["corridor_id"], "SD1B_MAIN")
             self.assertEqual(m_eco["corridor_id"], "SD2A_MAIN")
-            self.assertEqual(m_eco["multi_grade"], 1)
+            self.assertEqual(m_eco["multi_grade"], 0)
             self.assertEqual(m_eco["inspector"], "CAMIN")
             self.assertEqual(m_lok["corridor_id"], "SD12_SEG")
 
@@ -421,6 +424,7 @@ class BostcoDockLogTest(unittest.TestCase):
         conn = sqlite3.connect(str(copy_path))
         conn.row_factory = sqlite3.Row
         try:
+            db.init_db(conn, safety_copy=False)  # migrate the disposable copy, as the launcher does on startup
             res1 = bdl.import_dock_scheduler_text(conn, SEED_DOCK_SCHEDULER_TEXT, auto_link=True, apply_to_movements=True)
             conn.commit()
             self.assertEqual(res1["rows_parsed"], 28)
