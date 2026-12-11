@@ -183,7 +183,7 @@ test('live Studio renders matching baseline, explicitly missing assay and legacy
   for (const key of ['TSP (potential)', 'TSE (existent)', 'Sediment (method unspecified)']) {
     assert.doesNotMatch(quality(key), /Hit |headroom|% vol/);
   }
-  await [...root.walk('button')].find((b) => b.text === '⚡ Optimize').onclick();
+  await [...root.walk('button')].find((b) => b.text === 'Optimize').onclick();
   assert.match(root.text, /Modeled targets optimized · sediment unverified/);
   assert.doesNotMatch(root.text, /✓ Optimal Recipe/);
   const alt = [...root.walk('button')].find((b) => b.text.includes('Alternative recipe'));

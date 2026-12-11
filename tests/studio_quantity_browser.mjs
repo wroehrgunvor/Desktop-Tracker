@@ -86,7 +86,7 @@ await isolatedSmoke(async ({ main: page, base, api, errors }) => {
   await page.click("containing('button.chy-tank-chip','30-2')");
   assert.equal(await page.evaluate(`$$('.chy-qty-group').every(g=>g.textContent.trim()==='%') && $$('.chy-qty-inp').length===4`), true);
   await page.click(`$$('button[title="Remove stream"]')[3]`);
-  await page.click("byText('button','⚡ Optimize')");
+  await page.click("byText('button','Optimize')");
   await page.expect(`$$('button').some(b=>visible(b)&&b.textContent.includes('Undo'))`, 'optimization applied');
   assert.equal(await page.evaluate(`$$('.chy-qty-group').every(g=>g.textContent.trim()==='%')`), true);
   await page.click("containing('button','Undo')");

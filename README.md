@@ -32,12 +32,22 @@ The first run of `run_tracker.bat` creates `.venv` and installs the packages. If
 | View | Key | What it is for |
 |---|---|---|
 | **Operations Board** | `1` | The schedule: one row per movement, grouped by day, with a column per tank and the closing balance of each day. |
-| **Tank Projection** | `2` | Daily balance of every tank against safe fill and minimum circulation, and the month-end gauges. Click a tank for its detail view: volume, specs from its certificates, and every movement through it. |
+| **Tank Projection** | `2` | Compare tank utilization, turnover and idle days. Check daily balances against limits or enter month-end gauges. Click a tank for its volume, specs and movement history. |
 | **Term Contracts** | `3` | Manage term contracts manually (add, edit, archive, remove), set baseline and per-month targets, override a lifting's quota month, split a movement across two deals, shift volume between deals, and schedule new liftings. |
 | **COAs** | `4` | Shore tank spec matrix (with freshness vs receipts since sample) plus **Vessels & Barges Quality**: track API, viscosity, sulfur, MCR and metals per delivery (from a COA PDF/email or typed manually), filter by counterparty/grade/dates, and export an analyst `.xlsx` Quality Tracking Sheet. |
 | **Charybdis** | `5` | Blending workbench: multi-stream sensitivity previews, Refutas/ASTM D7152 viscosity and OMS flash/pour models, recipe optimization, saved potential blends, and `.xlsx` blend-sheet export (can also pop out to its own window). |
 | **Terminal** | `6` | BOSTCO physical **Site map** and **Pipe lanes** schematic, berth/line schedule, pre-arrival readiness gates, cross-terminal Delay Ledger, and Kinder Morgan Portal & Dock Log reconciliation (can also pop out to its own window). |
 | **Calculator** *(top bar)* | `C` | Pop-over scratchpad over any view or open movement: convert units by API gravity, density ↔ API, and work out API or viscosity price sliders. Nothing typed there is saved. |
+
+**Reading tank utilization.** Choose a trailing 7, 30 or 90 days. The **From / to** dates control the plot and daily ledger.
+Click a trend or change **Through** to end the measurement window on a different day. The dashed line is the
+moving average; forecast dates are shaded. Changes compare two complete, consecutive windows.
+
+- **Avg fill** is the average daily closing balance divided by gross safe fill. A change from 50% to 60% is +10 percentage points (pp).
+- **Turns** is outbound barrels divided by average stock over the window, not an annual rate. For example, shipping 60,000 bbl while averaging 40,000 bbl gives 1.50 turns. A zero mean or a negative close makes the ratio unreliable, so it is left blank.
+- **Idle days** count days without incoming or outgoing volume. Gauge corrections change the balance, not throughput. Figures use actual legs where entered and plans otherwise; the planned amount shown below a total is already included. **Potential** controls tentative movements, not whether a quantity is actual.
+- **Active leases** uses the currently active tanks and their combined capacity. It nets internal transfers within each movement. At tank level, a transfer counts as an outflow at the source and an inflow at the destination. This is not Terminal's monthly prepaid inbound allowance.
+- History begins with each tank's first gauge or nonzero movement. The fleet starts when all active tanks have history. Short windows show their coverage; the ledger's **Movement days only** filter never removes quiet days from the averages.
 
 **Checking blend quality.** Charybdis keeps potential (TSP), accelerated (TSA), existent (TSE), and unspecified sediment separate. A calculated sediment value covers only the indicated fraction of blend mass; even 100% input coverage is not a tested blend. In a saved blend's lab comparison, record the sample type, actual recipe and COA revision against the frozen forecast. A saved blend used as a new input carries its prediction and coverage, not a new lab measurement. See the [offline 200-7 × 100-16 TSP trial](docs/tsp-pilot/README.md) for what to collect and how to score a nonlinear curve without changing live predictions.
 

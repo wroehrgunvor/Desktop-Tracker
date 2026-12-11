@@ -3,6 +3,8 @@ import { state, on, refreshBoard, movementById } from './state.js';
 import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, parseISO, iso, toast, parseNumber, niceTicks, shortT4 } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { initTankDetail, openTank, closeTank, reloadTank, openTankId, redrawTankChart } from './tankdetail.js';
+import { buildUsage, WINDOWS } from './tank_usage.js';
+import { utilizationPanel } from './utilization.js';
 
 const root = () => document.getElementById('view-tanks');
 const TANK_COLORS = ['#d48a00', '#9b6a00', '#0a8fc4', '#e2b33c', '#b4441f', '#13527a'];
@@ -10,22 +12,27 @@ const RANGES = [
   { label: '2w back · 2w ahead', back: 14, fwd: 14 },
   { label: '3w back · 30d ahead', back: 21, fwd: 30 },
   { label: '90d back · 45d ahead', back: 90, fwd: 45 },
+  { label: 'Last 30 days', back: 29, fwd: 0 },
+  { label: 'Last 90 days', back: 89, fwd: 0 },
 ];
-const opts = { start: null, end: null, potential: true, mode: 'each', movesOnly: false, chartsOpen: true, gaugesOpen: false };
+const opts = { start: null, end: null, potential: true, mode: 'usage', movesOnly: false, chartsOpen: true, gaugesOpen: false,
+  window: 30, asOf: null, showMath: false };
 let els = null;
 let data = null;
 let lastGauges = [];
+let requestId = 0;
 
 export function initProjection() {
   const r = root();
   els = {
-    toolbar: h('div', { class: 'toolbar' }),
+    toolbar: h('div', { class: 'toolbar projection-tools' }),
+    error: h('div', { class: 'note warn hidden', role: 'alert' }),
     chart: h('div', { class: 'panel chart-panel' }),
     split: h('div', { class: 'split' }),
     main: h('div', { class: 'proj-main' }),             // all tanks
     detail: h('div', { class: 'tank-detail hidden' }),  // one tank: volume, specs, history
   };
-  els.main.append(els.toolbar, els.chart, els.split);
+  els.main.append(els.toolbar, els.error, els.chart, els.split);
   r.append(els.main, els.detail);
   initTankDetail(els.detail, {
     shown: (open) => {
@@ -40,7 +47,7 @@ export function initProjection() {
   });
   window.addEventListener('resize', () => {
     if (state.view !== 'tanks') return;
-    if (openTankId()) redrawTankChart(); else if (data) renderChart();
+    if (openTankId()) redrawTankChart(); else if (data && opts.mode !== 'usage') renderChart();
   });
 }
 
@@ -70,68 +77,94 @@ export async function showProjection() {
 }
 
 async function load() {
-  const q = new URLSearchParams({ start: opts.start, end: opts.end, include_potential: opts.potential });
+  const mine = ++requestId;
+  const { start, end, potential } = opts;
+  const error = message => {
+    els.error.textContent = message;
+    els.error.classList.remove('hidden');
+    els.chart.classList.add('hidden');
+    els.split.classList.add('hidden');
+    data = null;
+  };
+  if (!start || !end || start > end) return error('Choose a start date on or before the end date.');
+  // Include the preceding comparison period even at the plot's left edge.
+  const warmup = addDays(start, 1 - 2 * Math.max(...WINDOWS));
+  const q = new URLSearchParams({ start: warmup, end, include_potential: potential });
   try {
     const [proj, gauges] = await Promise.all([get(`/projection?${q}`), get('/gauges')]);
-    data = proj;
+    if (mine !== requestId) return;
+    const usage = buildUsage(proj, state.board.movements, gauges);
+    const offset = proj.days.findIndex(d => d.date === start);
+    if (offset < 0) return error('No projection available for these dates.');
+    data = { ...proj, start, days: proj.days.slice(offset), usage, offset };
     lastGauges = gauges;
+    els.error.classList.add('hidden');
+    els.split.classList.remove('hidden');
     buildToolbar();
     renderChart();
     renderGrid(gauges);
   } catch (err) {
-    toast(err.message, { kind: 'error' });
+    if (mine === requestId) error(`Could not load projection: ${err.message}`);
   }
 }
 
 function buildToolbar() {
   const today = state.meta.today;
-  const start = h('input', { type: 'date', value: opts.start, onchange: (e) => { opts.start = e.target.value; buildToolbar(); load(); } });
-  const end = h('input', { type: 'date', value: opts.end, onchange: (e) => { opts.end = e.target.value; buildToolbar(); load(); } });
-  const pot = h('input', { type: 'checkbox', checked: opts.potential, onchange: (e) => { opts.potential = e.target.checked; load(); } });
-  const movesOnly = h('input', { type: 'checkbox', checked: opts.movesOnly, onchange: (e) => { opts.movesOnly = e.target.checked; renderGrid(lastGauges); } });
-  const mode = h('select', { onchange: (e) => { opts.mode = e.target.value; renderChart(); } },
-    h('option', { value: 'each', selected: opts.mode === 'each' }, 'Each tank vs limits'),
-    h('option', { value: 'grade', selected: opts.mode === 'grade' }, 'LSFO / HSFO totals'),
-    h('option', { value: 'tank', selected: opts.mode === 'tank' }, 'All tanks, % full'));
-  const quick = (r) => {
-    const on = opts.start === addDays(today, -r.back) && opts.end === addDays(today, r.fwd);
-    return h('button', {
-      class: `toggle-pill ${on ? 'on' : ''}`,
-      onclick: () => { opts.start = addDays(today, -r.back); opts.end = addDays(today, r.fwd); buildToolbar(); load(); },
-    }, r.label);
+  const changeRange = (start, end) => {
+    Object.assign(opts, { start, end, asOf: null });
+    buildToolbar(); load();
   };
+  const start = h('input', { type: 'date', value: opts.start, onchange: e => changeRange(e.target.value, opts.end) });
+  const end = h('input', { type: 'date', value: opts.end, onchange: e => changeRange(opts.start, e.target.value) });
+  const pot = h('input', { type: 'checkbox', checked: opts.potential, onchange: (e) => { opts.potential = e.target.checked; load(); } });
+  const modes = [['usage', 'Utilization'], ['each', 'Limits'], ['grade', 'By grade'], ['tank', '% full']];
+  const range = RANGES.findIndex(r => opts.start === addDays(today, -r.back) && opts.end === addDays(today, r.fwd));
+  const quick = h('select', { 'aria-label': 'Projection date range', onchange: e => {
+    const r = RANGES[e.target.value];
+    if (r) changeRange(addDays(today, -r.back), addDays(today, r.fwd));
+  } }, h('option', { disabled: true, selected: range === -1 }, 'Custom dates'),
+    RANGES.map((r, i) => h('option', { value: i, selected: range === i }, r.label)));
   const gaugeDates = [...new Set(lastGauges.map((g) => g.gauge_date))].sort().reverse();
   setChildren(els.toolbar,
-    h('div', { class: 'group seg' }, RANGES.map(quick)),
+    h('div', { class: 'group seg', role: 'group', 'aria-label': 'Projection view' }, modes.map(([mode, label]) => {
+      const selected = opts.mode === mode && opts.chartsOpen;
+      return h('button', { class: `toggle-pill ${selected ? 'on' : ''}`, 'aria-pressed': String(selected),
+        onclick: () => { opts.mode = mode; opts.chartsOpen = true; buildToolbar(); renderChart(); } }, label);
+    })),
+    quick,
     h('label', {}, 'From', start), h('label', {}, 'to', end),
     h('label', { title: 'Movements ticked "Potential — not yet firm"' }, pot, 'Potential'),
-    h('label', { title: 'Hide flat calendar days with no movements or gauges' }, movesOnly, 'Movement days only'),
-    h('label', {}, 'Chart', mode),
     h('div', { class: 'spacer' }),
     h('button', {
       class: `toggle-pill ${opts.chartsOpen ? 'on' : ''}`,
       title: opts.chartsOpen ? 'Collapse charts to give the daily table full height' : 'Show tank projection charts',
       onclick: () => { opts.chartsOpen = !opts.chartsOpen; buildToolbar(); renderChart(); },
-    }, opts.chartsOpen ? 'Charts ▾' : 'Charts ▸'),
+    }, opts.chartsOpen ? 'Hide charts' : 'Show charts'),
     h('button', {
       class: `toggle-pill ${opts.gaugesOpen ? 'on' : ''}`,
       title: gaugeDates.length ? `Show/hide month-end gauge history (latest: ${fmtDate(gaugeDates[0], true)})` : 'Show/hide month-end gauge history',
-      onclick: () => { opts.gaugesOpen = !opts.gaugesOpen; buildToolbar(); renderGrid(lastGauges); if (opts.chartsOpen) renderChart(); },
+      onclick: () => { opts.gaugesOpen = !opts.gaugesOpen; buildToolbar(); if (data) renderGrid(lastGauges); },
     }, `Gauges (${gaugeDates.length})`),
     h('button', {
       class: 'btn',
       title: 'Export an Excel snapshot (.xlsx) of each tank\'s volume and all specs from its most recent COA on a chosen date',
       onclick: () => snapshotModal(),
-    }, '⬇ Export snapshot…'),
+    }, 'Snapshot .xlsx'),
     h('button', { class: 'btn primary', title: 'Enter the physical month-end gauge for each tank', onclick: () => gaugeModal() }, 'Enter gauge…'));
 }
 
 // ---------------------------------------------------------------- charts
 
 function renderChart() {
-  els.chart.classList.toggle('hidden', !opts.chartsOpen);
+  els.chart.classList.toggle('hidden', !data || !opts.chartsOpen);
+  els.chart.classList.toggle('usage-panel', opts.mode === 'usage');
   if (!data || !opts.chartsOpen) return;
-  if (opts.mode === 'each') renderTankCharts();
+  if (opts.mode === 'usage') {
+    setChildren(els.chart, utilizationPanel(data, opts, patch => {
+      Object.assign(opts, patch);
+      renderChart();
+    }, openTank));
+  } else if (opts.mode === 'each') renderTankCharts();
   else renderCombinedChart();
 }
 
@@ -446,8 +479,12 @@ function renderGrid(gauges) {
   setChildren(els.split,
     h('div', { class: 'panel' },
       h('h3', {}, 'Daily end-of-day balances',
+        h('label', { class: 'ledger-days', title: 'Only filters this ledger. Averages always include quiet days.' },
+          h('input', { type: 'checkbox', checked: opts.movesOnly, onchange: e => {
+            opts.movesOnly = e.target.checked; renderGrid(lastGauges);
+          } }), 'Movement days only'),
         h('span', { class: 'small muted' },
-          hiddenQuiet ? `${entries.length} active days shown (${hiddenQuiet} quiet days hidden)` : 'left = day\'s change · right = EOD balance'),
+          hiddenQuiet ? `${entries.length} days shown (${hiddenQuiet} quiet days hidden)` : 'Daily change · closing balance in bbl'),
         h('span', { class: 'legend' },
           h('span', {}, h('span', { class: 'sw over' }), 'over safe fill'),
           h('span', {}, h('span', { class: 'sw under' }), 'under min circ'))),

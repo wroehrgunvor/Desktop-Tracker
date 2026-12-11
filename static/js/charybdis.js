@@ -14,11 +14,9 @@ import {
   SEDIMENT_ASSAYS, isSedimentAssay, syntheticSource, sedimentInputDisplay, sedimentReadout, sedimentTargets, savedSedimentSummary, blendVerdict, viscosityMethodLabel,
   streamColor,
   summarizeEnvelopeLimits,
-  evaluateAgainstEnvelope,
-  renderMiniSegBar,
   renderRecipeStack,
   renderKeyBulletStrip,
-  renderTankSiloCard,
+  renderTankRow,
   renderQualityMapSvg,
   renderBlendFlowSvg,
   renderSensitivitySweepPanel,
@@ -55,12 +53,13 @@ const hubState = {
 const chartState = { compA: 0, compB: 1 }; // pair used by Hit Target
 const sensitivitySelections = new WeakMap(); // scenario exploration is per open draft, not part of a saved recipe
 let evaluatedRecipe = null, evaluatedSeq = -1;
-const libFilter = { status: '', q: '', selected: new Set() };
+const libFilter = { status: '', q: '', selected: new Set(), expanded: new Set() };
 const studioUi = {
   lockTotalToTarget: true,
   slackIdx: null,
   assumpTab: 'physics', // 'physics' | 'biases' | 'streams' | 'all'
-  flowCollapsed: false,
+  flowCollapsed: true,
+  limitsOpen: false,
 };
 
 const optUi = {
@@ -1067,7 +1066,8 @@ export function initCharybdis() {
   } else {
     els = {
       filePicker,
-      hubWrap: h('div', { class: 'chy-scylla-wrap' }),
+      hubWrap: h('div', { class: 'chy-scylla-wrap', onpointerover: highlightSource,
+        onpointerout: highlightSource, onfocusin: highlightSource, onfocusout: highlightSource }),
     };
     root().append(filePicker, els.hubWrap);
   }
@@ -1373,6 +1373,17 @@ function routeToMainAdjust(payload) {
 // SURFACE 1: Scylla AT-A-GLANCE INFO & SPEC TRACKER HUB (!isCharybdisPopout)
 // ================================================================
 
+// Pair the current inventory or recipe row with its position on the quality plot.
+function highlightSource(event) {
+  const from = event.target.closest?.('[data-source]');
+  const to = event.relatedTarget?.closest?.('[data-source]');
+  if (from === to) return;
+  const source = (event.type.endsWith('out') ? to : from)?.dataset.source;
+  for (const node of event.currentTarget.querySelectorAll('[data-source]')) {
+    node.classList.toggle('chy-highlight', node.dataset.source === source);
+  }
+}
+
 function renderScyllaHub() {
   if (!els?.hubWrap) return;
   const tanks = ctx?.tanks || [];
@@ -1412,35 +1423,14 @@ function renderScyllaHub() {
       }, 'Today')
     : null;
 
-  const header = h('div', { class: 'panel chy-scylla-header' },
-    h('div', { class: 'chy-scylla-title-blk' },
-      h('h2', {},
-        h('span', { class: 'charybdis-whirl' }, '◎'),
-        'Charybdis Blend & Spec Tracker',
-        h('span', {
-          class: `pill ${peerOpen ? 'ok' : ''}`,
-          title: peerOpen ? 'Detached Charybdis Studio window is open and synced live' : 'Ready to launch detached Charybdis Blending Studio',
-        }, peerOpen ? '● Charybdis App Open' : '○ App Ready')),
-      h('span', { class: 'sub' },
-        `Shore tank balances & specs as of ${fmtDate(hubState.snapshotDate || todayIso, true)} (excludes future scheduled moves after ${fmtDate(hubState.snapshotDate || todayIso)})`)),
+  const header = h('div', { class: 'chy-scylla-header' },
+    h('h2', {}, 'Blending'),
+    h('label', {}, 'Inventory as of ', dateInp), hubTodayBtn,
     h('div', { class: 'spacer' }),
-    h('div', { class: 'chy-f' }, h('label', {}, 'Target Spec Lens'), lensSel),
-    h('div', { class: 'chy-f' },
-      h('label', {}, 'As-Of Date'),
-      h('div', { style: { display: 'inline-flex', gap: '4px', alignItems: 'center' } }, dateInp, hubTodayBtn)),
-    h('button', {
-      class: 'chy-launch-btn',
-      title: 'Open the dedicated visual Charybdis Blending & Optimization Studio window',
-      onclick: () => popoutCharybdis(),
-    }, '↗ Launch Charybdis Blending App'));
+    h('button', { class: 'btn primary', onclick: () => popoutCharybdis() },
+      peerOpen ? 'Return to Studio ↗' : 'Open Blending Studio ↗'));
 
-  // 2. 4-Card Graphic KPI Strip
-  const activeBlends = blendsList.filter((b) => b.status !== 'archived');
-  const potN = activeBlends.filter((b) => b.status === 'potential').length;
-  const schedN = activeBlends.filter((b) => b.status === 'scheduled').length;
-  const tmplN = activeBlends.filter((b) => b.status === 'template').length;
-  const execN = activeBlends.filter((b) => b.status === 'executed').length;
-  const driftN = activeBlends.filter((b) => b.has_drift).length;
+  const activeBlends = blendsList.filter(b => b.status !== 'archived');
 
   const totPump = tanks.reduce((s, t) => s + Math.max(0, t.pumpable_bbl || 0), 0);
   const totAboveCirc = tanks.reduce((s, t) => s + Math.max(0, t.above_min_circ_bbl ?? Math.max(0, (t.projected_bbl || 0) - (t.min_circ || 0))), 0);
@@ -1450,19 +1440,14 @@ function renderScyllaHub() {
   const coaTanks = tanks.filter((t) => !!t.coa);
   const staleTanks = coaTanks.filter((t) => (t.coa?.freshness?.total_bbl ?? 0) > 0).length;
 
-  const evalBlendVerdicts = activeBlends.map((b) => blendVerdict(b, lensObj));
-  const bOk = evalBlendVerdicts.filter((v) => v === 'ok').length;
-  const bWarn = evalBlendVerdicts.filter((v) => v === 'warn' || v === 'slider').length;
-  const bFail = evalBlendVerdicts.filter((v) => v === 'fail').length;
-  const tanksDirectOk = coaTanks.filter((t) => evaluateAgainstEnvelope({
-    sulfur: t.coa.sulfur,
-    visc50: t.coa.visc50,
-    api: t.coa.api,
-    density: t.coa.dens15,
-    flash_f: t.coa.flash_f,
-    pour_f: t.coa.pour_f,
-    alsi: t.coa.alsi,
-  }, env) !== 'fail').length;
+  const screen = activeBlends.map(b => blendVerdict(b, lensObj));
+  const counts = [
+    ['within limits', 'ok'], ['near limit', 'warn'], ['slider', 'slider'],
+    ['off spec', 'fail'], ['unverified', 'unverified'], ['pending', 'pending'],
+  ].map(([label, key]) => {
+    const n = screen.filter(status => status === key).length;
+    return n ? h('span', { class: `chy-verdict ${key}` }, `${n} ${label}`) : null;
+  });
 
   const bcBlends = blendsList.filter((b) => b.backcast?.deltas?.length);
   const meanAbsDelta = (key, dp) => {
@@ -1476,213 +1461,128 @@ function renderScyllaHub() {
   const avgV = meanAbsDelta('visc50', 1);
   const avgApi = meanAbsDelta('api', 2);
 
-  const kpiStrip = h('div', { class: 'chy-scylla-kpis' },
-    h('div', { class: 'chy-hkpi' },
-      h('div', { class: 'chy-hkpi-top' },
-        h('span', {}, 'Active & Saved Blends'),
-        driftN ? h('span', { class: 'pill warn' }, `⚠ ${driftN} COA drift`) : h('span', { class: 'pill' }, `${activeBlends.length} tracked`)),
-      h('div', { class: 'chy-hkpi-val' }, `${potN + schedN} Active · ${tmplN} % Tmpl`),
-      renderMiniSegBar([
-        { label: `Potential: ${potN}`, value: potN, color: '#2563eb' },
-        { label: `Scheduled: ${schedN}`, value: schedN, color: '#0d9488' },
-        { label: `Templates: ${tmplN}`, value: tmplN, color: '#7c3aed' },
-        { label: `Executed: ${execN}`, value: execN, color: '#16a34a' },
-      ]),
-      h('div', { class: 'chy-hkpi-sub' }, `${potN} potential · ${schedN} scheduled · ${execN} executed`)),
+  const openTank = tk => popoutCharybdis({
+    handoffDetail: { kind: 'tank', tankId: tk.id, onDate: hubState.snapshotDate },
+  });
+  const inventory = h('section', { class: 'panel chy-pool' },
+    h('h3', {}, 'Shore tanks',
+      h('span', { class: 'chy-pool-total' }, `${fmtNum(totPump)} bbl drainable`)),
+    h('div', { class: 'chy-scroll' },
+      h('table', { class: 'chy-inventory', 'aria-label': 'Shore tank availability and latest COA' },
+        h('thead', {}, h('tr', {}, [
+          ['Tank', 'Grade'], ['Fill', 'Book'], ['Drainable', 'bbl'], ['Ullage', 'bbl'],
+          ['Sulfur', 'wt%'], ['Visc 50°C', 'cSt'], ['API', '°API'], ['Flash', '°F'],
+          ['Al + Si', 'ppm'], ['COA', 'Sample'], ['',''],
+        ].map(([key, unit]) => h('th', { scope: 'col' }, key, h('small', {}, unit))))),
+        h('tbody', {}, tanks.map(t => renderTankRow(t, openTank))))),
+    h('div', { class: 'chy-pool-notes' },
+      h('span', {}, `Above min circ ${fmtNum(totAboveCirc)} bbl`),
+      h('span', {}, `Strip zone ${fmtNum(totStripZone)} bbl`),
+      h('span', {}, `Heel ${fmtNum(totCritHeel)} bbl`),
+      h('span', {}, `Ullage ${fmtNum(totUllage)} bbl`),
+      h('span', {}, `${coaTanks.length}/${tanks.length} COAs`),
+      staleTanks ? h('strong', { class: 'chy-caution' }, `${staleTanks} with receipts since sampling`) : null));
 
-    h('div', { class: 'chy-hkpi' },
-      h('div', { class: 'chy-hkpi-top' },
-        h('span', {}, `Shore Tank Pool (${fmtDate(hubState.snapshotDate)})`),
-        staleTanks
-          ? h('span', { class: 'pill warn', title: `${staleTanks} tank(s) had inbound volume after their last lab COA` }, `${coaTanks.length}/${tanks.length} COAs · ${staleTanks} post-COA`)
-          : h('span', { class: 'pill ok' }, `${coaTanks.length}/${tanks.length} COAs`)),
-      h('div', { class: 'chy-hkpi-val', title: `Full drainable oil down to 1–3 kb critical heel (${fmtNum(totAboveCirc / 1000, 1)} kb above min circ + ${fmtNum(totStripZone / 1000, 1)} kb strip zone)` },
-        `${fmtNum(totPump / 1000, 1)} kb drainable`),
-      renderMiniSegBar([
-        { label: `Above Min Circ: ${fmtNum(totAboveCirc)} bbl`, value: totAboveCirc, color: '#0284c7' },
-        { label: `Strip Zone (below Min Circ to Crit Heel): ${fmtNum(totStripZone)} bbl`, value: totStripZone, color: '#38bdf8' },
-        { label: `Critical Heel (unpumpable 1–3 kb): ${fmtNum(totCritHeel)} bbl`, value: totCritHeel, color: '#ea580c' },
-        { label: `Ullage: ${fmtNum(totUllage)} bbl`, value: totUllage, color: '#cbd5e1' },
-      ]),
-      h('div', { class: 'chy-hkpi-sub' },
-        `Crit heel ${fmtNum(totCritHeel / 1000, 1)} kb · ${fmtNum(totUllage / 1000, 1)} kb ullage · ${coaTanks.length} last lab COA${coaTanks.length === 1 ? '' : 's'}`)),
+  const chartPlot = renderQualityMapSvg({ tanks, blends: blendsList, profile: lensObj,
+    onSelectTank: openTank,
+    onSelectBlend: b => popoutCharybdis({ handoffDraft: savedBlendToDraft(b) }),
+  });
+  const chart = h('section', { class: 'panel chy-screen' },
+    h('h3', {}, 'Quality screen', h('label', {}, 'Profile ', lensSel)),
+    h('div', { class: 'chy-qmap-wrap' },
+      chartPlot,
+      chartPlot.classList.contains('chy-qmap-svg') && h('div', { class: 'chy-qmap-legend' },
+        h('span', {}, '● Tank size = drainable bbl'), h('span', {}, '◆ Saved blend'),
+        h('span', {}, 'Shaded area = target range')),
+      h('div', { class: 'chy-screen-limits' }, summarizeEnvelopeLimits(env)),
+      screen.length ? h('div', { class: 'chy-screen-counts' }, 'Against this profile:', counts) : null));
 
-    h('div', { class: 'chy-hkpi' },
-      h('div', { class: 'chy-hkpi-top' },
-        h('span', {}, `Spec Lens · ${lensObj?.short_name || ''}`),
-        h('span', { class: 'pill' }, lensObj?.symbols || 'Custom')),
-      h('div', { class: 'chy-hkpi-val' },
-        activeBlends.length
-          ? `${bOk + bWarn}/${activeBlends.length} Blends Pass`
-          : `${tanksDirectOk}/${coaTanks.length} Tank Screens Without Breach`),
-      renderMiniSegBar([
-        { label: `Inside shown bounds: ${bOk}`, value: bOk || (activeBlends.length ? 0 : tanksDirectOk), color: '#16a34a' },
-        { label: `Guard Band: ${bWarn}`, value: bWarn, color: '#d97706' },
-        { label: 'Unverified / pending', value: evalBlendVerdicts.filter((v) => v === 'unverified' || v === 'pending').length, color: '#64748b' },
-        { label: `Off-Spec: ${bFail}`, value: bFail || (activeBlends.length ? 0 : Math.max(0, coaTanks.length - tanksDirectOk)), color: '#dc2626' },
-      ]),
-      h('div', { class: 'chy-hkpi-sub', title: summarizeEnvelopeLimits(env) }, summarizeEnvelopeLimits(env),
-        !activeBlends.length && Object.keys(sedimentTargets({}, lensObj)).length ? ' · sediment excluded from tank screen' : '')),
-
-    h('div', { class: 'chy-hkpi' },
-      h('div', { class: 'chy-hkpi-top' },
-        h('span', {}, 'Post-Blend Lab Backcast'),
-        bcBlends.length ? h('span', { class: 'pill' }, `${bcBlends.length} linked labs`) : h('span', { class: 'pill' }, 'Model QA')),
-      h('div', { class: 'chy-hkpi-val' },
-        bcBlends.length ? `${bcBlends.length} Lab Backcast${bcBlends.length === 1 ? '' : 's'}` : '0 Linked Labs'),
-      renderMiniSegBar([
-        { label: `Lab Backcasted: ${bcBlends.length}`, value: bcBlends.length, color: '#16a34a' },
-        { label: `Scheduled/Executed awaiting lab: ${Math.max(0, schedN + execN - bcBlends.length)}`, value: Math.max(0, schedN + execN - bcBlends.length), color: '#f59e0b' },
-        { label: `Potential: ${potN}`, value: potN, color: '#cbd5e1' },
-      ]),
-      h('div', { class: 'chy-hkpi-sub' },
-        bcBlends.length
-          ? `Avg |Δ|: S ${avgS ?? '—'}% · Visc ${avgV ?? '—'} cSt · API ${avgApi ?? '—'}°`
-          : 'Link post-blend shore tank COAs on cards below')));
-
-  // 3. 2-Column Visual Row: Shore Tank Pool Silos + SVG Spec Envelope Map
-  const visualRow = h('div', { class: 'chy-scylla-visual-grid' },
-    h('div', { class: 'panel' },
-      h('h3', {},
-        `Shore Tank Blend Pool (${tanks.length})`,
-        h('span', { class: 'small muted' }, `${fmtDate(hubState.snapshotDate, true)} · click Blend ↗ to open in Studio`)),
-      h('div', { class: 'chy-silo-grid' },
-        tanks.map((t) => renderTankSiloCard(t, {
-          onBlendTank: (tk) => popoutCharybdis({ handoffDetail: { kind: 'tank', tankId: tk.id, onDate: hubState.snapshotDate } }),
-        })))),
-    h('div', { class: 'panel' },
-      h('h3', {},
-        'Sulfur vs. Viscosity Spec Envelope',
-        h('span', { class: 'pill', style: { marginLeft: 'auto' } }, lensObj?.short_name || '')),
-      h('div', { class: 'chy-qmap-wrap' },
-        renderQualityMapSvg({
-          tanks,
-          blends: blendsList,
-          profile: lensObj,
-          onSelectTank: (tk) => popoutCharybdis({ handoffDetail: { kind: 'tank', tankId: tk.id, onDate: hubState.snapshotDate } }),
-          onSelectBlend: (b) => popoutCharybdis({ handoffDraft: savedBlendToDraft(b) }),
-        }),
-        h('div', { class: 'chy-qmap-legend' },
-          h('span', {}, '● Shore Tanks (radius = pumpable bbl)'),
-          h('span', {}, '◆ Saved Blends (green pass · amber guard · red off-spec · grey pending)'),
-          h('span', {}, 'Click any marker to launch in Charybdis ↗')))));
-
-  // 4. Tracked Blends & Spec Cards Board
-  const cardsBoard = renderBlendCardsBoard({ inStudio: false, lensEnv: env });
-
-  setChildren(els.hubWrap, header, kpiStrip, visualRow, cardsBoard);
+  const labSummary = bcBlends.length ? h('div', { class: 'chy-lab-summary' },
+    h('strong', {}, `Mean absolute error · ${bcBlends.length} lab backcasts`),
+    `Sulfur ${avgS ?? '—'} wt% · Viscosity ${avgV ?? '—'} cSt · API ${avgApi ?? '—'}°`) : null;
+  setChildren(els.hubWrap, header, h('div', { class: 'chy-scylla-visual-grid' }, inventory, chart),
+    renderBlendCardsBoard({ profile: lensObj }), labSummary);
 }
 
 // ================================================================
 // SHARED VISUAL BLEND CARDS BOARD (Used in Scylla Hub & Studio Library)
 // ================================================================
 
-function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
-  const q = libFilter.q.trim().toLowerCase();
-  const filterTabs = inStudio
-    ? [['', 'All'], ['potential', 'Potential'], ['scheduled', 'Scheduled'], ['template', 'Templates (%)'], ['executed', 'Executed'], ['archived', 'Archived']]
-    : [['', 'All'], ['potential', 'Potential'], ['scheduled', 'Scheduled'], ['template', 'Templates (%)'], ['executed', 'Executed']];
-
-  const filtered = blendsList.filter((b) => {
-    if (!inStudio && !libFilter.status && b.status === 'archived') return false;
-    if (libFilter.status && b.status !== libFilter.status) return false;
-    if (q) {
-      const hay = `${b.blend_code} ${b.name} ${b.target_grade || ''} ${b.receiving_tank_id || ''} ${b.move_code || ''} ${(b.components || []).map((c) => c.label).join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  const rerenderBoard = () => (inStudio ? renderStudioLibrary() : renderScyllaHub());
+function renderBlendCardsBoard({ inStudio = false, profile = null } = {}) {
+  const available = blendsList.filter(b => inStudio || b.status !== 'archived');
+  const filterTabs = [['', 'All'], ['potential', 'Potential'], ['scheduled', 'Scheduled'],
+    ['template', 'Templates'], ['executed', 'Executed']];
+  if (inStudio) filterTabs.push(['archived', 'Archived']);
+  const rerenderBoard = () => inStudio ? renderStudioLibrary() : renderScyllaHub();
+  const availableIds = new Set(available.map(b => b.id));
+  for (const id of libFilter.selected) if (!availableIds.has(id)) libFilter.selected.delete(id);
   const selCount = libFilter.selected.size;
-
+  const verdictLabel = { ok: 'Within limits', warn: 'Near limit', slider: 'Slider', fail: 'Off target',
+    pending: 'Pending', unverified: 'Unverified' };
+  const count = h('span', { class: 'small muted', 'aria-live': 'polite' });
+  const results = h('div', { class: 'chy-track-list' });
+  const search = h('input', { type: 'search', 'aria-label': 'Search saved blends',
+    placeholder: 'Blend, tank or movement', value: libFilter.q,
+    oninput: e => { libFilter.q = e.target.value; renderResults(); },
+  });
   const toolbar = h('div', { class: 'chy-lib-toolbar', style: { borderBottom: '1px solid var(--line-soft)' } },
+    h('strong', {}, 'Saved blends'),
     h('div', { class: 'group seg' },
       filterTabs.map(([st, lbl]) => h('button', {
         class: `toggle-pill ${libFilter.status === st ? 'on' : ''}`,
         onclick: () => { libFilter.status = st; rerenderBoard(); },
-      }, lbl))),
-    h('input', {
-      type: 'search',
-      placeholder: 'Search blends, tanks, move codes…',
-      value: libFilter.q,
-      oninput: (e) => { libFilter.q = e.target.value; rerenderBoard(); },
-    }),
+      }, `${lbl} ${st ? available.filter(b => b.status === st).length : available.length}`))),
+    search,
     h('button', {
       class: `btn ${selCount >= 2 ? 'primary' : ''}`,
       disabled: selCount < 2,
       title: 'Tick 2 to 4 blend cards below to compare recipes, specs & economics side-by-side',
       onclick: () => openCompareModal([...libFilter.selected], blendsList),
     }, selCount >= 2 ? `Compare Selected (${Math.min(4, selCount)})` : 'Compare Selected (2–4)'),
-    h('div', { class: 'spacer' }),
-    h('span', { class: 'small muted' }, `${filtered.length} blend${filtered.length === 1 ? '' : 's'}`));
+    selCount ? h('button', { class: 'linkbtn small', onclick: () => {
+      libFilter.selected.clear(); rerenderBoard();
+    } }, 'Clear selection') : null,
+    count);
 
-  const cards = filtered.map((b) => {
+  function renderResults() {
+    const q = libFilter.q.trim().toLowerCase();
+    const filtered = available.filter(b => {
+      if (libFilter.status && b.status !== libFilter.status) return false;
+      return !q || [b.blend_code, b.name, b.target_grade, b.receiving_tank_id, b.move_code,
+        ...(b.components || []).flatMap(c => [c.label, c.tank_id])].join(' ').toLowerCase().includes(q);
+    });
+
+    count.textContent = `${filtered.length} result${filtered.length === 1 ? '' : 's'}`;
+    setChildren(results, filtered.length ? filtered.map(renderRow)
+      : h('div', { class: 'empty' }, available.length ? 'No matches. ' : 'No saved blends yet. ',
+          available.length ? h('button', { class: 'linkbtn', onclick: () => {
+            libFilter.status = ''; libFilter.q = ''; rerenderBoard();
+          } }, 'Clear filters') : 'Use Save Potential in Blending Studio to keep a recipe here.'));
+  }
+
+  function renderRow(b) {
     const st = blendVerdict(b);
     const checked = libFilter.selected.has(b.id);
     const econ = b.economics;
 
-    return h('div', { class: `chy-track-card status-${['ok', 'warn', 'fail'].includes(st) ? st : 'pending'}` },
-      h('div', { class: 'chy-track-head' },
-        h('input', {
-          type: 'checkbox',
-          checked,
-          title: 'Select to compare side-by-side (2–4 blends)',
-          onchange: (e) => {
-            if (e.target.checked) {
-              if (libFilter.selected.size >= 4) {
-                e.target.checked = false;
-                toast('Select up to 4 blends at a time to compare', { kind: 'warn' });
-                return;
-              }
-              libFilter.selected.add(b.id);
-            } else {
-              libFilter.selected.delete(b.id);
-            }
-            rerenderBoard();
-          },
-        }),
-        h('button', {
-          class: `chy-pin-btn ${b.pinned ? 'pinned' : ''}`,
-          title: b.pinned ? 'Unpin blend' : 'Pin blend to top',
-          onclick: async () => {
-            await put(`/blends/${b.id}`, { pinned: !b.pinned });
-            await loadBlendsLibrary();
-          },
-        }, '★'),
-        h('span', { class: 'chy-code-pill' }, b.blend_code),
-        h('span', { class: 'chy-track-name' }, b.name),
-        h('span', { class: 'pill' }, b.status === 'template' ? '% template' : b.status),
-        b.target_grade ? h('span', { class: `grade-tag grade-${b.target_grade}` }, b.target_grade) : null,
-        h('span', { class: `platts-st ${st}` },
-          b.spec_profile === 'CUSTOM'
-            ? ({ ok: 'ON TARGET', warn: 'NEAR CAP', slider: 'SLIDER', fail: 'OFF TARGET', pending: 'PENDING', unverified: 'UNVERIFIED' }[st] || st)
-            : ({ ok: 'PASS', warn: 'GUARD', slider: 'SLIDER', fail: 'OFF-SPEC', pending: 'PENDING', unverified: 'UNVERIFIED' }[st] || st)),
-        h('span', { class: 'small muted' },
-          `${b.spec_profile === 'CUSTOM' ? summarizeCustomTargets(b) : (b.profile?.short_name || b.spec_profile)} · ${b.status === 'template' ? '100% Basis' : `${fmtNum(b.total_bbl)} bbl`}${b.receiving_tank_id ? ` → Tank ${b.receiving_tank_id}` : ''} · ${fmtDate(b.target_date, true)}${econ?.avg_cost_per_bbl != null ? ` · $${econ.avg_cost_per_bbl.toFixed(2)}/bbl` : ''}`),
-        b.move_code
-          ? h('button', {
-              class: 'linkbtn small',
-              onclick: () => openAllocation(b.movement_id),
-            }, `${b.move_code} →`)
-          : null,
-        h('div', { class: 'spacer' }),
-        h('div', { style: { display: 'inline-flex', gap: '5px', flexWrap: 'wrap' } },
-          h('button', {
-            class: 'btn xs primary',
-            onclick: async () => {
-              if (inStudio) {
-                draft = savedBlendToDraft(b);
-                await fetchContext(draft.target_date, draft.movement_id).catch(() => {});
-                fixStreamPairIndices();
-                subMode = 'workbench';
-                renderStudioAll();
-                runEvaluate();
-              } else {
-                popoutCharybdis({ handoffDraft: savedBlendToDraft(b) });
-              }
-            },
-          }, inStudio ? 'Open in Studio' : 'Open in Charybdis ↗'),
+    const details = h('div', { class: 'chy-track-details', id: `chy-recipe-${b.id}` });
+    const toggle = h('button', { class: 'btn xs', 'aria-controls': details.id,
+      onclick: () => {
+        if (libFilter.expanded.has(b.id)) libFilter.expanded.delete(b.id);
+        else libFilter.expanded.add(b.id);
+        showDetails();
+      },
+    });
+    function showDetails() {
+      const open = libFilter.expanded.has(b.id);
+      toggle.textContent = open ? 'Hide details' : 'Recipe & actions';
+      toggle.setAttribute('aria-expanded', String(open));
+      details.hidden = !open;
+      if (!open || details.childElementCount) return;
+      setChildren(details,
+        renderRecipeStack(b.components, b.total_bbl, { isTemplate: b.status === 'template' }),
+        renderKeyBulletStrip(b),
+        h('div', { class: 'chy-track-actions' },
           h('button', {
             class: 'btn xs',
             title: 'Start a brand-new blend using this saved blend as an input stream',
@@ -1739,16 +1639,84 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
                 await loadBlendsLibrary();
               }
             },
-          }, 'Delete'))),
+          }, 'Delete')));
 
-      renderRecipeStack(b.components, b.total_bbl, { isTemplate: b.status === 'template' }),
-      renderKeyBulletStrip(b, lensEnv),
+    }
+    showDetails();
+    const screened = profile && blendVerdict(b, profile);
+    const hl = b.headline || {};
+    return h('article', { class: 'chy-track-card', dataset: { source: `blend-${b.id}` } },
+      h('div', { class: 'chy-track-head' },
+        h('input', {
+          type: 'checkbox',
+          checked,
+          'aria-label': `Compare ${b.name}`,
+          title: 'Select to compare side-by-side (2–4 blends)',
+          onchange: (e) => {
+            if (e.target.checked) {
+              if (libFilter.selected.size >= 4) {
+                e.target.checked = false;
+                toast('Select up to 4 blends at a time to compare', { kind: 'warn' });
+                return;
+              }
+              libFilter.selected.add(b.id);
+            } else {
+              libFilter.selected.delete(b.id);
+            }
+            rerenderBoard();
+          },
+        }),
+        h('button', {
+          class: `chy-pin-btn ${b.pinned ? 'pinned' : ''}`,
+          title: b.pinned ? 'Unpin blend' : 'Pin blend to top',
+          onclick: async () => {
+            await put(`/blends/${b.id}`, { pinned: !b.pinned });
+            await loadBlendsLibrary();
+          },
+        }, '★'),
+        h('span', { class: 'chy-code-pill' }, b.blend_code),
+        h('span', { class: 'chy-track-name' }, b.name),
+        h('span', { class: 'chy-track-date' }, `${b.target_grade ? b.target_grade + ' · ' : ''}${b.status}`,
+          h('small', {}, fmtDate(b.target_date, true))),
+        h('span', { class: 'chy-track-volume' }, b.status === 'template' ? '100% basis' : `${fmtNum(b.total_bbl)} bbl`,
+          h('small', {}, [b.receiving_tank_id ? `Tank ${b.receiving_tank_id}` : '',
+            econ?.avg_cost_per_bbl != null ? `$${econ.avg_cost_per_bbl.toFixed(2)}/bbl` : ''].filter(Boolean).join(' · '))),
+        h('span', { class: 'chy-track-spec' },
+          hl.sulfur == null ? 'S —' : `S ${hl.sulfur.toFixed(3)}%`,
+          h('small', { title: viscosityMethodLabel(b.model_config?.visc_basis) },
+            hl.visc50 == null ? 'V50 —' : `V50 ${fmtNum(hl.visc50, 1)} cSt`)),
+        h('span', { class: 'chy-track-target' },
+          'Recipe: ', h('strong', { class: `chy-verdict ${st}` }, verdictLabel[st] || st),
+          h('small', {}, b.spec_profile === 'CUSTOM' ? summarizeCustomTargets(b) : (b.profile?.short_name || b.spec_profile))),
+        screened ? h('span', { class: 'chy-track-profile' },
+          'Screen: ', h('strong', { class: `chy-verdict ${screened}` }, verdictLabel[screened] || screened),
+          h('small', {}, profile.short_name)) : null,
+        b.move_code ? h('button', {
+          class: 'linkbtn small',
+          onclick: () => openAllocation(b.movement_id),
+        }, `${b.move_code} →`) : null,
+        toggle,
+          h('button', {
+            class: 'btn xs primary',
+            onclick: async () => {
+              if (inStudio) {
+                draft = savedBlendToDraft(b);
+                await fetchContext(draft.target_date, draft.movement_id).catch(() => {});
+                fixStreamPairIndices();
+                subMode = 'workbench';
+                renderStudioAll();
+                runEvaluate();
+              } else {
+                popoutCharybdis({ handoffDraft: savedBlendToDraft(b) });
+              }
+            },
+          }, 'Open in Studio')),
       savedSedimentSummary(b).map((text) => h('div', { class: 'small muted' }, text)),
 
       b.has_drift
         ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
             h('span', { class: 'chy-drift-pill', title: b.drift_items.map((d) => d.reason).join('\n') },
-              `⚠ Source Drift: ${b.drift_items[0].reason}`),
+              `Source changed: ${b.drift_items[0].reason}`),
             h('button', {
               class: 'btn xs',
               onclick: async () => {
@@ -1768,18 +1736,12 @@ function renderBlendCardsBoard({ inStudio = false, lensEnv = null } = {}) {
                 ? h('span', { class: 'chy-bc-chip' },
                     `${d.label.split(' ')[0]} ${d.actual} (${d.delta >= 0 ? '+' : ''}${d.delta})`)
                 : null))
-        : null);
-  });
+        : null,
+      details);
+  }
 
-  return h('div', { class: 'panel' },
-    !inStudio ? h('h3', {}, 'Tracked Blends & Spec Cards') : null,
-    toolbar,
-    cards.length
-      ? h('div', { class: 'chy-track-list' }, cards)
-      : h('div', { class: 'empty' },
-          inStudio
-            ? 'No blends match your filter — build a recipe in ⚗ Blending Studio and click "Save Potential".'
-            : 'No tracked blends match your filter — click "↗ Launch Charybdis Blending App" above to design a blend.'));
+  renderResults();
+  return h('section', { class: 'panel chy-library' }, toolbar, results);
 }
 
 // ================================================================
@@ -3284,7 +3246,7 @@ async function undoLastOptimize() {
 
 async function runOptimize() {
   if (!draft.components.length && !optUi.allowCandidateTanks) {
-    toast('Add streams or enable "Shop Candidate Shore Tanks" in ⚙ Rules first', { kind: 'warn' });
+    toast('Add streams or enable "Shop Candidate Shore Tanks" in Rules first', { kind: 'warn' });
     return;
   }
   const limits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
@@ -4023,7 +3985,7 @@ function renderOptimizerBlock() {
 
   return h('div', { class: 'chy-opt-box' },
     h('div', { class: 'chy-opt-row' },
-      h('span', { class: 'chy-opt-lbl' }, '⚡ Optimizer'),
+      h('span', { class: 'chy-opt-lbl' }, 'Optimizer'),
       h('label', { class: 'chy-inline-pair' }, 'Goal',
         h('select', {
           class: 'chy-opt-sel',
@@ -4052,7 +4014,7 @@ function renderOptimizerBlock() {
         }, options(volChoices, optUi.volumeMode))),
       h('div', {
         class: 'chy-inline-pair chy-buf-ctrl',
-        title: 'Operational transfer & lab tolerance buffer inside hard spec limits (default 4% — e.g. aims for ≤ 0.480% on 0.50% S, ≤ 365 cSt on 380 cSt, ≥ 11.65 °API on 11.2 °API). Set 0% for zero buffer, or override individual specs in ⚙ Rules.',
+        title: 'Operational transfer & lab tolerance buffer inside hard spec limits (default 4% — e.g. aims for ≤ 0.480% on 0.50% S, ≤ 365 cSt on 380 cSt, ≥ 11.65 °API on 11.2 °API). Set 0% for zero buffer, or override individual specs in Rules.',
       },
         'Buffer',
         h('div', { class: 'chy-unit-seg' },
@@ -4110,13 +4072,13 @@ function renderOptimizerBlock() {
         type: 'button',
         class: `btn sm ${optUi.rulesOpen || rulesCnt > 0 ? 'chy-rules-active' : ''}`,
         onclick: () => { optUi.rulesOpen = !optUi.rulesOpen; renderStudioStreams(); },
-      }, `⚙ Rules${rulesCnt > 0 ? ` (${rulesCnt})` : ''}`),
+      }, `Rules${rulesCnt > 0 ? ` (${rulesCnt})` : ''}`),
       h('button', {
         type: 'button',
         class: 'btn sm primary chy-opt-go-btn',
         disabled: optUi.busy,
         onclick: runOptimize,
-      }, optUi.busy ? 'Solving…' : '⚡ Optimize'),
+      }, optUi.busy ? 'Solving…' : 'Optimize'),
       optUi.undoStack.length && !lr
         ? h('button', {
             type: 'button',
@@ -4545,8 +4507,7 @@ function renderStudioAll() {
 }
 
 function renderStudioLibrary() {
-  const lensObj = (ctx?.profiles || []).find((p) => p.code === draft.spec_profile) || ctx?.profiles?.[0];
-  setChildren(els.libWrap, renderBlendCardsBoard({ inStudio: true, lensEnv: lensObj?.envelope }));
+  setChildren(els.libWrap, renderBlendCardsBoard({ inStudio: true }));
 }
 
 function renderStudioTopBar() {
@@ -4558,17 +4519,18 @@ function renderStudioTopBar() {
       h('button', {
         class: `coa-seg-btn ${subMode === 'workbench' ? 'active' : ''}`,
         onclick: () => { subMode = 'workbench'; renderStudioAll(); },
-      }, '⚗ Blending Studio'),
+      }, 'Blending Studio'),
       h('button', {
         class: `coa-seg-btn ${subMode === 'staged' ? 'active' : ''}`,
         title: 'Multi-stage pooling & joint optimization (Incoming Supplies → Intermediate Tanks → Final Parcel)',
         onclick: () => { subMode = 'staged'; renderStudioAll(); },
-      }, '🔀 Staged Plan'),
+      }, 'Staged Plan'),
       h('button', {
         class: `coa-seg-btn ${subMode === 'library' ? 'active' : ''}`,
         onclick: () => { subMode = 'library'; loadBlendsLibrary().then(() => renderStudioAll()); },
-      }, '📚 Saved Blends & Templates', savedCount ? h('span', { class: 'seg-count' }, String(savedCount)) : null)),
+      }, 'Saved Blends & Templates', savedCount ? h('span', { class: 'seg-count' }, String(savedCount)) : null)),
 
+    subMode === 'workbench' ? [
     h('div', { class: 'chy-active-tag' },
       draft.blend_code
         ? h('span', { class: 'chy-code-pill' }, draft.blend_code)
@@ -4634,10 +4596,7 @@ function renderStudioTopBar() {
         onViewMove: openAllocation,
       }),
     }, 'Push to Scylla Schedule…'),
-    h('span', {
-      class: 'pill ok',
-      title: 'Synced live with Scylla via BroadcastChannel & SQLite WAL',
-    }, '● Live Sync Active'));
+    ] : null);
 }
 
 const CORE_TARGET_SPEC_FIELDS = [
@@ -4654,6 +4613,8 @@ const CORE_TARGET_SPEC_FIELDS = [
 function setTargetSpecBound(key, bound, rawStr, tempScale = null) {
   if (!draft.custom_limits) draft.custom_limits = {};
   draft.spec_profile = 'CUSTOM';
+  const standard = els.configPanel.querySelector('[aria-label="Specification standard"]');
+  if (standard) standard.value = 'CUSTOM';
   const cur = { ...(draft.custom_limits[key] || {}) };
   if (tempScale) cur.scale = tempScale;
   const n = parseNumber(rawStr);
@@ -4688,7 +4649,7 @@ function renderStudioSetup() {
           : draft.target_total_bbl);
   }
 
-  // 1. Target Volume Hero Row (with BBL / KB / MT toggle)
+  // Target volume and allocation
   const fillVol = recvTk
     ? Math.round(draft.include_heel && draft.blend_mode === 'in_tank'
         ? (recvTk.net_safe_fill || recvTk.gross_safe_fill)
@@ -4706,6 +4667,7 @@ function renderStudioSetup() {
   const targetVolInp = h('input', {
     type: 'text',
     class: 'num chy-target-vol-inp',
+    'aria-label': 'Target volume',
     value: draft._target_qty ?? (draft.target_total_bbl ?? ''),
     placeholder: targetUnit === 'MT' ? 'e.g. 7,000' : (targetUnit === 'KB' ? 'e.g. 45' : 'e.g. 45,000'),
     oninput: (e) => {
@@ -4730,6 +4692,7 @@ function renderStudioSetup() {
 
   const targetUnitSel = h('select', {
     class: 'chy-target-unit-sel',
+    'aria-label': 'Target volume unit',
     title: 'Set Target Volume in Barrels (bbl), Thousand Barrels (kb), or Metric Tons (mt, dynamically converted at blended API)',
     onchange: (e) => {
       const nextU = e.target.value;
@@ -4767,30 +4730,24 @@ function renderStudioSetup() {
   const allocInfo = formatAllocSummary(totBbl);
   const canScale = draft.target_total_bbl && totBbl > 0 && Math.abs(draft.target_total_bbl - totBbl) > 25;
 
-  const targetHeroRow = h('div', { class: 'chy-target-hero', style: { marginBottom: '0' } },
+  const targetRow = h('div', { class: 'chy-target-row' },
     h('div', { class: 'chy-target-vol-box' },
-      h('label', {}, '1. Target Volume'),
+      h('label', {}, 'Target volume'),
       targetVolInp,
       targetUnitSel),
     targetUnit === 'MT' && draft.target_total_bbl
       ? h('span', { class: 'chy-mt-equiv', dataset: { role: 'mt-equiv' } },
           `≈ ${fmtNum(draft.target_total_bbl)} bbl @ ${liveApi.toFixed(1)}°`)
       : null,
-    h('div', { class: 'chy-prop-pills' },
-      volPresets.map(([v, lbl, u]) =>
-        h('button', {
-          type: 'button',
-          class: `chy-prop-pill ${draft._target_unit === u && Number(draft._target_qty) === v ? 'active' : ''}`,
-          onclick: () => applyTargetPreset(v, u),
-        }, lbl)),
-      fillVol != null
-        ? h('button', {
-            type: 'button',
-            class: `chy-prop-pill ${draft.target_total_bbl === fillVol ? 'active' : ''}`,
-            title: `Fill Receiving Tank ${recvTk.id} to safe fill (${fmtNum(fillVol)} bbl)`,
-            onclick: () => applyTargetPreset(fillVol, 'BBL'),
-          }, `Fill ${recvTk.id} (${Math.round(fillVol / 1000)}k)`)
-        : null),
+    h('select', { 'aria-label': 'Quick volume', onchange: e => {
+      if (e.target.value === '') return;
+      const [qty, , unit] = volPresets[Number(e.target.value)];
+      applyTargetPreset(qty, unit);
+    } }, options(volPresets.map(([, label], i) => [i, label]), '', { blank: true, blankLabel: 'Quick volume…' })),
+    fillVol != null ? h('button', { class: 'btn xs',
+      title: `Fill receiving tank to safe fill (${fmtNum(fillVol)} bbl)`,
+      onclick: () => applyTargetPreset(fillVol, 'BBL'),
+    }, `Fill ${recvTk.id}`) : null,
     h('span', {
       class: `chy-alloc-badge ${allocInfo.cls}`,
       dataset: { role: 'alloc-badge' },
@@ -4801,7 +4758,7 @@ function renderStudioSetup() {
       dataset: { role: 'scale-btn' },
       title: 'Scale unlocked non-heel stream volumes proportionally to match Target Volume',
       onclick: () => scaleStreamsToTarget(),
-    }, '⇄ Scale to Target'),
+    }, 'Scale to target'),
     h('div', { class: 'spacer' }),
     h('div', { class: 'chy-f' },
       h('label', {}, 'Blend Date'),
@@ -4841,19 +4798,20 @@ function renderStudioSetup() {
             }, 'Today')
           : null)));
 
-  // Compact Segmented Mode Selector + Metadata Row (reclaims ~56px vertical height)
+  // Blend setup
   const modes = [
-    ['in_tank', '🛢', 'In-Tank', 'Shore tanks + heel into receiving tank'],
-    ['inline_out', '🚢', 'Inline Out', 'Multi-tank manifold onto cargo / parcel'],
-    ['floating', '⚓', 'Floating', 'Parcel-to-parcel or floating blend'],
-    ['what_if', '🧪', 'What-If', 'Unconstrained recipe & COA lab study'],
+    ['in_tank', 'In-Tank', 'Shore tanks + heel into receiving tank'],
+    ['inline_out', 'Inline Out', 'Multi-tank manifold onto cargo / parcel'],
+    ['floating', 'Floating', 'Parcel-to-parcel or floating blend'],
+    ['what_if', 'What-If', 'Unconstrained recipe & COA lab study'],
   ];
   const modeSeg = h('div', { class: 'chy-f' },
     h('label', {}, 'Blend Mode'),
     h('div', { class: 'chy-mode-seg' },
-      modes.map(([code, ico, shortLbl, desc]) => h('button', {
+      modes.map(([code, shortLbl, desc]) => h('button', {
         type: 'button',
         class: `chy-mode-seg-btn ${draft.blend_mode === code ? 'active' : ''}`,
+        'aria-pressed': String(draft.blend_mode === code),
         title: desc,
         onclick: () => {
           draft.blend_mode = code;
@@ -4868,7 +4826,7 @@ function renderStudioSetup() {
           renderStudioAssumptions();
           runEvaluate();
         },
-      }, `${ico} ${shortLbl}`))));
+      }, shortLbl))));
 
   const recvChoices = tanks.map((t) => [
     t.id,
@@ -5027,32 +4985,32 @@ function renderStudioSetup() {
     toast(ov.note || `Applied ${ov.label} overlay`, { kind: 'info' });
   };
 
-  const targetSpecsBar = h('div', { class: 'chy-tspec-bar', style: { marginTop: '0' } },
+  const targetSpecsBar = h('div', { class: 'chy-tspec-bar' },
     h('div', { class: 'chy-tspec-head' },
-      h('span', { class: 'chy-tspec-title' }, 'Target Blend Specs'),
-      h('span', { class: 'small muted' }, 'type min / max or load preset:'),
-      h('div', { class: 'chy-prop-pills' },
-        Object.entries(TARGET_SPEC_PRESETS).map(([code, pr]) =>
-          h('button', {
-            type: 'button',
-            class: `chy-prop-pill ${pr.profile && draft.spec_profile === pr.profile ? 'active' : ''}`,
-            onclick: () => {
-              draft.spec_profile = pr.profile || 'CUSTOM';
-              draft.custom_limits = cloneObj(pr.limits);
-              if (pr.grade) draft.target_grade = pr.grade;
-              optUi.activeTypicals = pr.typicals ? cloneObj(pr.typicals) : null;
-              renderStudioSetup();
-              if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
-              runEvaluate();
-            },
-          }, pr.label))),
-      h('div', { class: 'spacer' }),
+      h('span', { class: 'chy-tspec-title' }, 'Targets'),
+      h('select', { 'aria-label': 'Load target preset', onchange: e => {
+        const pr = TARGET_SPEC_PRESETS[e.target.value];
+        if (!pr) return;
+        draft.spec_profile = pr.profile || 'CUSTOM';
+        draft.custom_limits = cloneObj(pr.limits);
+        if (pr.grade) draft.target_grade = pr.grade;
+        optUi.activeTypicals = pr.typicals ? cloneObj(pr.typicals) : null;
+        renderStudioSetup();
+        if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
+        runEvaluate();
+      } }, options(Object.entries(TARGET_SPEC_PRESETS).map(([code, pr]) => [code, pr.label]), '',
+        { blank: true, blankLabel: 'Load preset…' })),
+      h('select', { 'aria-label': 'Apply counterparty overlay', onchange: e => {
+        if (e.target.value !== '') applyOverlay(overlaysList[Number(e.target.value)]);
+      } }, h('option', { value: '' }, 'Apply counterparty…'),
+        overlaysList.map((ov, i) => h('option', { value: i, title: ov.note || '' },
+          ov.deal_ref ? `${ov.label} · ${ov.deal_ref}` : ov.label))),
       (ctx?.profiles || []).some((p) => p.iso_edition)
         ? h('select', {
             class: 'small',
             title: 'Select full ISO 8217:2024 (7th Ed), ISO 8217:2010 (4th Ed), or Platts specification standard',
-            style: { maxWidth: '210px', height: '24px', fontSize: '11px' },
             value: draft.spec_profile || 'CUSTOM',
+            'aria-label': 'Specification standard',
             onchange: (e) => {
               const selCode = e.target.value || 'CUSTOM';
               draft.spec_profile = selCode;
@@ -5082,8 +5040,8 @@ function renderStudioSetup() {
             runEvaluate();
           },
         }),
-      }, '+ More target specs…'),
-      Object.keys(draft.custom_limits || {}).length
+      }, 'Add specification…'),
+      studioUi.limitsOpen && Object.keys(draft.custom_limits || {}).length
         ? h('button', {
             type: 'button',
             class: 'linkbtn small',
@@ -5096,20 +5054,14 @@ function renderStudioSetup() {
               runEvaluate();
             },
           }, 'Clear targets')
-        : null),
-    h('div', { class: 'chy-tspec-head', style: { marginTop: '4px', paddingTop: '4px', borderTop: '1px dashed var(--line-soft)' } },
-      h('span', { class: 'small muted', style: { fontWeight: '600' } }, 'Counterparty overlays:'),
-      h('div', { class: 'chy-prop-pills' },
-        overlaysList.map((ov) =>
-          h('button', {
-            type: 'button',
-            class: 'chy-prop-pill',
-            title: `${ov.deal_ref ? `[${ov.deal_ref}] ` : ''}${ov.note || ''}`,
-            onclick: () => applyOverlay(ov),
-          }, `+ ${ov.label}`)))),
-    h('div', { class: 'chy-tspec-grid' }, specCells));
+        : null,
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'btn xs', 'aria-expanded': String(studioUi.limitsOpen),
+        onclick: () => { studioUi.limitsOpen = !studioUi.limitsOpen; renderStudioSetup(); },
+      }, studioUi.limitsOpen ? 'Hide limits' : `Edit limits (${Object.keys(draft.custom_limits || {}).length})`)),
+    studioUi.limitsOpen ? h('div', { class: 'chy-tspec-grid' }, specCells) : null);
 
-  setChildren(els.configPanel, targetHeroRow, metaRow, targetSpecsBar);
+  setChildren(els.configPanel, targetRow, metaRow, targetSpecsBar);
 }
 
 function renderFlowPanel() {
@@ -5118,18 +5070,19 @@ function renderFlowPanel() {
   const hl = evalRes?.headline || {};
   const totBbl = evalRes?.total_bbl ?? 0;
   const headBar = h('div', { class: 'chy-flow-head' },
-    h('span', { style: { fontWeight: '700', color: '#334155' } },
-      studioUi.flowCollapsed
-        ? `◎ Blend Schematic · ${fmtNum(totBbl)} bbl · S ${hl.sulfur != null ? `${hl.sulfur.toFixed(3)}%` : '—'} · Visc 50°C ${hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'} (${viscosityMethodLabel((evalRes?.model_config ?? draft.model_config)?.visc_basis)}) · API ${hl.api != null ? `${hl.api.toFixed(2)}°` : '—'}`
-        : '◎ Live Blend Manifold & Destination Schematic (click any stream pipe to inspect/edit COA)'),
-    h('button', {
-      type: 'button',
-      class: 'linkbtn small',
-      onclick: () => {
-        studioUi.flowCollapsed = !studioUi.flowCollapsed;
-        renderFlowPanel();
-      },
-    }, studioUi.flowCollapsed ? '▸ Expand Diagram' : '▾ Hide Diagram'));
+    h('div', { class: 'chy-readout' },
+      h('strong', {}, 'Blend'),
+      ...[['Volume', `${fmtNum(totBbl)} bbl`], ['Sulfur', hl.sulfur != null ? `${hl.sulfur.toFixed(3)}%` : '—'],
+        ['Visc 50°C', hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'],
+        ['API', hl.api != null ? `${hl.api.toFixed(2)}°` : '—']].map(([key, value]) =>
+          h('span', {}, `${key} `, h('b', {}, value)))),
+    h('button', { class: 'linkbtn small', 'aria-expanded': String(!studioUi.flowCollapsed),
+      onclick: () => { studioUi.flowCollapsed = !studioUi.flowCollapsed; renderFlowPanel(); },
+    }, studioUi.flowCollapsed ? 'Show flow diagram' : 'Hide flow diagram'),
+    h('div', { class: 'chy-jumps' },
+      [['Setup', els.modeBar], ['Streams', els.streamsPanel], ['Quality', els.qualitySlot], ['Assumptions', els.assumptionsPanel],
+       ['Compatibility', els.compatSlot], ['Sensitivity', els.sensitivityRow]].map(([name, panel]) =>
+        h('button', { class: 'linkbtn small', onclick: () => panel.scrollIntoView({ block: 'start' }) }, name))));
 
   setChildren(
     els.flowPanel,
@@ -5158,13 +5111,12 @@ function renderStudioStreams() {
   const activeSlackIdx = getEffectiveSlackIdx(-1);
 
   const palette = h('div', { class: 'chy-tank-palette' },
-    h('span', { class: 'chy-pal-lbl', title: `Shore tank drainable stocks & specs as of ${fmtDate(draft.target_date, true)}` },
-      `Tanks (${fmtDate(draft.target_date) || 'Today'}):`),
+    h('div', { class: 'chy-tank-choices' },
     tanks.map((t) => {
       const active = inBlendTanks.has(t.id);
       const cap = tankDrainCap(t);
       const kb = Math.round(cap / 1000);
-      const sTxt = t.coa?.sulfur != null ? `${t.coa.sulfur.toFixed(2)}%S` : 'no COA';
+      const sTxt = t.coa?.sulfur != null ? `${t.coa.sulfur.toFixed(2)}%S` : t.coa ? 'S —' : 'no COA';
       const basisNote = t.coa?.sample_date ? ` · Last COA ${fmtDate(t.coa.sample_date)}` : '';
       return h('button', {
         type: 'button',
@@ -5180,9 +5132,9 @@ function renderStudioStreams() {
             addTankStream(t);
           }
         },
-      }, h('b', {}, t.id), ` ${t.grade} · ${kb}kb · ${sTxt}`);
-    }),
-    h('div', { style: { flex: '1 1 auto' } }),
+      }, h('b', {}, `${active ? '✓' : '+'} ${t.id} `, h('small', {}, t.grade)),
+        h('span', {}, `${kb} kb · ${sTxt}`));
+    })),
     h('button', {
       class: 'btn xs',
       title: 'Pull a saved blend from your Library as an input stream into this blend',
@@ -5382,7 +5334,7 @@ function renderStudioStreams() {
                 renderStudioStreams();
                 runEvaluate();
               },
-            }, isSlack ? '⚖ Balance' : 'Set Balance')
+            }, isSlack ? 'Balancing' : 'Set Balance')
           : null,
         h('div', { class: 'spacer' }),
         !isHeel && railLot(c) ? h('label', { class: 'chy-inline-pair', title: 'Rail lot count; component entry units above apply to the entire recipe.' },
@@ -5466,9 +5418,10 @@ function renderStudioStreams() {
         h('button', {
           type: 'button',
           class: `chy-lock-btn ${locked ? 'locked' : ''}`,
+          'aria-pressed': String(locked),
           title: locked ? 'Pinned (held fixed during auto-balance & Scale to Target — click to unpin)' : 'Pin volume to hold this stream fixed',
           onclick: () => { c.is_fixed = !c.is_fixed; renderStudioStreams(); scheduleEvaluate(); },
-        }, locked ? '🔒' : '🔓'),
+        }, locked ? 'Pinned' : 'Pin'),
         !isHeel
           ? h('button', {
               type: 'button',
@@ -5511,8 +5464,8 @@ function renderStudioStreams() {
             `${tgtShareStr}${(evalComp?.vol_pct ?? 0).toFixed(1)}% vol · ${(evalComp?.mass_pct ?? 0).toFixed(1)}% wt`))),
 
       h('div', { class: 'chy-sc-foot' },
-        h('div', {
-          class: 'chy-stream-specs',
+        h('button', {
+          type: 'button', class: 'chy-stream-specs',
           title: 'Click to view or edit full COA specs on this stream',
           onclick: () => editStreamSpecs(c),
         },
@@ -5533,7 +5486,7 @@ function renderStudioStreams() {
                 chip('Anil', (qMap.aniline ?? evalComp?.aniline_f) != null ? `${qMap.aniline ?? evalComp?.aniline_f}°F` : null),
                 h('span', { dataset: { role: 'sediment-inputs' }, style: { display: 'contents' } }, inputAssayChips(c)),
                 c._customSpecsEdited ? h('span', { class: 'chy-mini-spec warn' }, '● COA overridden') : null,
-                h('span', { class: 'chy-mini-spec edit' }, '✎ Full COA'),
+                h('span', { class: 'chy-mini-spec edit' }, 'Edit COA'),
               ]
             : h('span', { class: 'chy-mini-spec warn' }, '+ Enter COA specs…')),
         h('label', {
@@ -5562,11 +5515,12 @@ function renderStudioStreams() {
 
   setChildren(els.streamsPanel,
     h('h3', {},
-      `2. Component Streams (${draft.components.length})`,
+      `Streams (${draft.components.length})`,
       tgtVol
         ? h('button', {
             type: 'button',
             class: `chy-lock-tot-pill ${studioUi.lockTotalToTarget ? 'on' : ''}`,
+            'aria-pressed': String(studioUi.lockTotalToTarget),
             title: studioUi.lockTotalToTarget
               ? `Auto-balancing ON: moving any stream slider automatically counter-adjusts the partner/balance stream to hold ${fmtNum(tgtVol)} bbl Target Volume`
               : 'Click to lock total barrels to Target Volume while dragging sliders',
@@ -5575,9 +5529,9 @@ function renderStudioStreams() {
               if (studioUi.lockTotalToTarget) scaleStreamsToTarget();
               else renderStudioStreams();
             },
-          }, studioUi.lockTotalToTarget ? `🔒 Lock Total (${fmtNum(tgtVol)} bbl)` : '🔓 Free Sliders')
+          }, studioUi.lockTotalToTarget ? 'Auto-balance on' : 'Auto-balance off')
         : h('span', { class: 'small muted' }, 'set Target Volume above to enable auto-balancing sliders'),
-      h('label', { class: 'chy-inline-pair' }, 'Entry units (all streams)',
+      h('label', { class: 'chy-inline-pair' }, 'Units',
         h('select', { class: 'chy-unit-sel', value: entryUnit, 'aria-label': 'Entry units (all streams)',
           onchange: e => {
             draft.quantity_entry_unit = e.target.value;
@@ -5590,7 +5544,7 @@ function renderStudioStreams() {
     renderOptimizerBlock(),
     draft.components.length
       ? h('div', { class: 'chy-stream-list' }, cards)
-      : h('div', { class: 'empty' }, 'Click a Shore Tank chip above, pull a Cargo / Parcel COA, or enable "Shop Candidate Shore Tanks" in ⚙ Rules and click ⚡ Optimize.'),
+      : h('div', { class: 'empty' }, 'Choose a tank above, add a saved blend or import a COA.'),
     h('div', { class: 'chy-recipe-footer', dataset: { role: 'recipe-footer' } },
       renderRecipeStack(evalRes?.components || draft.components, evalRes?.total_bbl || 0, { showMassBar: true })));
 }
@@ -5960,7 +5914,7 @@ function renderStudioAssumptions() {
 
   setChildren(els.assumptionsPanel,
     h('h3', {},
-      '3. Blend Assumptions',
+      'Assumptions',
       totalOverrides > 0
         ? h('span', { class: 'pill warn', style: { marginLeft: '6px' } }, `${totalOverrides} adjusted`)
         : h('span', { class: 'pill', style: { marginLeft: '6px' } }, 'Standard defaults'),
@@ -6224,7 +6178,7 @@ function renderStudioRight() {
           class: `chy-hit-btn ${vInfo.over ? 'urgent' : ''}`,
           title: hitTitle,
           onclick: () => solveForTargetSpec(r.key, vInfo.solveGoal, r.label),
-        }, `🎯 Hit ${vInfo.solveGoal}`)
+        }, `Hit ${vInfo.solveGoal}`)
       : null;
 
     return h('tr', { class: vInfo.over ? 'is-over' : '' },

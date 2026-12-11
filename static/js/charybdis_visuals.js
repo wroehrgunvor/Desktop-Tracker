@@ -122,14 +122,6 @@ export function streamColor(comp, idx = 0) {
   return STREAM_COLORS[idx % STREAM_COLORS.length];
 }
 
-export function gradeSiloClass(grade = '', limitState = '') {
-  if (limitState === 'danger') return 'danger';
-  const g = String(grade || '').toUpperCase();
-  if (g.includes('CUT') || g.includes('LCO') || g.includes('VGO') || g.includes('MGO')) return 'cutter';
-  if (g.includes('HSFO') || g.includes('NO. 6') || g.includes('NO6') || g.includes('SLURRY')) return 'hsfo';
-  return 'lsfo';
-}
-
 export function gradeMarkerColor(grade = '') {
   const g = String(grade || '').toUpperCase();
   if (g.includes('CUT') || g.includes('LCO') || g.includes('VGO') || g.includes('MGO')) return '#d97706';
@@ -214,23 +206,7 @@ export function evaluateAgainstEnvelope(hl = {}, env = {}) {
   return warn ? 'warn' : 'ok';
 }
 
-// ---------------------------------------------------------------- Mini Segmented KPI Bar & Stacked Recipe Bar
-
-export function renderMiniSegBar(segments = []) {
-  const total = segments.reduce((s, x) => s + Math.max(0, x.value || 0), 0);
-  if (total <= 0) {
-    return h('div', { class: 'chy-mini-segbar' },
-      h('div', { style: { width: '100%', background: '#e2e8f0' } }));
-  }
-  return h('div', { class: 'chy-mini-segbar' },
-    segments.filter((x) => (x.value || 0) > 0).map((x) => h('div', {
-      title: x.label || '',
-      style: {
-        width: `${clamp((x.value / total) * 100, 1.5, 100)}%`,
-        background: x.color || '#2563eb',
-      },
-    })));
-}
+// Stacked recipe bar
 
 export function renderRecipeStack(components = [], totalBbl = 0, { isTemplate = false, showMassBar = false } = {}) {
   const indexed = (components || [])
@@ -517,14 +493,14 @@ export function renderKeyBulletStrip(blend, fallbackEnv = null) {
     }));
 }
 
-// ---------------------------------------------------------------- Surface 1: Shore Tank Silo Card
+// ---------------------------------------------------------------- Surface 1: Shore tank inventory
 
-export function renderTankSiloCard(t, { onBlendTank } = {}) {
-  const gross = Math.max(1, t.gross_safe_fill || 100000);
+export function renderTankRow(t, onBlendTank) {
+  const gross = t.gross_safe_fill;
   const bal = Math.max(0, t.projected_bbl || 0);
   const critHeel = Math.max(0, t.critical_heel ?? 0);
   const aboveCirc = Math.max(0, t.above_min_circ_bbl ?? Math.max(0, bal - (t.min_circ || 0)));
-  const fillPct = clamp((bal / gross) * 100, 0, 100);
+  const fillPct = gross > 0 ? (bal / gross) * 100 : null;
   const minPct = clamp(((t.min_circ || 0) / gross) * 100, 0, 100);
   const critPct = clamp((critHeel / gross) * 100, 0, 100);
   const netPct = t.net_safe_fill ? clamp((t.net_safe_fill / gross) * 100, 0, 100) : null;
@@ -541,81 +517,37 @@ export function renderTankSiloCard(t, { onBlendTank } = {}) {
     coaBadge = h('span', {
       class: 'pill warn',
       title: `Using last lab COA (${fmtDate(c.sample_date, true)}${c.lab ? ` · ${c.lab}` : ''}).\n+${fmtNum(postCoaBbl)} bbl inbound since sample:\n${mvSummary}`,
-    }, `COA ${fmtDate(c.sample_date)} · +${fmtNum(postCoaBbl / 1000, 1)}kb`);
+    }, fmtDate(c.sample_date), h('small', { class: 'chy-caution' }, `+${fmtNum(postCoaBbl)} bbl`));
   } else {
     coaBadge = h('span', {
-      class: 'pill ok',
+      class: 'chy-sample',
       title: `Last lab COA sampled ${fmtDate(c.sample_date, true)}${c.lab ? ` · ${c.lab}` : ''} (no receipts since sample)`,
-    }, `COA ${fmtDate(c.sample_date)}`);
+    }, `${fmtDate(c.sample_date)}`);
   }
 
-  return h('div', { class: `chy-silo-card ${isStale ? 'stale' : ''}` },
-    h('div', {
-      class: 'chy-silo-cyl-wrap',
-      title: `Tank ${t.id} (${t.grade}) — As of ${asOfLbl}\nBalance on date: ${fmtNum(bal)} bbl${t.same_day_net_bbl ? ` (opened ${fmtNum(t.opening_bbl)} bbl, same-day ${t.same_day_net_bbl > 0 ? '+' : ''}${fmtNum(t.same_day_net_bbl)} bbl)` : ''}\nDrainable (to crit heel): ${fmtNum(t.pumpable_bbl)} bbl\nAbove Min Circ: ${fmtNum(aboveCirc)} bbl\nCritical Heel: ${fmtNum(critHeel)} bbl\nMin Circulation: ${fmtNum(t.min_circ)} bbl\nNet Safe Fill: ${fmtNum(t.net_safe_fill)} bbl\nGross Safe Fill: ${fmtNum(t.gross_safe_fill)} bbl`,
-    },
-      h('div', { class: 'chy-silo-cyl' },
-        h('div', {
-          class: `chy-silo-liquid ${gradeSiloClass(t.grade, t.limit_state)}`,
-          style: { height: `${fillPct.toFixed(1)}%` },
-        }),
-        netPct != null && netPct < 99.5
-          ? h('div', {
-              style: {
-                position: 'absolute',
-                left: 0,
-                right: 0,
-                bottom: `${netPct.toFixed(1)}%`,
-                borderTop: '1px dotted #0f766e',
-                zIndex: 2,
-              },
-              title: `Net Safe Fill: ${fmtNum(t.net_safe_fill)} bbl`,
-            })
-          : null,
-        minPct > 0
-          ? h('div', {
-              class: 'chy-silo-minline',
-              style: { bottom: `${minPct.toFixed(1)}%` },
-              title: `Min Circulation: ${fmtNum(t.min_circ)} bbl`,
-            })
-          : null,
-        critPct > 0
-          ? h('div', {
-              class: 'chy-silo-critline',
-              style: { bottom: `${critPct.toFixed(1)}%` },
-              title: `Critical Heel (unpumpable floor): ${fmtNum(critHeel)} bbl`,
-            })
-          : null),
-      h('span', { class: 'chy-silo-pct' }, `${Math.round(fillPct)}%`)),
-    h('div', { class: 'chy-silo-info' },
-      h('div', { class: 'chy-silo-head' },
-        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
-          h('span', { class: 'chy-silo-id' }, t.id),
-          h('span', { class: `grade-tag grade-${t.grade}` }, t.grade)),
-        coaBadge),
-      h('div', { class: 'chy-silo-vols' },
-        h('div', {},
-          'Drain ', h('b', {}, `${fmtNum(t.pumpable_bbl)}`),
-          ' · Ullage ', h('b', {}, `${fmtNum(t.ullage_bbl)}`)),
-        h('div', { style: { fontSize: '10.5px', color: '#64748b' } },
-          `Heel ${fmtNum(critHeel / 1000, 1)}k · Circ ${fmtNum((t.min_circ || 0) / 1000, 1)}k · Safe ${fmtNum((t.net_safe_fill || gross) / 1000, 0)}k/${fmtNum(gross / 1000, 0)}k`)),
-      h('div', { class: 'chy-silo-specs' },
-        h('span', {}, 'API ', h('b', {}, c?.api != null ? c.api.toFixed(1) : '—')),
-        h('span', {}, 'Visc ', h('b', {}, c?.visc50 != null ? `${fmtNum(c.visc50, 1)}` : '—')),
-        h('span', {}, 'Sulfur ', h('b', {}, c?.sulfur != null ? `${c.sulfur.toFixed(2)}%` : '—')),
-        h('span', {}, 'Flash ', h('b', {}, c?.flash_f != null ? `${Math.round(c.flash_f)}°F` : '—')),
-        h('span', {}, 'Al+Si ', h('b', {}, c?.alsi != null ? `${fmtNum(c.alsi, 0)}` : '—')),
-        h('span', { class: 'muted' }, c?.sample_date ? fmtDate(c.sample_date) : 'no sample')),
-      h('div', { class: 'chy-silo-foot' },
-        h('span', { class: `small ${t.limit_state === 'danger' ? 'neg' : (t.limit_state === 'warning' ? 'muted' : 'muted')}` },
-          t.limit_state === 'danger'
-            ? '▲ Over safe fill'
-            : (t.limit_state === 'warning' ? '▼ Below min circ' : `${fmtNum(bal)} bbl book`)),
-        h('button', {
-          class: 'btn xs primary',
-          title: `Open Charybdis Blending Studio with Shore Tank ${t.id}`,
-          onclick: () => onBlendTank?.(t),
-        }, 'Blend ↗'))));
+  const alert = t.limit_state === 'danger' ? 'Over safe fill'
+    : t.limit_state === 'warning' ? 'Below min circ' : '';
+  const levelTitle = `Book ${fmtNum(t.projected_bbl)} bbl · ${fmtNum(aboveCirc)} above minimum circulation
+Heel ${fmtNum(critHeel)} · Minimum circulation ${fmtNum(t.min_circ)} · Net / gross safe fill ${fmtNum(t.net_safe_fill)} / ${fmtNum(t.gross_safe_fill)} bbl`
+    + (t.same_day_net_bbl ? `\nOpening ${fmtNum(t.opening_bbl)} · Change ${fmtNum(t.same_day_net_bbl)} bbl` : '');
+  const property = (v, decimals) => h('td', {}, v == null ? '—' : fmtNum(v, decimals));
+  return h('tr', { dataset: { source: `tank-${t.id}` } },
+    h('th', { scope: 'row' }, t.id, h('small', {}, t.grade)),
+    h('td', { title: levelTitle },
+      fillPct != null ? h('div', { class: 'chy-level' },
+        h('div', { class: 'chy-level-track' },
+          h('div', { class: `chy-level-fill ${t.limit_state}`, style: { width: `${Math.min(100, fillPct)}%` } }),
+          [critPct, minPct, netPct].map(p => p > 0 && p < 100
+            ? h('i', { style: { left: `${p}%` } }) : null)),
+        `${Math.round(fillPct)}%`) : '—',
+      h('small', {}, `${fmtNum(t.projected_bbl)} bbl`),
+      alert && h('small', { class: t.limit_state === 'danger' ? 'neg' : 'chy-caution' }, alert)),
+    h('td', {}, h('strong', {}, fmtNum(t.pumpable_bbl))),
+    property(t.ullage_bbl, 0), property(c?.sulfur, 3), property(c?.visc50, 1),
+    property(c?.api, 1), property(c?.flash_f, 0), property(c?.alsi, 0),
+    h('td', {}, coaBadge),
+    h('td', {}, h('button', { class: 'btn xs', title: `Blend tank ${t.id} in Studio`,
+      onclick: () => onBlendTank(t) }, 'Blend')));
 }
 
 // ---------------------------------------------------------------- Surface 1: Interactive SVG Sulfur-vs-Viscosity Quality Map
@@ -648,6 +580,10 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
       };
     });
 
+  if (!tankPts.length && !blendPts.length) {
+    return h('div', { class: 'empty chy-no-points' },
+      'The chart needs both sulfur and viscosity at 50°C from a tank COA or saved blend.');
+  }
   const allS = [
     ...tankPts.map((p) => p.s),
     ...blendPts.map((p) => p.s),
@@ -662,7 +598,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
     env.visc50_max || 380,
     env.visc50_min || 4,
   ];
-  const vMin = Math.min(2.0, Math.max(1.0, Math.min(...allV) * 0.75));
+  const vMin = Math.min(100, Math.max(1.0, Math.min(...allV) * 0.75));
   const vMax = Math.max(650, Math.max(...allV) * 1.28);
   const logMin = Math.log10(vMin);
   const logMax = Math.log10(vMax);
@@ -684,7 +620,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
     );
   }
 
-  const vTicks = [2, 5, 10, 30, 100, 380, 600].filter((v) => v >= vMin * 0.95 && v <= vMax * 1.05);
+  const vTicks = [1, 2, 5, 10, 30, 50, 100, 180, 380, 600, 1000, 2000, 5000].filter((v) => v >= vMin * 0.95 && v <= vMax * 1.05);
   const yGrid = vTicks.map((v) => {
     const y = yOf(v);
     return [
@@ -738,55 +674,42 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
         'stroke-width': 1.5,
         rx: 2,
       }),
-      svg('text', {
-        x: bxX + 6,
-        y: Math.max(padT + 12, bxY + 13),
-        fill: '#15803d',
-        'font-size': '10',
-        'font-weight': '700',
-      }, `✓ ${profile?.short_name || 'Spec'} Window`),
     );
 
-    if (env.sulfur_max != null && env.sulfur_max <= sMax) {
-      envelopeShapes.push(svg('text', {
-        x: xOf(env.sulfur_max) + 3,
-        y: padT + 11,
-        fill: '#b45309',
-        'font-size': '9.5',
-        'font-weight': '700',
-      }, `S ≤ ${env.sulfur_max}%`));
-    }
   }
 
-  // Shore Tank circle markers
-  const placedLabels = [];
-  const placeLabelOffset = (cx, cy, r) => {
-    const candidates = [
-      { dx: r + 4, dy: 3, anchor: 'start' },
-      { dx: 0, dy: -(r + 5), anchor: 'middle' },
-      { dx: -(r + 4), dy: 3, anchor: 'end' },
-      { dx: 0, dy: r + 11, anchor: 'middle' },
-    ];
-    for (const cand of candidates) {
-      const lx = cx + cand.dx;
-      const ly = cy + cand.dy;
-      if (lx < padL + 8 || lx > W - padR - 24 || ly < padT + 9 || ly > padT + plotH - 3) continue;
-      const clash = placedLabels.some((p) => Math.abs(p.x - lx) < 34 && Math.abs(p.y - ly) < 12);
-      if (!clash) {
-        placedLabels.push({ x: lx, y: ly });
-        return cand;
-      }
+  // Reserve space for every marker first, then fit labels around dense clusters.
+  const occupied = [...tankPts, ...blendPts].map(({ s, v, r = 7 }) => ({
+    x: xOf(s), y: yOf(v), w: r + 2, h: r + 2,
+  }));
+  const placeLabelOffset = (cx, cy, r, text) => {
+    const w = String(text).length * 3.3;
+    for (const [dx, dy] of [[w+r+4, 0], [-w-r-4, 0], [0, -r-9], [0, r+9],
+      [w+r, -r-8], [w+r, r+8], [-w-r, -r-8], [-w-r, r+8]]) {
+      const x = cx + dx, y = cy + dy;
+      if (x-w < padL || x+w > W-padR || y < padT+6 || y > H-padB-6) continue;
+      if (occupied.some(p => Math.abs(p.x-x) < p.w+w && Math.abs(p.y-y) < p.h+6)) continue;
+      occupied.push({ x, y, w, h: 7 });
+      return { dx, dy: dy + 3.5, anchor: 'middle' };
     }
-    const fb = cx > W - 90 ? { dx: -(r + 4), dy: 3, anchor: 'end' } : { dx: r + 4, dy: 3, anchor: 'start' };
-    placedLabels.push({ x: cx + fb.dx, y: cy + fb.dy });
-    return fb;
+    return null; // An overlapping label would obscure the point. Its tooltip remains available.
   };
 
+  const marker = (source, label, select, ...children) => {
+    const node = svg('g', { 'data-source': source, role: 'button', tabindex: 0, 'aria-label': label }, children);
+    node.addEventListener('click', select);
+    node.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      select();
+    });
+    return node;
+  };
   const tankNodes = tankPts.map(({ t, s, v, r }) => {
     const cx = xOf(s);
     const cy = yOf(v);
-    const off = placeLabelOffset(cx, cy, r);
-    const g = svg('g', { style: 'cursor:pointer' },
+    const off = placeLabelOffset(cx, cy, r, t.id);
+    return marker(`tank-${t.id}`, `Blend tank ${t.id}, ${s}% sulfur, ${v} cSt`, () => onSelectTank?.(t),
       svg('title', {},
         `Shore Tank ${t.id} (${t.grade})\nPumpable: ${fmtNum(t.pumpable_bbl)} bbl\nSulfur: ${s.toFixed(3)} wt% · Visc 50°C: ${fmtNum(v, 1)} cSt · API: ${t.coa?.api ?? '—'}°\nClick to blend Tank ${t.id} in Charybdis App ↗`),
       svg('circle', {
@@ -798,7 +721,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
         stroke: '#ffffff',
         'stroke-width': 1.8,
       }),
-      svg('text', {
+      off && svg('text', {
         x: cx + off.dx,
         y: cy + off.dy,
         'text-anchor': off.anchor,
@@ -806,8 +729,6 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
         'font-size': '10.5',
         'font-weight': '700',
       }, t.id));
-    g.addEventListener('click', () => onSelectTank?.(t));
-    return g;
   });
 
   // Saved Blend diamond markers (◆)
@@ -817,8 +738,8 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
     const d = 7;
     const fill = statusColor(st);
     const shortCode = (b.blend_code || '').replace(/^BLD-\d+-/, 'B-');
-    const off = placeLabelOffset(cx, cy, d);
-    const g = svg('g', { style: 'cursor:pointer' },
+    const off = placeLabelOffset(cx, cy, d, shortCode || b.name.slice(0, 10));
+    return marker(`blend-${b.id}`, `Open ${b.name}, ${s}% sulfur, ${v} cSt`, () => onSelectBlend?.(b),
       svg('title', {},
         `${b.blend_code} · ${b.name} (${b.status})\nVolume: ${b.status === 'template' ? '100% Template' : `${fmtNum(b.total_bbl)} bbl`}\nSulfur: ${s.toFixed(3)} wt% · Visc 50°C: ${fmtNum(v, 1)} cSt (${viscosityMethodLabel(b.model_config?.visc_basis)})\nSpec Verdict: ${st.toUpperCase()} (${profile?.short_name || b.spec_profile})\nClick to open in Charybdis App ↗`),
       svg('polygon', {
@@ -827,7 +748,7 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
         stroke: '#ffffff',
         'stroke-width': 1.8,
       }),
-      svg('text', {
+      off && svg('text', {
         x: cx + off.dx,
         y: cy + off.dy,
         'text-anchor': off.anchor,
@@ -835,8 +756,6 @@ export function renderQualityMapSvg({ tanks = [], blends = [], profile = null, o
         'font-size': '10',
         'font-weight': '800',
       }, shortCode || b.name.slice(0, 10)));
-    g.addEventListener('click', () => onSelectBlend?.(b));
-    return g;
   });
 
   return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chy-qmap-svg' },
@@ -946,7 +865,7 @@ export function renderBlendFlowSvg({ draft, evalRes, onClickStream }) {
       'stroke-width': 2.2,
     }),
     svg('text', { x: manifoldX + 12, y: manifoldY + 17, fill: '#93c5fd', 'font-size': '10', 'font-weight': '800', 'letter-spacing': '0.5' },
-      '◎ CHARYBDIS MANIFOLD'),
+      'BLEND'),
     svg('text', { x: manifoldX + manifoldW - 12, y: manifoldY + 17, 'text-anchor': 'end', fill: '#cbd5e1', 'font-size': '9.5', 'font-weight': '700' },
       `${active.length} stream${active.length === 1 ? '' : 's'}`),
     svg('text', { x: manifoldX + 12, y: manifoldY + 38, fill: '#ffffff', 'font-size': '15', 'font-weight': '800' },
@@ -1045,10 +964,10 @@ export function renderBlendFlowSvg({ draft, evalRes, onClickStream }) {
         `Crit Heel ${fmtNum(hyd.critical_heel || 0)} · Circ ${fmtNum(hyd.min_circ)}${hyd.est_fill_hours != null ? ` · ~${hyd.est_fill_hours}h` : ''}`));
   } else {
     const modeTitles = {
-      in_tank: '🛢 In-Tank Batch (Select Tank)',
-      inline_out: '🚢 Outbound Cargo / Parcel',
-      floating: '⚓ Floating / B2B Parcel',
-      what_if: '🧪 What-If Lab Study',
+      in_tank: 'In-Tank Batch (Select Tank)',
+      inline_out: 'Outbound Cargo / Parcel',
+      floating: 'Floating / B2B Parcel',
+      what_if: 'What-If Lab Study',
     };
     const econ = evalRes?.economics;
     const volStatusTxt = tgtBbl != null
