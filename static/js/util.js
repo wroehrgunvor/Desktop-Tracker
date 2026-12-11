@@ -106,9 +106,27 @@ export function fmtQty(qty, unit) {
   return `${n} ${UNIT_LABELS[unit] || (unit || '').toLowerCase()}`.trim();
 }
 
+const T4_RE = /KM[EI]-[A-Z]+-[A-Z ]+-\d{3}-[A-Z]{3}/g;
+const T4_RUN_RE = /^(?:KM[EI]-[A-Z]+-[A-Z ]+-\d{3}-[A-Z]{3}\s+)+KM[EI]-[A-Z]+-[A-Z ]+-\d{3}-[A-Z]{3}$/;
+
+/** The T4 nomination numbers in a movement's T4 text ("KME-…-111-PTO / KME-…-112-PTO"), in order, each once.
+ *  They may be typed one per line or with / , ; between them; full T4 numbers with only spaces between them
+ *  are split as well. app/constants.py has the same rule. */
+export function t4List(text) {
+  const out = [];
+  for (const part of String(text || '').toUpperCase().split(/[/,;\n]+/)) {
+    const p = part.trim();
+    const items = T4_RUN_RE.test(p) ? (p.match(T4_RE) || []).map((x) => x.replace(/\s+/g, ' ').trim()) : [p];
+    for (const one of items) {
+      if (one && !out.includes(one)) out.push(one);
+    }
+  }
+  return out;
+}
+
 /** "KME-GUN-FUELOIL-111-PTO" -> "…111-PTO": the part of a T4 number that differs between nominations. */
 export function shortT4(s, lead = '…') {
-  return (s || '').split(' / ').map((x) => {
+  return t4List(s).map((x) => {
     const parts = x.split('-');
     return parts.length > 3 ? `${lead}${parts.slice(-2).join('-')}` : x;
   }).join(' / ');

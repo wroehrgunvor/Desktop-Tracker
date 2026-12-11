@@ -1135,7 +1135,11 @@ def build_charybdis_blend_workbook(
             ("ash", "Ash", hl.get("ash"), "wt%", "0.000", 3, trace_lbl),
             ("vanadium", "Vanadium", hl.get("vanadium"), "mg/kg", "0.0", 1, trace_lbl),
             ("sodium", "Sodium", hl.get("sodium"), "mg/kg", "0.0", 1, trace_lbl),
+            ("fame", "FAME Content", hl.get("fame"), "wt%", "0.00", 2, "Mass-wt (bio)"),
+            ("organic_chlorides", "Organic Chlorides (EN 14077)", hl.get("organic_chlorides"), "mg/kg", "0.0", 1, trace_lbl),
             ("ccai", "CCAI", hl.get("ccai"), "", "0", 0, "ISO 8217"),
+            ("vgc", "Viscosity-Gravity Constant (VGC)", hl.get("vgc"), "", "0.000", 3, "ISO 8217 Annex K"),
+            ("net_energy", "Net Specific Energy", hl.get("net_energy"), "MJ/kg", "0.00", 2, "ISO 8217 Annex J / D240"),
         ]
         for key, lbl, val, unit, nfmt, dp, basis_txt in q_rows:
             lim = cl.get(key) or {}

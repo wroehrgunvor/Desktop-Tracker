@@ -19,33 +19,50 @@
   <link rel="stylesheet" href="/static/css/tank.css">
   <link rel="stylesheet" href="/static/css/adjust.css">
   <link rel="stylesheet" href="/static/css/terms.css">
-  <link rel="stylesheet" href="/static/css/theme.css">
   <link rel="stylesheet" href="/static/css/charybdis.css">
   <link rel="stylesheet" href="/static/css/terminal.css">
+  <link rel="stylesheet" href="/static/css/theme.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand" title="Scylla — Fuel Oil Operations Tracker"><span class="brand-dot"></span>SCYLLA</div>
-    <div class="charybdis-pop-brand" title="Charybdis — Scylla Blending Workbench"><span class="charybdis-whirl">◎</span>CHARYBDIS <span class="small muted" style="font-weight:500">· Scylla Blending</span></div>
-    <div class="terminal-pop-brand" title="BOSTCO Terminal — Physical Site Map, Berth Schedule & Delay Ledger"><span class="terminal-whirl">⛓</span>BOSTCO TERMINAL <span class="small muted" style="font-weight:500">· Scylla Execution</span></div>
-    <nav class="tabs" id="tabs">
-      <button data-view="board" class="active" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
+    <div class="charybdis-pop-brand" title="Charybdis — Scylla Blending Workbench"><span class="brand-dot"></span>CHARYBDIS <span class="small">Scylla Blending</span></div>
+    <div class="terminal-pop-brand" title="BOSTCO Terminal — Physical Site Map, Berth Schedule & Delay Ledger"><span class="brand-dot"></span>BOSTCO TERMINAL <span class="small">Scylla Execution</span></div>
+    <nav class="tabs" id="tabs" aria-label="Workspaces">
+      <button data-view="board" class="active" aria-current="page" title="Schedule of movements with tank balances (press 1)">Operations Board</button>
       <button data-view="tanks" title="Daily tank balances against safe fill, and month-end gauges (press 2)">Tank Projection</button>
       <button data-view="terms" title="Manage term contracts, monthly targets, volume shifts between deals, and scheduled liftings (press 3)">Term Contracts</button>
       <button data-view="coas" title="Shore tank certificates & Cargo & Parcel Quality tracker (vessel, barge, rail, truck & transfer COAs) + Excel export (press 4)">COAs</button>
       <button data-view="charybdis" title="Charybdis blending workbench, Refutas/OMS recipe optimizer, and Potential Blends library (press 5)">Charybdis</button>
       <button data-view="terminal" title="BOSTCO physical terminal map, berth/line schedule, Portal CSV reconciler & delay ledger (press 6)">Terminal <span class="count" id="terminal-alert-count" title="Active berth/line or TSA schedule alerts"></span></button>
     </nav>
-    <div class="spacer"></div>
     <span class="pill share-pill hidden" id="share-pill"></span>
     <button id="btn-backup" class="sync-btn" title="Back up to OneDrive now (Ctrl+S)"><span id="backup-pill">Backup…</span></button>
-    <button id="btn-calc" class="btn" title="Convert bbl ↔ mt by API/SG and work out API or viscosity price sliders (C)">Calculator</button>
-    <button id="btn-read" class="btn" title="Read a deal recap, T4 nomination, inspector report, or BOSTCO Line Segment CSV — drop files anywhere on Scylla.">Read email / PDF…</button>
-    <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt,.tsv,.csv">
-    <button id="btn-export" class="btn" title="Write the read-only Excel snapshot for the team">Export .xlsx</button>
-    <button id="btn-new" class="btn primary" title="Add a row to the schedule (N)">+ New Movement</button>
-    <button id="btn-settings" class="btn ghost icon" title="Settings, tanks and restore">⚙</button>
-    <button id="btn-help" class="btn ghost icon" title="How to read Scylla, and keyboard shortcuts (?)">?</button>
+    <div class="desk-tools" role="group" aria-label="Tools">
+      <button id="btn-calc" class="btn" aria-label="Calculator" title="Calculator (C) — convert bbl ↔ mt or work out price sliders">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M8 6h8v3H8zM8 13h.1m3.9 0h.1m3.9 0h.1M8 17h.1m3.9 0h.1m3.9 0h.1"/></svg>
+        <span>Calculator</span>
+      </button>
+      <button id="btn-read" class="btn" aria-label="Read email, PDF or CSV" title="Read email, PDF or CSV — or drop files anywhere on Scylla">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 14v6h16v-6"/></svg>
+        <span>Read email / PDF</span>
+      </button>
+      <input id="read-files" type="file" multiple class="hidden" accept=".msg,.eml,.pdf,.txt,.tsv,.csv">
+      <button id="btn-export" class="btn" aria-label="Export .xlsx" title="Write the read-only Excel snapshot for the team">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 4H4v16h16v-9M10 14 21 3M14 3h7v7"/></svg>
+        <span>Export .xlsx</span>
+      </button>
+      <button id="btn-new" class="btn primary" aria-label="New Movement" title="New Movement (N)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+        <span>New Movement</span>
+      </button>
+      <button id="btn-settings" class="btn icon" aria-label="Settings" title="Settings, tanks and restore">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+      </button>
+      <button id="btn-help" class="btn icon" aria-label="Help" title="How to read Scylla, and keyboard shortcuts (?)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.4 9a2.7 2.7 0 1 1 4.1 2.3c-1.3.8-1.5 1.1-1.5 2.4M12 17h.01"/></svg>
+      </button>
+    </div>
   </header>
 
   <div id="route-bar" class="hidden"><button class="linkbtn" id="route-back" type="button"></button></div>

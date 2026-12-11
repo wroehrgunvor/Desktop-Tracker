@@ -22,8 +22,8 @@ from .constants import API_MAX, API_MIN, api_from_sg, grade_family, sg_from_api
 from . import quality_evidence
 from .blend_math import (DEFAULT_WALTHER_SLOPE, PLANNING_SG_FALLBACK, SEDIMENT_LABELS, VISC_TEMP_KEYS,
                          _cst_from_vbi, _vbi_from_cst, blend_viscosity, qualified_viscosity_key,
-                         sediment_baselines, sediment_coverage, synthetic_sediment, synthetic_viscosity_specs, viscosity_at_50,
-                         viscosity_blend_spec)
+                         sediment_baselines, sediment_coverage, synthetic_sediment, synthetic_viscosity_specs,
+                         viscosity_at_40, viscosity_at_50, viscosity_blend_spec)
 
 _NIL_RE = re.compile(r"^\s*(?:nil|none|nd|n\.d\.|bdl|neg|negative|trace)\s*$", re.I)
 _PREFIX_NUM_RE = re.compile(r"^\s*([<>≤≥])?\s*([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(°?\s*[CF])?\s*$", re.I)
@@ -445,8 +445,8 @@ def _extract_normalized(specs: list[dict]) -> dict:
             tot = round(al_v + si_v, 1)
             out["alsi"] = {"op": "", "num": tot, "scale": "", "unit": "mg/kg", "raw": f"{tot:g} (Al+Si)"}
 
-    # Temperature normalization for flash & pour
-    for tkey in ("flash", "pour"):
+    # Temperature normalization for flash, pour, cloud, cfpp
+    for tkey in ("flash", "pour", "cloud", "cfpp"):
         tr = out.get(tkey)
         if not tr:
             continue
@@ -521,8 +521,53 @@ def _check_bounds(
 
 
 def _sediment_rule_row(rule, norm):
-    """Only direct results of the requested method may verify a contractual sediment target."""
+    """Only direct results of the requested method may verify a contractual sediment target.
+
+    For ISO 8217:2024 Table 4 (>0.50% S HSFO) and ISO 8217:2010 Table 2 residual rules with
+    `accept_methods=("tsp", "tsa")`, Clause 6.8.2 / Clause 7.5 permits either TSP or TSA to
+    verify compliance, with TSP as the reference method in case of dispute.
+    """
     key = rule["key"]
+    accept_methods = rule.get("accept_methods")
+    if accept_methods:
+        cand_rows = []
+        for mkey in accept_methods:
+            if norm.get("_sediment_groups", {}).get(mkey) or mkey in norm:
+                sub = _sediment_rule_row({**rule, "key": mkey, "accept_methods": None}, norm)
+                cand_rows.append((mkey, sub))
+        if cand_rows:
+            # Never mask an explicit breach on either aged sediment method.
+            breach = next(((mk, sr) for mk, sr in cand_rows if sr["status"] == "fail"), None)
+            chosen_mk, chosen = breach if breach else next(
+                ((mk, sr) for mk, sr in cand_rows if sr["status"] in ("ok", "warn")),
+                cand_rows[0],
+            )
+            tag = chosen_mk.upper() if chosen_mk != "sediment" else "Sediment"
+            rd = chosen["reading"]
+            if rd != "Not reported" and f"({tag})" not in rd:
+                rd = f"{rd} ({tag})"
+            return {
+                **chosen,
+                "key": key,
+                "method": chosen_mk if chosen_mk != "sediment" else "unspecified",
+                "label": rule["label"],
+                "short": rule["short"],
+                "reading": rd,
+            }
+        limit = _format_limit(rule)
+        m_names = " or ".join(m.upper() for m in accept_methods)
+        return {
+            "key": key, "method": "aged_tsp_or_tsa",
+            "reported_method": None, "procedure": None,
+            "label": rule["label"], "short": rule["short"], "limit": limit,
+            "status": "unverified",
+            "note": f"No {m_names} result; obtain a representative blend sample.",
+            "reading": "Not reported", "num": None,
+            "evidence": "missing", "coverage_mass_pct": 0.0,
+            "lo": rule.get("min"), "hi": rule.get("max"),
+            "guard_lo": rule.get("guard_min"), "guard_hi": rule.get("guard_max"),
+        }
+
     group = norm.get("_sediment_groups", {}).get(key, [])
     if len(group) > 1:
         results = [_sediment_rule_row(rule, {key: r}) for r in group if r]
@@ -537,7 +582,11 @@ def _sediment_rule_row(rule, norm):
     coverage = r["coverage_mass_pct"] if r else 0.0
     method = key.upper() if key != "sediment" else "sediment (method unspecified)"
     if not r:
-        note = f"No {method} result; obtain a representative blend sample."
+        if key == "tsp" and rule.get("iso_tsp_only") and ("tsa" in norm or norm.get("_sediment_groups", {}).get("tsa")):
+            note = ("ISO 8217:2024 Clause 6.8.2 requires TSP (ISO 10307-2 Proc A) for Table 2/3 fuels; "
+                    "TSA alone cannot verify aged sediment compliance.")
+        else:
+            note = f"No {method} result; obtain a representative blend sample."
     elif r["evidence"] == "level_sample":
         note = f"{method} measured on a tank level, not a representative blend sample."
     elif r["evidence"] not in ("measured", "reported_bound") or coverage < 100:
@@ -575,27 +624,30 @@ def _unverified_sediment_alert(row):
             "text": row["note"]}
 
 
-def _viscosity_scorecard(norm, cfg):
-    """Make a temperature estimate visible without synthesizing a measured 50°C determination."""
-    if "visc50" not in norm:
+def _viscosity_scorecard(norm, cfg, *, target_temp_c: int = 50):
+    """Make a temperature estimate visible without synthesizing a measured determination."""
+    t_key = "visc40" if target_temp_c == 40 else "visc50"
+    fn = viscosity_at_40 if target_temp_c == 40 else viscosity_at_50
+    if t_key not in norm:
         cfg = cfg or {}
-        src = viscosity_at_50(norm, cfg.get("walther_slope"), cfg.get("censored_mode", "at_limit"))
+        src = fn(norm, cfg.get("walther_slope"), cfg.get("censored_mode", "at_limit"))
         if src["value_cst"] is not None:
-            norm["visc50"] = {"num": src["value_cst"], "raw": str(src["value_cst"]), "unit": "cSt",
-                              "op": "", "scale": "", "evidence": "estimated", "visc_note": src["note"],
-                              "viscosity_sources": [src]}
+            norm[t_key] = {"num": src["value_cst"], "raw": str(src["value_cst"]), "unit": "cSt",
+                           "op": "", "scale": "", "evidence": "estimated", "visc_note": src["note"],
+                           "viscosity_sources": [src]}
         elif src["note"]:
             norm["_viscosity_issues"] = [src["note"]]
 
 
 def _viscosity_row(row, norm):
-    tr = norm.get("visc50")
-    if tr and row["key"] == "visc50":
+    rkey = row["key"]
+    if rkey in ("visc50", "visc40") and (tr := norm.get(rkey)):
+        t_c = 40 if rkey == "visc40" else 50
         ev = tr["evidence"]
         # A direct lab bound and an estimated point can both exist. In a direct
         # comparison the evidence must describe the reading actually displayed.
-        direct = {"target_temp_c": 50, "source_temps_c": [50], "source_values_cst": [tr["num"]],
-                  "method": "reported_bound" if tr["op"] else "at_50c", "qualifier": tr["op"], "evidence": ev}
+        direct = {"target_temp_c": t_c, "source_temps_c": [t_c], "source_values_cst": [tr["num"]],
+                  "method": "reported_bound" if tr["op"] else f"at_{t_c}c", "qualifier": tr["op"], "evidence": ev}
         row.update(evidence=ev, viscosity_sources=tr.get("viscosity_sources") or [direct],
                    coverage_volume_pct=tr.get("coverage_volume_pct"))
         if ev in ("estimated", "predicted", "assumption", "assumed"):
@@ -607,7 +659,7 @@ def _viscosity_row(row, norm):
             # A partial calculation or missing lab measurement can screen risk,
             # but neither verifies a passing result nor proves a violation.
             screen = f"Model screen: {row['note']}" if row["note"] else None
-            why = "Incomplete blend viscosity coverage" if incomplete else "No direct 50°C measurement"
+            why = "Incomplete blend viscosity coverage" if incomplete else f"No direct {t_c}°C measurement"
             row.update(status="unverified", note="; ".join(s for s in (why, screen) if s))
         if tr.get("visc_note"):
             row["note"] = "; ".join(s for s in (row["note"], tr["visc_note"]) if s)
@@ -616,14 +668,22 @@ def _viscosity_row(row, norm):
 
 def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = None, *, synthetic=False,
                    model_config: dict | None = None) -> dict:
-    """Evaluate a COA `specs` list against `PLATTS_PROFILES[profile_code]`."""
-    profile = PLATTS_PROFILES.get(profile_code, PLATTS_PROFILES["USGC_MF_05"])
+    """Evaluate a COA `specs` list against `PLATTS_PROFILES[profile_code]` (or `blending.BLEND_PROFILES`)."""
+    profile = PLATTS_PROFILES.get(profile_code)
+    if profile is None:
+        from . import blending
+        profile = blending.BLEND_PROFILES.get(profile_code, PLATTS_PROFILES["USGC_MF_05"])
     sliders = sliders or {}
     if synthetic:
         specs = synthetic_viscosity_specs(component_sediment_specs(_parse_specs_list(specs), synthetic=True))
     norm = _extract_normalized(specs)
     spec_count = sum(1 for k in norm if not k.startswith("_"))
-    _viscosity_scorecard(norm, model_config)
+    has_v40_rule = any(r["key"] == "visc40" for r in profile["rules"])
+    has_v50_rule = any(r["key"] == "visc50" for r in profile["rules"])
+    if has_v50_rule or not has_v40_rule:
+        _viscosity_scorecard(norm, model_config, target_temp_c=50)
+    if has_v40_rule:
+        _viscosity_scorecard(norm, model_config, target_temp_c=40)
 
     rows: list[dict] = []
     extra_alerts: list[dict] = []
@@ -722,7 +782,7 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
             "note": note,
         }, norm))
 
-    # ISO 8217 Used Lubricating Oil (ULO) rule: Ca > 30 with Zn > 15 or P > 15 mg/kg
+    # ISO 8217 Used Lubricating Oil (ULO) / Unrefined ULO (2024 Clause 6.16): Ca > 30 with Zn > 15 or P > 15 mg/kg
     if profile.get("check_ulo"):
         ca = norm.get("calcium")
         zn = norm.get("zinc")
@@ -732,14 +792,68 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
         p_v = p["num"] if (p and not p["op"]) else None
         if ca_v is not None and ca_v > 30.0 and ((zn_v is not None and zn_v > 15.0) or (p_v is not None and p_v > 15.0)):
             parts = [f"Ca {ca_v:g}"] + ([f"Zn {zn_v:g}"] if zn_v is not None else []) + ([f"P {p_v:g}"] if p_v is not None else [])
+            is_2024 = profile.get("iso_edition") == "2024"
             rows.append({
                 "key": "ulo",
-                "label": "Used lube oil (Ca/Zn/P)",
+                "label": "Unrefined used lube oil (Ca/Zn/P)" if is_2024 else "Used lube oil (Ca/Zn/P)",
                 "short": "ULO",
                 "reading": ", ".join(parts) + " mg/kg",
-                "limit": "No ULO (Ca≤30 or Zn,P≤15)",
+                "limit": "No unrefined ULO (Ca≤30 or Zn,P≤15)" if is_2024 else "No ULO (Ca≤30 or Zn,P≤15)",
                 "status": "fail",
-                "note": "Exceeds ISO 8217 Used Lubricating Oil fingerprint limits",
+                "note": ("Exceeds ISO 8217:2024 Clause 6.16 Unrefined ULO fingerprint limits"
+                         if is_2024 else "Exceeds ISO 8217 Used Lubricating Oil fingerprint limits"),
+            })
+
+    # ISO 8217:2024 Clause 5.3 & 6.17 Organic Chlorides (EN 14077 <= 50 mg/kg) when reported on COA
+    if profile.get("check_organic_chlorides") and "organic_chlorides" in norm and not any(r["key"] == "organic_chlorides" for r in profile["rules"]):
+        ocr = norm["organic_chlorides"]
+        oc_st, _ = _check_bounds(ocr["num"], ocr["op"], hi=50.0, guard_hi=40.0)
+        rows.append({
+            "key": "organic_chlorides",
+            "label": "Organic chlorides (EN 14077)",
+            "short": "Org Cl",
+            "reading": f"{ocr['op']}{ocr['num']:g} mg/kg",
+            "limit": "≤ 50 mg/kg",
+            "status": oc_st,
+            "note": ("Exceeds ISO 8217:2024 Clause 6.17 organic chlorides limit (≤ 50 mg/kg EN 14077)"
+                     if oc_st == "fail" else ("Near ISO 8217:2024 organic chlorides limit (≤ 50 mg/kg)" if oc_st == "warn" else None)),
+        })
+
+    # ISO 8217 Clause 5.1 & 6.9 FAME de minimis (0.5% in 2024 RM/DMA/DMZ/DMB, free on DMX, 0.1% in 2010; Report on DF/RF)
+    if "fame" in norm and not any(r["key"] == "fame" for r in profile["rules"]):
+        fr = norm["fame"]
+        fame_max = profile.get("fame_max_pct")
+        if fame_max is not None:
+            f_guard = 0.45 if fame_max >= 0.5 else None
+            f_st, _ = _check_bounds(fr["num"], fr["op"], hi=float(fame_max), guard_hi=f_guard)
+            lim_f_str = "Free of FAME (0%)" if fame_max == 0.0 else f"≤ {fame_max:g} wt% (de minimis)"
+            f_note = None
+            if f_st == "fail":
+                if profile.get("iso_edition") == "2024" and fame_max > 0.0:
+                    f_note = f"Above ISO 8217:2024 de minimis ({lim_f_str}) — classify under DF (Table 1) or RF (Table 3) bio-marine fuel"
+                else:
+                    f_note = f"Above FAME limit ({lim_f_str})"
+            elif f_st == "warn":
+                f_note = f"Near FAME de minimis limit ({lim_f_str})"
+            rows.append({
+                "key": "fame",
+                "label": "FAME content",
+                "short": "FAME",
+                "reading": f"{fr['op']}{fr['num']:g} wt%",
+                "limit": lim_f_str,
+                "status": f_st,
+                "note": f_note,
+            })
+        elif profile.get("allow_fame"):
+            f_st, _ = _check_bounds(fr["num"], fr["op"], lo=0.0, hi=100.0)
+            rows.append({
+                "key": "fame",
+                "label": "FAME content",
+                "short": "FAME",
+                "reading": f"{fr['op']}{fr['num']:g} wt%",
+                "limit": "Report (up to 100%)",
+                "status": f_st,
+                "note": None,
             })
 
     # Mandatory TSP test on Platts USGC 0.5%S Marine Fuel (ISO PAS 23263:2019)
@@ -758,7 +872,7 @@ def evaluate_specs(specs: list[dict], profile_code: str, sliders: dict | None = 
     extra_alerts.extend(_unverified_sediment_alert(r) for r in unverified if r["key"] in SEDIMENT_LABELS
                         and not (r["key"] == "tsp" and any(a["code"] == "missing_tsp" for a in extra_alerts)))
     extra_alerts.extend({"severity": "warning", "code": "visc_temp", "short": "Visc temp", "text": r["note"]}
-                        for r in unverified if r["key"] == "visc50")
+                        for r in unverified if r["key"] in ("visc50", "visc40"))
     warn_alerts = [a for a in extra_alerts if a["severity"] in ("danger", "warning")]
     overall = "fail" if breaches else ("warn" if (warns or warn_alerts or unverified) else ("ok" if rows else "pending"))
 
@@ -847,9 +961,18 @@ def blend_tank_specs(components: list[tuple[str, float, list[dict]]], visc_basis
         ("calcium", "Calcium", "mg/kg", 1),
         ("zinc", "Zinc", "mg/kg", 1),
         ("phosphorus", "Phosphorus", "mg/kg", 1),
+        ("organic_chlorides", "Organic Chlorides", "mg/kg", 1),
+        ("fame", "FAME content", "wt%", 2),
+    )
+    has_bio_fame = any(
+        "fame" in norm and not norm["fame"]["op"] and norm["fame"]["num"] > 0.5
+        for _, _, norm in valid
     )
     for k, lbl, unit, dp in mass_keys:
-        pts = [(m_w, norm[k]["num"]) for (_, _, norm), m_w in zip(valid, masses) if k in norm]
+        if k == "fame" and has_bio_fame:
+            pts = [(m_w, norm["fame"]["num"] if "fame" in norm else 0.0) for (_, _, norm), m_w in zip(valid, masses)]
+        else:
+            pts = [(m_w, norm[k]["num"]) for (_, _, norm), m_w in zip(valid, masses) if k in norm]
         if pts:
             m_sum = sum(w for w, _ in pts) or 1.0
             avg = round(sum(w * v for w, v in pts) / m_sum, dp)
@@ -1159,7 +1282,7 @@ def evaluate_movement(ds, m: dict, today: date, *, model_config: dict | None = N
             leg_status = "pending"
 
         # Build merged side-by-side scorecard rows for the Movement Drawer
-        row_keys_order = [r["key"] for r in profile["rules"]] + ["ulo"]
+        row_keys_order = [r["key"] for r in profile["rules"]] + ["ulo", "organic_chlorides", "fame"]
         shore_map = shore_eval["by_key"] if shore_eval else {}
         loaded_map = loaded_eval["by_key"] if loaded_eval else forecast_rows
         merged_rows = []

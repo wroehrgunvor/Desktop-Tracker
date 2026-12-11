@@ -61,11 +61,11 @@ It works like the spreadsheet: click a cell and type. There is no Save button.
 | `↑ ↓ ← →` | Move the cell cursor |
 | `Enter` | Edit the cell; again to save and move down |
 | `Tab` | Save and move across |
-| `Alt Enter` | New line inside Movement; the next linkage number inside Linkage |
+| `Alt Enter` | New line inside Movement; the next number inside T4 # or Linkage |
 | `Delete` | Empty the cell |
 | `A` | Tank cell: planned ↔ actual |
 | `Ctrl Enter` | Tank cell: save as actual |
-| `Ctrl C` | Copy the cell; in Linkage, the number you clicked |
+| `Ctrl C` | Copy the cell; in T4 # or Linkage, the number you clicked |
 | `Ctrl Z` | Undo |
 
 | Key | When no cell is selected |
@@ -93,6 +93,11 @@ A **movement** is one row: a vessel, barge, rail delivery, tank transfer or book
   `33177410`, `ZS260619454.006` as `19454.006`. Hover, or click the cell and read the line under the grid, for the
   full numbers. To copy one, click it and press **Ctrl C**: the full number goes to the clipboard (with two legs,
   the one you clicked). Type the linkage in the cell as usual and it takes over.
+- A movement can have as many **T4 numbers** as it needs (for example one per tank, barge or grade). In the T4 #
+  cell type one per line (**Alt Enter** for the next); in the panel each number has its own box, **+ Add T4 #** opens
+  another and **✕** takes one away. The board shows them shortened one above the other; hover for the full numbers, or
+  click one and press **Ctrl C** to copy it in full. Any T4 nomination or document naming any one of them matches the
+  movement.
 - A movement can have as many **linkage numbers** as it needs, for example one per grade or one for product in
   transit. In the Linkage cell type one per line (**Alt Enter** for the next); in the panel each number has its own
   box, **+ Add linkage** opens another and **✕** takes one away. The board shows them one above the other. A
@@ -176,7 +181,12 @@ exactly what is still missing.
 | No tank | A BOSTCO movement at New Deal or Confirmed has no tank leg and does not have both a buy and a sell |
 | To do | A past movement is missing its linkage, an actual volume, or the final inspection report |
 
-The **Attention** bar above the grid counts each flag; click one to show only those rows.
+**Needs action** counts each movement with a warning or blocker once, even if it has several flags.
+Click it or an individual flag above the grid to filter across all dates. Click again to clear that filter.
+
+The tank drawings show today's closing balances as a percentage of gross safe fill. The dashed line marks
+minimum circulation. The forecast below each balance also checks intraday limits. Click a tank to filter
+the schedule or click it again to return to all tanks.
 
 ### Following one BOSTCO movement
 1. **Start from the lifting.** Open its deal leg from Term Contracts or match the recap to the existing movement. Its quota month is a commercial choice; the physical date drives inventory.

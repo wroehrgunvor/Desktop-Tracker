@@ -280,3 +280,24 @@ test('active trace target keeps its native unit and blanks in Studio and browser
   assert.match(preview.cells.at(-1), /Unverified/);
   assert.ok(!head.includes('TSP (wt%)'));
 });
+
+test('heel can be toggled into the adjustable pool and labeled accordingly in composition', () => {
+  const { components, sensitivity } = data();
+  const toggled = [];
+  const withHeel = {
+    ...sensitivity,
+    include_heel: true,
+    comp_a_idx: 3,
+    adjustable_indices: [0, 1, 2, 3],
+  };
+  const { root } = fixture({ components, sensitivity: withHeel, includeHeel: true, onToggleHeel: v => toggled.push(v) });
+  const vary = where(root, 'aria-label', 'Vary stream');
+  assert.ok(vary.children.some(o => o.value === '3' && o.textContent.includes('T-7 heel')));
+  const heelRow = where(root, 'tag', 'tbody').children[3];
+  assert.match(heelRow.textContent, /T-7 heel Heel · Varied/);
+  const cb = where(root, 'aria-label', 'Include heel in sensitivity');
+  assert.equal(cb.checked, true);
+  cb.checked = false;
+  dispatch(cb, 'change');
+  assert.deepEqual(toggled, [false]);
+});

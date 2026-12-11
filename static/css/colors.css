@@ -184,8 +184,10 @@ table.grid.ledger th.total:last-child { border-bottom: 3px solid var(--c-hsfo); 
 .grade-word-LSFO::before, .grade-word-VLSFO::before { background: var(--c-lsfo); }
 .grade-word-HSFO::before { background: var(--c-hsfo); }
 
-.tank-card:has(.grade-LSFO) { border-left: 4px solid var(--c-lsfo); }
-.tank-card:has(.grade-HSFO) { border-left: 4px solid var(--c-hsfo); }
+.tank-card:has(.grade-LSFO) .tank-gauge { color: var(--c-lsfo); }
+.tank-card:has(.grade-HSFO) .tank-gauge { color: var(--c-hsfo); }
+.tank-card .grade-LSFO { color: #8b5700; }
+.tank-card .grade-HSFO { color: #026993; }
 .meter .fill { background: #7b8ba0; } /* neutral, so blue is left to mean HSFO; red / amber still take over */
 .mini:has(.grade-LSFO) { border-top: 3px solid var(--c-lsfo); }
 .mini:has(.grade-HSFO) { border-top: 3px solid var(--c-hsfo); }

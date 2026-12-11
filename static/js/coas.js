@@ -35,10 +35,10 @@ const CORE_SPECS = new Set([
 export const SPEC_PRIORITY = [
   'api', 'sg', 'visc50', 'visc100', 'visc40', 'visc', 'sulfur', 'carbon',
   'vanadium', 'nickel', 'sodium', 'iron', 'alsi', 'calcium', 'zinc', 'potassium', 'copper',
-  'chlorides', 'nitrogen', 'flash', 'pour', 'cloud', 'aniline', 'water', 'bsw', 'tsp', 'tsa', 'tse', 'sediment',
-  'spot_test', 'sbn', 'in_num', 's_value', 'p_value', 'bmci', 'watson_k',
+  'organic_chlorides', 'chlorides', 'nitrogen', 'fame', 'flash', 'pour', 'cloud', 'cfpp', 'aniline', 'water', 'bsw', 'tsp', 'tsa', 'tse', 'sediment',
+  'spot_test', 'sbn', 'in_num', 's_value', 'p_value', 'bmci', 'vgc', 'watson_k',
   'ash', 'asphaltenes', 'asphaltenes_c5', 'asphaltenes_c7', 'saturates', 'n_paraffins', 'aromatics', 'resins',
-  'density', 'h2s', 'h2s_vapor', 'tan', 'ccai',
+  'density', 'h2s', 'h2s_vapor', 'tan', 'ccai', 'net_energy', 'gross_energy', 'cetane_index', 'cetane_number', 'lubricity', 'oxidation_stability', 'oxidation_stability_h',
   // legacy aliases
   'visc_50', 'al_si', 'mcr',
 ];
@@ -50,17 +50,19 @@ const SPEC_SHORT = {
   vanadium: 'V', nickel: 'Ni', sodium: 'Na', iron: 'Fe',
   alsi: 'Al+Si', al_si: 'Al+Si', aluminium: 'Al', silicon: 'Si',
   calcium: 'Ca', zinc: 'Zn', phosphorus: 'P', potassium: 'K', copper: 'Cu',
-  chlorides: 'Cl', nitrogen: 'N',
-  flash: 'Flash', pour: 'Pour', cloud: 'Cloud', aniline: 'Aniline',
+  organic_chlorides: 'Org Cl', chlorides: 'Cl', nitrogen: 'N', fame: 'FAME',
+  flash: 'Flash', pour: 'Pour', cloud: 'Cloud', cfpp: 'CFPP', aniline: 'Aniline',
   water: 'Water', bsw: 'BS&W', tsp: 'TSP', tsa: 'TSA', tse: 'TSE', sediment: 'Sed (unspec.)',
-  spot_test: 'Spot', sbn: 'SBN', in_num: 'IN', s_value: 'S-val', p_value: 'P-val', bmci: 'BMCI', watson_k: 'Watson K',
+  spot_test: 'Spot', sbn: 'SBN', in_num: 'IN', s_value: 'S-val', p_value: 'P-val', bmci: 'BMCI', vgc: 'VGC', watson_k: 'Watson K',
   asphaltenes_c5: 'C5 Asph', asphaltenes_c7: 'C7 Asph', saturates: 'Saturates', n_paraffins: 'n-Paraffins',
   aromatics: 'Aromatics', resins: 'Resins',
   ash: 'Ash', asphaltenes: 'Asph', h2s: 'H2S', h2s_vapor: 'H2S vap', tan: 'TAN', ccai: 'CCAI',
+  net_energy: 'Net Energy', gross_energy: 'Gross Energy', cetane_index: 'CI', cetane_number: 'CN',
+  lubricity: 'Lubricity', oxidation_stability: 'Ox Stab', oxidation_stability_h: 'Ox Stab (h)',
 };
 
 const TEMP_SPEC_NAMES = new Set([
-  'flash', 'flash point', 'pour', 'pour point', 'cloud', 'cloud point', 'aniline', 'aniline point',
+  'flash', 'flash point', 'pour', 'pour point', 'cloud', 'cloud point', 'cfpp', 'cold filter plugging point', 'aniline', 'aniline point',
 ]);
 
 export function isTempSpecLabel(labelOrKey) {

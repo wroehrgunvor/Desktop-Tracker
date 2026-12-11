@@ -1,6 +1,6 @@
 import { api, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList, t4List } from './util.js';
 import { confirmDialog, openModal } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass, incotermTip } from './colorkey.js';
@@ -20,6 +20,7 @@ let execOpen = null;        // null = auto-open when alerts/delays/timestamps ex
 let delayFormOpen = false;
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
 const expandedLegs = new Map();
+let t4Blank = false;        // "+ Add T4 #" was clicked: an empty box for the next number is showing
 let linkageBlank = false;   // "+ Add linkage" was clicked: an empty box for the next number is showing
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
 
@@ -89,7 +90,7 @@ export function drawerContext() {
 }
 export async function openDrawer(id, target = null, previous = null) {
   if (state.drawerId !== id) {
-    linkageBlank = false; execOpen = null; delayFormOpen = false; milestonesOpen = false;
+    t4Blank = false; linkageBlank = false; execOpen = null; delayFormOpen = false; milestonesOpen = false;
     checklistOpen = false; termOpen.clear(); expandedLegs.clear(); current = null;
     drawerEl().replaceChildren(h('div', { class: 'empty' }, 'Loading movement…'));
   }
@@ -122,6 +123,7 @@ export async function openDrawer(id, target = null, previous = null) {
 
 export function closeDrawer() {
   loadSeq += 1;
+  t4Blank = false;
   linkageBlank = false;
   state.drawerId = null;
   state.drawerMonth = null;
@@ -382,6 +384,41 @@ function renderWarnings() {
       : null))));
 }
 
+/** The movement's T4 nomination numbers, a box each: as many as it needs (one per tank, barge or grade).
+ *  They are saved together in the movement's t4_number text as "A / B / C". */
+function t4Field(m) {
+  const numbers = t4List(m.t4_number);
+  const rows = numbers.length ? [...numbers] : [''];
+  if (t4Blank && numbers.length) rows.push('');
+  const keyOf = (i) => (i === 0 ? 'm.t4_number' : `m.t4_number.${i}`);
+  const typed = () => [...drawerEl().querySelectorAll('.t4-row input')].map((x) => x.value); // what the boxes hold now
+  const saveAll = (values) => {
+    t4Blank = false;
+    const text = t4List(values.join('\n')).join(' / ');
+    if (text === numbers.join(' / ')) { render(); return; } // an empty box taken away again: nothing to save
+    save(`/movements/${m.id}`, { t4_number: text });
+  };
+  const addBox = () => {
+    t4Blank = true;
+    render();
+    drawerEl().querySelector(`[data-key="${keyOf(numbers.length)}"]`)?.focus();
+  };
+  return h('div', { class: 'f span2' },
+    h('label', {}, numbers.length > 1 ? `T4 # (${numbers.length})` : 'T4 #'),
+    h('div', { class: 't4s' },
+      rows.map((v, i) => h('div', { class: 't4-row' },
+        textInput(keyOf(i), v, () => saveAll(typed()), { cls: 'mono', placeholder: 'KME-GUN-FUELOIL-000-XXX' }),
+        rows.length > 1 ? h('button', {
+          class: 'btn xs', tabindex: -1, title: v ? `Remove T4 # ${v} from this movement` : 'Take this empty box away',
+          onclick: () => saveAll(typed().filter((_, j) => j !== i)),
+        }, '✕') : null)),
+      h('button', {
+        class: 'linkbtn small', dataset: { key: 'm.t4_number.add' },
+        title: 'Add another T4 nomination number to this movement, for example one per tank, barge or grade',
+        onclick: addBox,
+      }, '+ Add T4 #')));
+}
+
 /** The movement's linkage numbers, a box each: as many as it needs (one per grade, one for product in transit).
  *  They are saved together in the movement's linkage text as "A / B / C". */
 function linkageField(m) {
@@ -435,7 +472,7 @@ function renderFields() {
       field('Location', selectInput('m.location', meta.locations, m.location, saveField('location'))),
       field('Transport (vessel / barge / cars)', textInput('m.transport', m.transport, saveField('transport'), { placeholder: 'TBN' }), 'span2'),
       field('Inspector', selectInput('m.inspector', meta.inspectors, m.inspector, saveField('inspector'), { blank: true })),
-      field('T4 #', textInput('m.t4_number', m.t4_number, saveField('t4_number'), { cls: 'mono', placeholder: 'KME-GUN-FUELOIL-000-XXX' }), 'span2'),
+      t4Field(m),
       linkageField(m),
       field('Description', areaInput('m.description', m.description, saveField('description'), rowsFor(m.description)), 'span2'),
       field('Notes', areaInput('m.notes', m.notes, saveField('notes'), rowsFor(m.notes)), 'span2'),

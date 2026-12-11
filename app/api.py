@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (
     blending, bostco, bostco_dock_log, bostco_topology, coa, config, db, domain,
-    export_xlsx, import_review as ir, intake, lists, mailread, platts_specs, sharing, vault,
+    export_xlsx, import_review as ir, intake, lists, mailread, platts_specs, pooling, sharing, vault,
 )
 from .backup import BackupEngine
 from .blend_math import SEDIMENT_LABELS, VISC_TEMP_KEYS, synthetic_sediment
@@ -33,6 +33,7 @@ from .constants import (
     API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, BOSTCO_CORRIDOR_IDS,
     DELAY_CATEGORIES, DELAY_CATEGORY_LABELS, INCOTERM_INFO, SIDES, STAGES, UNIT_TYPES, UNITS,
     api_from_sg, bbl_per_mt, default_bbl_per_unit, default_nominal_shell, default_unit_type, linkage_list, parse_term,
+    t4_list,
 )
 
 log = logging.getLogger("tracker.api")
@@ -263,7 +264,7 @@ FIELDS = {
         "location": _enum("locations", False),
         "description": ("text", None, True),
         "transport": ("text", None, True),
-        "t4_number": ("upper", None, True),
+        "t4_number": ("t4s", None, True),
         "linkage": ("linkages", None, True),
         "inspector": _enum("inspectors"),
         "notes": ("text", None, True),
@@ -388,6 +389,8 @@ def clean(table: str, data: dict, required=()) -> dict:
                 value = 1 if value in (True, 1, "1", "true", "True", "yes") else 0
             elif kind == "upper":
                 value = str(value).upper()
+            elif kind == "t4s":  # as many T4 nomination numbers as the movement needs, kept as "A / B / C"
+                value = " / ".join(t4_list(value)) or None
             elif kind == "linkages":  # as many numbers as the movement needs, kept as "A / B / C"
                 value = " / ".join(linkage_list(value)) or None
             elif kind == "enum":
@@ -4291,7 +4294,7 @@ def charybdis_evaluate(payload: dict = Body(...)):
     excl_mid = payload.get("movement_id")
     blend_mode = str(payload.get("blend_mode") or "in_tank")
     raw_comps = _study_components(payload.get("components") or [])
-    has_tank_comp = any(str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") for c in raw_comps)
+    has_tank_comp = any(str(c.get("source_kind") or "").upper() in ("TANK", "HEEL") and c.get("tank_id") for c in raw_comps)
 
     recv_tank = None
     similar_blends = None
@@ -4519,7 +4522,7 @@ def charybdis_similar_blends(payload: dict = Body(...)):
 def _apply_study_tank_context(components, tanks_map, blend_mode):
     if blend_mode != "what_if":
         for c in components:
-            if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id") in tanks_map:
+            if str(c.get("source_kind") or "").upper() in ("TANK", "HEEL") and c.get("tank_id") in tanks_map:
                 tank = tanks_map[c["tank_id"]]
                 for k in ("above_min_circ_bbl", "projected_bbl", "min_circ", "critical_heel", "pumpable_bbl"):
                     c[f"_{k}"] = tank[k]
@@ -4872,6 +4875,287 @@ def charybdis_optimize(payload: dict = Body(...)):
         "added_tanks": added_tanks,
         "alternatives": alternatives,
         "evaluation_result": eval_out,
+    }
+
+
+def _enrich_staged_plan_with_live_tanks(payload: dict) -> dict:
+    """Fill missing shore-tank capacities, drain floors, opening balances, and COAs from live terminal state."""
+    enriched = copy.deepcopy(payload)
+    pools = enriched.get("pools") or []
+    parcel = enriched.get("parcel") if isinstance(enriched.get("parcel"), dict) else {}
+    parcels = enriched.get("parcels") if isinstance(enriched.get("parcels"), list) else []
+    first_parcel = parcels[0] if (parcels and isinstance(parcels[0], dict)) else parcel
+    target_day = domain.parse_date(
+        enriched.get("target_date") or parcel.get("target_date") or first_parcel.get("target_date")
+    ) or today()
+    need_live = any(
+        isinstance(p, dict) and p.get("tank_id") and (
+            p.get("use_live_tank")
+            or p.get("gross_safe_fill") is None
+            or not p.get("opening_specs")
+        )
+        for p in pools
+    )
+    if not need_live:
+        return enriched
+    with db.session() as conn:
+        ds = domain.load(conn)
+    tanks_map = _tank_context_map(ds, target_day, today())
+    for p in pools:
+        if not isinstance(p, dict):
+            continue
+        tid = str(p.get("tank_id") or "")
+        tk = tanks_map.get(tid)
+        if not tk:
+            continue
+        if p.get("gross_safe_fill") is None and tk.get("gross_safe_fill") is not None:
+            p["gross_safe_fill"] = tk["gross_safe_fill"]
+        if p.get("critical_heel") is None and tk.get("critical_heel") is not None:
+            p["critical_heel"] = tk["critical_heel"]
+        if p.get("min_circ") is None and tk.get("min_circ") is not None:
+            p["min_circ"] = tk["min_circ"]
+        if p.get("opening_bbl") is None and tk.get("projected_bbl") is not None:
+            p["opening_bbl"] = max(0.0, float(tk["projected_bbl"]))
+        if not p.get("grade") and tk.get("grade"):
+            p["grade"] = tk["grade"]
+        if not p.get("opening_specs") and tk.get("coa") and tk["coa"].get("specs"):
+            p["opening_specs"] = copy.deepcopy(tk["coa"]["specs"])
+            p["coa_id"] = tk["coa"].get("id")
+    return enriched
+
+
+@app.post("/api/charybdis/staged/evaluate")
+def charybdis_staged_evaluate(payload: dict = Body(...)):
+    """Evaluate a multi-stage pooling plan (incoming streams -> intermediate tanks -> 1..K outgoing parcels)."""
+    try:
+        enriched = _enrich_staged_plan_with_live_tanks(payload)
+        return pooling.evaluate_staged_plan(enriched)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@app.post("/api/charybdis/staged/optimize")
+def charybdis_staged_optimize(payload: dict = Body(...)):
+    """Jointly optimize receipts, optional bypass, and intermediate draws across 1..K outgoing parcels."""
+    try:
+        enriched = _enrich_staged_plan_with_live_tanks(payload)
+        return pooling.optimize_staged_plan(
+            enriched,
+            objective=str(payload.get("objective") or "max_margin"),
+            giveaway_spec=str(payload.get("giveaway_spec") or "sulfur"),
+            avoid_high_compat_risk=bool(payload.get("avoid_high_compat_risk", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@app.post("/api/charybdis/staged/materialize")
+def charybdis_staged_materialize(payload: dict = Body(...)):
+    """Save a Staged Plan into the Blends Library as linked Stage 1 In-Tank blends + 1..K Stage 2 Inline Out parcels."""
+    t = today()
+    enriched = _enrich_staged_plan_with_live_tanks(payload)
+    plan = pooling.normalize_staged_plan(enriched)
+    ev = pooling.evaluate_staged_plan(plan)
+    if ev["summary"]["parcel_gross_bbl"] <= 1e-6:
+        raise HTTPException(422, "Set positive draws or bypass volumes before saving linked blends.")
+
+    base_name = plan["name"] or "Staged Blend Plan"
+    default_date = plan["target_date"] or t.isoformat()
+    status = str(payload.get("status") or "potential").strip().lower()
+    if status not in BLEND_STATUSES:
+        status = "potential"
+
+    feeds = plan["feeds"]
+    pools = plan["pools"]
+    parcels = plan["parcels"]
+    receipts = plan["flows"]["receipts"]
+    bypass = plan["flows"]["bypass"]
+    draws = plan["flows"]["draws"]
+
+    saved_intermediates: list[dict] = []
+    pool_link_meta: dict[int, dict] = {}
+    saved_parcel_ids: list[int] = []
+
+    with db.session() as conn:
+        with _writing(conn):
+            for l, p in enumerate(pools):
+                pr = ev["pools"][l]
+                if pr["post_receipt_gross_bbl"] <= 1e-6:
+                    continue
+                is_real_tank = bool(conn.execute("SELECT 1 FROM tanks WHERE id=?", (p["tank_id"],)).fetchone())
+                stage1_comps: list[dict] = []
+                if p["opening_bbl"] > 1e-6:
+                    stage1_comps.append({
+                        "source_kind": "HEEL" if is_real_tank else "ADHOC",
+                        "tank_id": p["tank_id"] if is_real_tank else None,
+                        "coa_id": p.get("coa_id") if is_real_tank else None,
+                        "label": f"{p['label']} Heel",
+                        "volume_bbl": round(p["opening_bbl"], 2),
+                        "input_qty": round(p["opening_bbl"], 2),
+                        "input_unit": "BBL",
+                        "is_fixed": True,
+                        "cost_per_bbl": p["opening_cost_per_bbl"],
+                        "solvency_role": p["opening_solvency_role"],
+                        "specs": copy.deepcopy(p["opening_specs"]),
+                    })
+                for i, f in enumerate(feeds):
+                    x_il = receipts[i][l]
+                    if x_il > 1e-6:
+                        stage1_comps.append({
+                            "source_kind": f["source_kind"],
+                            "tank_id": f.get("tank_id"),
+                            "delivery_unit_id": f.get("delivery_unit_id"),
+                            "coa_id": f.get("coa_id"),
+                            "source_blend_id": f.get("source_blend_id"),
+                            "source_forecast_id": f.get("source_forecast_id"),
+                            "source_evidence": f.get("source_evidence"),
+                            "label": f["label"],
+                            "volume_bbl": round(x_il, 2),
+                            "input_qty": round(x_il, 2),
+                            "input_unit": "BBL",
+                            "cost_per_bbl": f["cost_per_bbl"],
+                            "solvency_role": f["solvency_role"],
+                            "specs": copy.deepcopy(f["specs"]),
+                        })
+
+                inter_payload = {
+                    "name": f"{base_name} · Stage 1 ({p['label']})"[:100],
+                    "status": status,
+                    "blend_mode": "in_tank" if is_real_tank else "what_if",
+                    "target_date": default_date,
+                    "location": plan["location"],
+                    "receiving_tank_id": p["tank_id"] if is_real_tank else None,
+                    "target_grade": p.get("grade") or parcels[0].get("target_grade"),
+                    "spec_profile": parcels[0]["spec_profile"],
+                    "custom_limits": parcels[0]["custom_limits"],
+                    "target_total_bbl": round(pr["post_receipt_gross_bbl"], 2),
+                    "model_config": plan["model_config"],
+                    "delivery_temp_f": parcels[0]["delivery_temp_f"],
+                    "notes": (
+                        f"Staged Plan intermediate pool {p['label']}. Drawable: {pr['drawable_bbl']:,.0f} bbl · "
+                        f"Total planned draw: {pr['draw_bbl']:,.0f} bbl · Ending stock: {pr['ending_bbl']:,.0f} bbl."
+                    ),
+                    "components": stage1_comps,
+                }
+                vals, comps, pred = _clean_blend_payload(conn, inter_payload)
+                vals["blend_code"] = domain.next_blend_code(conn, vals["target_date"])
+                bid = _insert(conn, "blends", vals)
+                for c in comps:
+                    c_row = {k: v for k, v in c.items() if not k.startswith("_")}
+                    c_row["blend_id"] = bid
+                    _insert(conn, "blend_components", c_row)
+                _capture_forecast(conn, bid, vals, pred, timing="saved")
+                latest_f = _latest_forecast(conn, bid)
+                fid = latest_f["id"] if latest_f else None
+                saved_intermediates.append({
+                    "id": bid,
+                    "blend_code": vals["blend_code"],
+                    "name": vals["name"],
+                    "tank_id": p["tank_id"],
+                })
+                pool_link_meta[l] = {
+                    "bid": bid,
+                    "fid": fid,
+                    "blend_code": vals["blend_code"],
+                    "label": p["label"],
+                    "drawable_bbl": pr["drawable_bbl"],
+                    "delivered_cost_per_bbl": pr["delivered_cost_per_bbl"],
+                    "predicted_specs": pred["predicted_specs"],
+                }
+
+            # Stage 2: Create an Inline Out blend for each active outgoing parcel j
+            for j, pr_cfg in enumerate(parcels):
+                pe = ev["parcels"][j]
+                if pe["gross_bbl"] <= 1e-6:
+                    continue
+                parcel_comps: list[dict] = []
+                used_codes: list[str] = []
+                for l, p in enumerate(pools):
+                    y_lj = draws[l][j]
+                    if y_lj > 1e-6 and l in pool_link_meta:
+                        meta = pool_link_meta[l]
+                        other_draws = sum(draws[l][m] for m in range(len(parcels)) if m != j)
+                        avail_for_j = max(y_lj, meta["drawable_bbl"] - other_draws)
+                        used_codes.append(meta["blend_code"])
+                        parcel_comps.append({
+                            "source_kind": "BLEND",
+                            "source_blend_id": meta["bid"],
+                            "source_forecast_id": meta["fid"],
+                            "source_evidence": "predicted",
+                            "label": f"{meta['blend_code']} · {meta['label']}",
+                            "volume_bbl": round(y_lj, 2),
+                            "input_qty": round(y_lj, 2),
+                            "input_unit": "BBL",
+                            "max_bbl": round(avail_for_j, 2),
+                            "cost_per_bbl": meta["delivered_cost_per_bbl"],
+                            "specs": copy.deepcopy(meta["predicted_specs"]),
+                        })
+
+                for i, f in enumerate(feeds):
+                    z_ij = bypass[i][j]
+                    if z_ij > 1e-6:
+                        other_byp = sum(bypass[i][m] for m in range(len(parcels)) if m != j) + sum(receipts[i])
+                        avail_byp = max(z_ij, f["avail_bbl"] - other_byp)
+                        parcel_comps.append({
+                            "source_kind": f["source_kind"],
+                            "tank_id": f.get("tank_id"),
+                            "delivery_unit_id": f.get("delivery_unit_id"),
+                            "coa_id": f.get("coa_id"),
+                            "source_blend_id": f.get("source_blend_id"),
+                            "source_forecast_id": f.get("source_forecast_id"),
+                            "source_evidence": f.get("source_evidence"),
+                            "label": f"{f['label']} (Bypass)",
+                            "volume_bbl": round(z_ij, 2),
+                            "input_qty": round(z_ij, 2),
+                            "input_unit": "BBL",
+                            "max_bbl": round(avail_byp, 2),
+                            "cost_per_bbl": f["cost_per_bbl"],
+                            "solvency_role": f["solvency_role"],
+                            "specs": copy.deepcopy(f["specs"]),
+                        })
+
+                suffix = "Final Parcel" if (len(parcels) == 1 and pr_cfg["name"] == base_name) else pr_cfg["name"]
+                parcel_payload = {
+                    "name": f"{base_name} · {suffix}"[:100],
+                    "status": status,
+                    "blend_mode": "inline_out",
+                    "target_date": pr_cfg["target_date"] or default_date,
+                    "location": pr_cfg["location"] or plan["location"],
+                    "target_grade": pr_cfg.get("target_grade"),
+                    "spec_profile": pr_cfg["spec_profile"],
+                    "custom_limits": pr_cfg["custom_limits"],
+                    "target_total_bbl": round(pe["gross_bbl"], 2),
+                    "sell_price_per_bbl": pr_cfg["sell_price_per_bbl"],
+                    "sell_price_per_mt": pr_cfg["sell_price_per_mt"],
+                    "delivery_temp_f": pr_cfg["delivery_temp_f"],
+                    "econ_sliders": pr_cfg["econ_sliders"],
+                    "model_config": pr_cfg["model_config"],
+                    "notes": (
+                        f"Staged Plan outgoing parcel ({pr_cfg['name']}) linked to {', '.join(used_codes) or 'direct streams'}. "
+                        f"Ending intermediate stock: {ev['summary']['total_ending_bbl']:,.0f} bbl."
+                    ),
+                    "components": parcel_comps,
+                }
+                p_vals, p_comps, p_pred = _clean_blend_payload(conn, parcel_payload)
+                p_vals["blend_code"] = domain.next_blend_code(conn, p_vals["target_date"])
+                p_bid = _insert(conn, "blends", p_vals)
+                for c in p_comps:
+                    c_row = {k: v for k, v in c.items() if not k.startswith("_")}
+                    c_row["blend_id"] = p_bid
+                    _insert(conn, "blend_components", c_row)
+                _capture_forecast(conn, p_bid, p_vals, p_pred, timing="saved")
+                saved_parcel_ids.append(p_bid)
+
+        ds = domain.load(conn)
+        parcel_views = []
+        for p_bid in saved_parcel_ids:
+            p_row = dict(conn.execute("SELECT * FROM blends WHERE id = ?", (p_bid,)).fetchone())
+            parcel_views.append(_blend_view(conn, p_row, ds, t))
+
+    return {
+        "intermediates": saved_intermediates,
+        "parcel_blends": parcel_views,
+        "parcel_blend": parcel_views[0] if parcel_views else None,
     }
 
 

@@ -360,7 +360,7 @@ def build_index(ds) -> dict[str, dict[str, set[int]]]:
     for m in ds.movements.values():
         for k in LINKAGE_RE.findall((m.get("linkage") or "").upper()):
             idx["linkage"].setdefault(k, set()).add(m["id"])
-        for k in T4_RE.findall((m.get("t4_number") or "").upper()):
+        for k in T4_RE.findall((m.get("t4_number") or "").upper().replace("_", "-")):
             idx["t4"].setdefault(re.sub(r"\s+", " ", k).strip(), set()).add(m["id"])
         for d in ds.deals.get(m["id"], []):
             if d.get("trade_number"):

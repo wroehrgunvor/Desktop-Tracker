@@ -43,6 +43,7 @@ SPECS = {
     "flash": ("Flash point", "", (-40, 700)),
     "pour": ("Pour point", "", (-80, 200)),
     "cloud": ("Cloud point", "", (-80, 200)),
+    "cfpp": ("Cold filter plugging point", "", (-80, 150)),
     "aniline": ("Aniline point", "", (-40, 400)),
     "water": ("Water", "vol%", (0, 100)),
     "bsw": ("BS&W", "vol%", (0, 100)),
@@ -65,7 +66,16 @@ SPECS = {
     "p_value": ("P-value (Shell stability)", "", (0.5, 10)),
     "spot_test": ("Spot test (ASTM D4740)", "rating", (1, 5)),
     "bmci": ("BMCI (aromaticity index)", "", (0, 200)),
+    "vgc": ("VGC (viscosity-gravity constant)", "", (0.70, 1.20)),
     "watson_k": ("Watson K factor", "", (8, 15)),
+    "fame": ("FAME content", "wt%", (0, 100)),
+    "net_energy": ("Net specific energy", "MJ/kg", (25, 50)),
+    "gross_energy": ("Gross specific energy", "MJ/kg", (25, 55)),
+    "cetane_index": ("Cetane index", "", (10, 90)),
+    "cetane_number": ("Cetane number", "", (10, 100)),
+    "lubricity": ("Lubricity (WSD @ 60°C)", "µm", (100, 1000)),
+    "oxidation_stability": ("Oxidation stability (ISO 12205)", "g/m³", (0, 500)),
+    "oxidation_stability_h": ("Oxidation stability (EN 15751)", "h", (0, 200)),
     "vanadium": ("Vanadium", "mg/kg", (0, 3000)),
     "sodium": ("Sodium", "mg/kg", (0, 3000)),
     "alsi": ("Aluminium + silicon", "mg/kg", (0, 3000)),
@@ -120,6 +130,8 @@ _ALIASES = {
     "flash": "flash",
     "pour": "pour",
     "cloud": "cloud",
+    "cfpp": "cfpp",
+    "cold filter plugging point": "cfpp",
     "aniline": "aniline",
     "bs&w": "bsw",
     "bsw": "bsw",
@@ -154,10 +166,38 @@ _ALIASES = {
     "d4740": "spot_test",
     "bmci": "bmci",
     "bureau of mines correlation index": "bmci",
+    "vgc": "vgc",
+    "viscosity gravity constant": "vgc",
+    "viscosity-gravity constant": "vgc",
     "watson k": "watson_k",
     "watson factor": "watson_k",
     "uop k": "watson_k",
     "kw": "watson_k",
+    "fame": "fame",
+    "fame content": "fame",
+    "fatty acid methyl ester": "fame",
+    "fatty acid methyl esters": "fame",
+    "biodiesel": "fame",
+    "net specific energy": "net_energy",
+    "net heat of combustion": "net_energy",
+    "lhv": "net_energy",
+    "lower heating value": "net_energy",
+    "gross specific energy": "gross_energy",
+    "gross heat of combustion": "gross_energy",
+    "hhv": "gross_energy",
+    "higher heating value": "gross_energy",
+    "cetane index": "cetane_index",
+    "ci": "cetane_index",
+    "cetane number": "cetane_number",
+    "derived cetane number": "cetane_number",
+    "dcn": "cetane_number",
+    "icn": "cetane_number",
+    "lubricity": "lubricity",
+    "wsd": "lubricity",
+    "wear scar diameter": "lubricity",
+    "oxidation stability": "oxidation_stability",
+    "oxidation stability (en 15751)": "oxidation_stability_h",
+    "en 15751": "oxidation_stability_h",
     "v": "vanadium",
     "na": "sodium",
     "al+si": "alsi",
@@ -208,6 +248,7 @@ _ASSAY_NAMES = [
     ("p_value", r"\bP[\s-]+value\b|\bpeptization\s+value\b|\bSMS[\s-]*1600\b"),
     ("spot_test", r"\bspot\s*(?:test|rating|compatibility|number|no\.?)\b|\bASTM\s*D[\s-]*4740\b"),
     ("bmci", r"\bBMCI\b|bureau\s+of\s+mines\s+correlation\s+index"),
+    ("vgc", r"\bVGC\b|viscosity[\s-]+gravity\s+constant"),
     ("watson_k", r"\b(?:watson|uop)\s*k(?:\s+factor)?\b|\bK_?W\b"),
     ("sediment", rf"\b{_SED}(?:\s+by\s+extraction)?\b"),
     ("asphaltenes", r"\basphaltenes?\b"),
@@ -225,12 +266,21 @@ _NAMES = [
     ("sg", r"\b(?:specific|relative)\s+(?:gravity|density)\b|\bsp\.?\s*gr\b\.?"),
     ("api", r"\bAPI\s*(?:gravity|grav\b\.?|@|at\s+60)|\bgravity\s*,?\s*API\b|°\s*API\b"),
     ("density", r"\bdensity\b"),
+    ("vgc", r"\bVGC\b|viscosity[\s-]+gravity\s+constant|\bASTM\s*D[\s-]*2501\b"),
     ("visc", r"\bviscosity\b|\bvisc\b\.?"),
     ("sulfur", r"\bsul(?:f|ph)ur\b"),
     ("flash", r"\bflash\s*point\b|\bflash\b(?=.*\b(?:PMCC|COC|closed|open)\b)"),
     ("pour", r"\bpour\s*point\b"),
     ("cloud", r"\bcloud\s*point\b"),
+    ("cfpp", r"\bcold\s+filter\s+plugging\s+point\b|\bCFPP\b"),
     ("aniline", r"\baniline\s*point\b"),
+    ("fame", r"\bfatty\s+acid\s+methyl\s+esters?\b|\bFAME\b(?:\s+content)?"),
+    ("net_energy", r"\bnet\s+(?:specific\s+energy|heat\s+of\s+combustion|calorific\s+value)\b|\blower\s+heating\s+value\b"),
+    ("gross_energy", r"\bgross\s+(?:specific\s+energy|heat\s+of\s+combustion|calorific\s+value)\b|\bhigher\s+heating\s+value\b"),
+    ("cetane_index", r"\bcetane\s+index\b"),
+    ("cetane_number", r"\b(?:derived\s+|indicated\s+)?cetane\s+number\b|\bDCN\b"),
+    ("lubricity", r"\blubricity\b|\bwear\s+scar\s+diameter\b|\bWSD\b"),
+    ("oxidation_stability", r"\boxidation\s+stability\b"),
     *_ASSAY_NAMES,
     ("water", r"\bwater\b"),
     ("ash", r"\bash\b"),
@@ -246,7 +296,7 @@ _NAMES = [
     ("iron", r"\biron\b"),
     ("potassium", r"\bpotassium\b"),
     ("copper", r"\bcopper\b"),
-    ("organic_chlorides", r"\borganic\s+(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
+    ("organic_chlorides", r"\b(?:total\s+)?organic\s+(?:halogens?(?:\s+content)?(?:\s+as\s+chlorine)?|ch?lorides?(?:\s+concentration|\s+content)?)\b|\bchlorinated\s+hydrocarbons?\b"),
     ("chlorides", r"\b(?:total\s+)?(?:halogens?\s+as\s+)?ch?lorides?(?:\s+concentration|\s+content)?\b"),
     ("nitrogen", r"\bnitrogen\b"),
     ("tan", r"\bacid\s*(?:number\b|no\.?\b|#)|\bTAN\b"),
@@ -263,11 +313,15 @@ _NOT_A_SPEC = re.compile(
 
 _UNITS = [
     (r"mg\s*KOH\s*/\s*g", "mg KOH/g"),
+    (r"\bMJ\s*/\s*kg\b", "MJ/kg"),
     (r"mg\s*/\s*kg", "mg/kg"),
     (r"\b(?:w?ppm|ppmw|ppm\s*(?:wt|vol|v/v)\.?)\b", "ppm"),
     (r"\bcSt\b|mm[2²]\s*/\s*s", "cSt"),
     (r"kg\s*/\s*m[3³]", "kg/m³"),
+    (r"(?<![kK])g\s*/\s*m[3³]", "g/m³"),
     (r"kg\s*/\s*l\b|g\s*/\s*ml|g\s*/\s*cm[3³]", "kg/L"),
+    (r"(?:µ|μ|\bu)m\b|\bmicrons?\b", "µm"),
+    (r"\bhours?\b|\bhrs?\.?\b", "h"),
     (r"%\s*\(?\s*(?:m/m|mass|wt|w/w)|\b(?:wt|weight|mass|m/m|w/w)\.?\s*%", "wt%"),
     (r"%\s*\(?\s*(?:v/v|vol)|\bvol(?:ume)?\.?\s*%", "vol%"),
     (r"\bmol(?:e)?\.?\s*%|%\s*mol(?:e)?\b", "mol%"),
@@ -310,7 +364,7 @@ _NOISE_PRE = [_METHOD, _PROCEDURE] + _TEST_TEMPS + [
 ]
 _NOISE_POST = [
     re.compile(r"\([^()]*[A-Za-z%][^()]{0,20}\)"),     # (T), (Al+Si), (PMCC), (procedure B), (5g), (10% residue)
-    re.compile(r"\bH2S\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|g\s*/\s*cm[3³]", re.I),
+    re.compile(r"\bH2S\b|mm[2²]\s*/\s*s|kg\s*/\s*m[3³]|(?<![kK])g\s*/\s*m[3³]|g\s*/\s*cm[3³]", re.I),
 ]
 _NUMBER = re.compile(r"(?<![\w.])((?:[<>]=?|[≤≥])?\s*-?(?:\d[\d,]*\.?\d*|\.\d+))(?![\d/]|\.\d)")
 _QUALIFIER = re.compile(r"^(?:[<>]=?|[≤≥=])")
@@ -321,7 +375,7 @@ _SAMPLE = re.compile(r"\bsample\s*(?:id\b|no\.?|number|#)(?:\s*[:#]\s*|\s+)([A-Z
 _REV_TOKEN = (r"(?:rev(?:ision)?\.?|version)\s*(?:no\.?|#)?\s*[:#-]?\s*"
               r"([RV]?\d+(?:\.\d+)*[A-Z]?|[A-Z]\b)")
 _REVISION = re.compile(r"(?:^[ \t]*|\b(?:CO[AQ]|report|certificate)\s+)" + _REV_TOKEN, re.I | re.M)
-_TEMP_VALUE_SPECS = {"flash", "pour", "cloud", "aniline"}
+_TEMP_VALUE_SPECS = {"flash", "pour", "cloud", "cfpp", "aniline"}
 _MGKG_SPECS = {
     "vanadium", "sodium", "alsi", "aluminium", "silicon", "calcium",
     "zinc", "phosphorus", "nickel", "iron", "potassium", "copper", "organic_chlorides", "chlorides", "nitrogen",
@@ -378,6 +432,8 @@ def _spec_on(line: str):
                 return "sediment", ambiguous.start(), ambiguous.end()
             if key == "visc":
                 key = _viscosity_key(line)
+            if key == "oxidation_stability" and re.search(r"\bEN[\s-]*15751\b|\bhours?\b|\bhrs?\.?\b|\b\d+(?:\.\d+)?\s*h\b", line, re.I):
+                key = "oxidation_stability_h"
             if key == "asphaltenes" and re.search(r"\b(?:D[\s-]*6560|IP[\s-]*143)\b", line, re.I):
                 key = "asphaltenes_c7"  # specifically heptane insolubles
             return key, match.start(), match.end()

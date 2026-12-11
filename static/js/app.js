@@ -84,12 +84,21 @@ function setView(view, nested = false, skipLoad = false) {
   for (const v of VIEWS) {
     document.getElementById(`view-${v}`).classList.toggle('active', v === view);
   }
-  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.view === view);
+  for (const b of document.querySelectorAll('#tabs button')) {
+    const current = b.dataset.view === view;
+    b.classList.toggle('active', current);
+    if (current) {
+      b.setAttribute('aria-current', 'page');
+      if (b.parentElement.scrollWidth > b.parentElement.clientWidth) b.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    } else b.removeAttribute('aria-current');
+  }
   const expBtn = document.getElementById('btn-export');
   if (expBtn) {
     const inChy = isCharybdisPopout() || view === 'charybdis';
     const inTerm = isTerminalPopout() || view === 'terminal';
-    expBtn.textContent = inChy ? 'Export Blend .xlsx' : inTerm ? 'Export Delay .xlsx' : 'Export .xlsx';
+    const label = inChy ? 'Export Blend .xlsx' : inTerm ? 'Export Delay .xlsx' : 'Export .xlsx';
+    expBtn.querySelector('span').textContent = label;
+    expBtn.setAttribute('aria-label', label);
     expBtn.title = inChy
       ? 'Download an Excel Blend Sheet (.xlsx) for this Charybdis blend'
       : inTerm

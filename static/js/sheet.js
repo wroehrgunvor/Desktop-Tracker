@@ -2,7 +2,7 @@
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
 import { post, put, upload } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, toast, stageName, linkageList, shortTrade, parseNumber } from './util.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, t4List, toast, stageName, linkageList, shortTrade, parseNumber } from './util.js';
 import { slug, openFields, typeClass, isAdded, incotermTip } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel, pushUndo } from './cells.js';
 import { wireReorder } from './reorder.js';
@@ -31,8 +31,8 @@ function buildCols() {
     { key: 'deal', label: 'Deal', kind: 'open', cls: 'c-deal' },
     { key: 'transport', label: 'Transport', kind: 'text', cls: 'c-transport' },
     { key: 'location', label: 'Location', kind: 'select', cls: 'c-loc', options: () => meta.locations },
-    { key: 't4_number', label: 'T4 #', kind: 'text', cls: 'c-t4' },
-    { key: 'linkage', label: 'Linkage', kind: 'text', cls: 'c-linkage', list: true }, // as many numbers as needed, one per line
+    { key: 't4_number', label: 'T4 #', kind: 'text', cls: 'c-t4', list: t4List }, // as many T4 numbers as needed, one per line
+    { key: 'linkage', label: 'Linkage', kind: 'text', cls: 'c-linkage', list: linkageList }, // as many numbers as needed, one per line
     { key: 'inspector', label: 'Inspector', kind: 'select', cls: 'c-insp', blank: true, options: () => meta.inspectors },
     ...meta.tanks.map((t) => ({ key: `tank:${t.id}`, label: t.id, kind: 'tank', cls: 'c-tank', tank: t.id })),
     { key: 'flags', label: 'To do', kind: 'open', cls: 'c-flags' },
@@ -313,7 +313,13 @@ function moveRow(m, today) {
       // the sheet colours the transport cell by movement type; yellow still wins while it is to be filled in
       case 'transport': return cell(col, open.transport ? 'todo' : type, m.transport || ph('TBN'), m.transport);
       case 'location': return cell(col, `fill loc-${slug(m.location)}`, m.location, m.location); // a long name of your own is cut short: hover shows it
-      case 't4_number': return cell(col, `mono ${open.t4 ? 'todo' : ''}`, m.t4_number ? shortT4(m.t4_number) : ph('T4 #'), m.t4_number);
+      case 't4_number': { // several T4 numbers (one per tank, barge or grade) show one above the other
+        const numbers = t4List(m.t4_number);
+        return cell(col, `mono ${open.t4 ? 'todo' : ''} ${numbers.length > 1 ? 'stack' : ''}`,
+          numbers.length > 1 ? numbers.map((n) => h('div', { class: 't' }, shortT4(n)))
+            : numbers[0] ? shortT4(numbers[0]) : ph('T4 #'),
+          numbers.join('\n'));
+      }
       case 'linkage': { // several numbers (one per grade, or for product in transit) show one above the other
         const numbers = linkageList(m.linkage);
         if (!numbers.length) return tradeInLinkage(col, m, open.linkage);
@@ -342,11 +348,11 @@ function dayRow(date, count, touched) {
       h('div', { class: 'day-head' },
         h('span', { class: 'day-name' }, fmtDay(date)),
         rel ? h('span', { class: `rel-tag ${rel.toLowerCase()}` }, rel) : null,
+        h('span', { class: 'day-count' }, count ? `${count} movement${count === 1 ? '' : 's'}` : 'No movements'),
         h('button', {
           class: 'day-add', title: `Add a movement on ${fmtDay(date)}`,
           onclick: (e) => { e.currentTarget.blur(); hooks.add(date); },
         }, '+ Add row'),
-        !count ? h('span', { class: 'day-count' }, 'No movements') : null,
         bal ? h('span', { class: 'eod-label' },
           showBookBeforeGauge ? 'Book closing · pre-gauge' : (date > today ? 'Closing balance · projected' : 'Closing balance')) : null)),
     tanks.map((t, i) => {
@@ -608,7 +614,7 @@ function monthEndRow(ym) {
     ? h('span', { class: 'me-doc-summary', title: me.documents.map((d) => `${d.doc_type}: ${d.filename}`).join('\n') },
         `📎 ${me.doc_count} file${me.doc_count > 1 ? 's' : ''}`,
         me.doc_types?.length ? h('span', { class: 'me-doc-types' }, ` · ${me.doc_types.join(', ')}`) : null)
-    : h('span', { class: 'me-doc-empty' }, 'Drop reconciliation paperwork or click to open');
+    : h('span', { class: 'me-doc-empty' }, 'Drop paperwork here');
 
   const lsLk = me.lsfo_linkage || '';
   const hsLk = me.hsfo_linkage || '';
@@ -656,7 +662,7 @@ function monthEndRow(ym) {
     h('td', { class: 'me-cell me-date', title: `Last calendar day of ${fmtMonthShort(ym)}: ${fmtDate(me.end_date, true)}`, onclick: openMe },
       h('div', { class: 'c' }, fmtDate(me.end_date))),
     h('td', { class: 'me-cell me-stage', onclick: openMe },
-      h('div', { class: 'c' }, h('span', { class: `pill me-pill ${stageCls}` }, me.reconciled ? '✓ Reconciled' : stageLabel))),
+      h('div', { class: 'c' }, h('span', { class: `pill me-pill ${stageCls}` }, stageLabel))),
     h('td', { class: 'me-cell me-type', onclick: openMe },
       h('div', { class: 'c' }, 'Month End')),
     h('td', {
@@ -671,9 +677,9 @@ function monthEndRow(ym) {
       onclick: openMe,
     },
       h('div', { class: 'c me-label-wrap' },
-        h('span', { class: 'me-title' }, `${fmtMonthShort(ym)} Month End`),
-        h('span', { class: 'me-sub' }, 'BOSTCO gauges'),
+        h('span', { class: 'me-title' }, fmtMonthShort(ym)),
         varPill,
+        !varPill && !noteSnippet ? h('span', { class: 'me-sub' }, 'BOSTCO gauges') : null,
         noteSnippet ? h('span', { class: 'me-note-snip' }, noteSnippet) : null)),
     h('td', { class: 'me-cell me-paperwork', colspan: 2, onclick: openMe },
       h('div', { class: 'c me-pw-wrap' },
@@ -864,7 +870,15 @@ export function renderSheet(view) {
 
   const body = h('tbody', {}, bodyRows);
   const colgroup = h('colgroup', {}, cols.map((c) => h('col', { class: c.cls || 'c-open' })));
-  setChildren(host, h('table', { class: 'grid sheet' }, colgroup, head, body));
+  setChildren(host, h('table', { class: 'grid sheet', 'aria-label': 'Movement schedule and closing balances' }, colgroup, head, body));
+  if (!state.board.movements.length && view.withToday) {
+    host.append(h('div', { class: 'first-movement' },
+      h('div', {},
+        h('h3', {}, 'No movements scheduled'),
+        h('p', {}, 'Start a row for today or drop a deal recap here to review it.'),
+        h('button', { class: 'btn primary', onclick: () => hooks.add(today) }, '+ Add movement'),
+        h('button', { class: 'btn', onclick: () => document.getElementById('btn-read').click() }, 'Read email / PDF'))));
+  }
   paint();
 }
 
@@ -893,10 +907,14 @@ function barValue(m, col) {
   return (m[col.key] || '').replace(/\n/g, ' ⏎ ') || 'empty';
 }
 
-/** What Ctrl+C takes from a cell: the whole value, not the short form the board shows. In the Linkage cell that is
- *  the number on the line that was clicked (a trade number in full, while there is no linkage yet), or every number
- *  in the cell, one per line, when no one line was clicked. */
+/** What Ctrl+C takes from a cell: the whole value, not the short form the board shows. In the T4 # or Linkage
+ *  cell that is the number on the line that was clicked (or a trade number in full, while there is no linkage yet),
+ *  or every number in the cell, one per line, when no one line was clicked. */
 function copyValue(m, col, td, line) {
+  if (col.key === 't4_number') {
+    const numbers = t4List(m.t4_number);
+    return numbers[line] || numbers.join('\n');
+  }
   if (col.key === 'linkage') {
     const numbers = linkageList(m.linkage);
     const list = numbers.length ? numbers : m.deals.map((d) => (d.trade_number || '').trim());
@@ -921,8 +939,11 @@ function renderBar() {
     ? h('button', { class: 'btn xs', title: `Undo: ${undoLabel()} (Ctrl+Z)`, onclick: press(undo) }, '↶ Undo')
     : null;
   if (!m || !col || !rowIds.includes(m.id)) {
+    const shortcut = (key, label) => h('span', {}, h('kbd', {}, key), label);
     setChildren(bar,
-      h('span', { class: 'val muted' }, 'Click a cell and type to change it, as in the spreadsheet. Enter moves down, Tab moves across, Esc cancels.'),
+      h('span', { class: 'val muted shortcuts' },
+        'Click a cell to edit', shortcut('Enter', 'Move down'), shortcut('Tab', 'Move across'),
+        shortcut('Esc', 'Cancel'), shortcut('N', 'New movement'), shortcut('?', 'All shortcuts')),
       undoBtn);
     return;
   }

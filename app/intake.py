@@ -22,7 +22,7 @@ from datetime import date, datetime, time, timedelta
 from . import domain, vault
 from .constants import (
     FINAL_REPORT, INCOTERMS, INSPECTOR_UPDATE, PRE_GAUGE_STAGES, T4_RE, TRADE_RE, contract_bbl,
-    trade_core,
+    t4_list, trade_core,
 )
 from .mailread import Message
 
@@ -943,11 +943,11 @@ def _t4_candidates(ds, t: T4Nom, reference: date) -> list[dict]:
 
 
 def _t4_changes(ds, m: dict, t: T4Nom, p: Proposal) -> None:
-    current = (m.get("t4_number") or "").strip()
-    if t.number and t.number not in current.upper():
-        p.changes.append(Change("t4.number", "T4 #", current or "blank",
-                                f"{current} / {t.number}" if current else t.number,
-                                ops=[("movement", {"t4_number": f"{current} / {t.number}" if current else t.number})]))
+    existing = t4_list(m.get("t4_number"))
+    if t.number and t.number.upper() not in existing:
+        next_t4 = " / ".join([*existing, t.number.upper()])
+        p.changes.append(Change("t4.number", "T4 #", " / ".join(existing) or "blank", next_t4,
+                                ops=[("movement", {"t4_number": next_t4})]))
     legs = ds.legs.get(m["id"], [])
     for tank, bbl in t.legs.items():
         existing = next((leg for leg in legs if leg["tank_id"] == tank), None)
@@ -1009,7 +1009,7 @@ def _propose_t4(msg, ds, choice, linked_id, today) -> Proposal:
         p.notes.append("None of the nominated events is on one of our tanks, so no tank legs are proposed.")
 
     reference = msg.sent.date() if msg.sent else today
-    carrying = [m for m in ds.movements.values() if t.number and t.number in (m.get("t4_number") or "").upper()]
+    carrying = [m for m in ds.movements.values() if t.number and t.number.upper() in t4_list(m.get("t4_number"))]
     p.candidates = [_candidate(m, f"Already carries {t.number}") for m in carrying]
     if t.number:
         p.candidates += [c for c in _t4_candidates(ds, t, reference)

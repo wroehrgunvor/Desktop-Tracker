@@ -68,6 +68,39 @@ await isolatedSmoke(async ({ main: page, api, base, errors }) => {
   await page.expect(`${apply}.disabled && $('.chy-sens-feedback').textContent.includes('maximum')`, 'updated inventory constraint blocks apply');
   await page.click(`$$('.chy-stream-card')[0].querySelector('.chy-lock-btn')`);
   await page.expect(`!$$('.chy-sensitivity [aria-label="Vary stream"] option').some(o=>o.value==='0')`, 'pinned source excluded');
+
+  // Heel + single incoming stream: included by default, previewable/applicable with Undo, and toggleable off.
+  const heelBlend = await api('/blends', 'POST', {
+    name: 'Heel plus single cutter', quantity_entry_unit: 'BBL',
+    spec_profile: 'CUSTOM', custom_limits: { sulfur: { max: .5 }, visc50: { max: 380 } },
+    target_total_bbl: 50000, blend_mode: 'what_if', target_date: '2026-11-25',
+    components: [
+      { label: 'Tank 200-7 Heel', source_kind: 'HEEL', input_unit: 'BBL', input_qty: 30000, is_fixed: true, min_bbl: 2000,
+        specs: [{ key: 'visc50', value: '320', unit: 'cSt' }, { key: 'sulfur', value: '0.58', unit: 'wt%' }, { key: 'api', value: '12', unit: '°API' }] },
+      { label: 'Cutter Stream', source_kind: 'ADHOC', input_unit: 'BBL', input_qty: 20000,
+        specs: [{ key: 'visc50', value: '28', unit: 'cSt' }, { key: 'sulfur', value: '0.18', unit: 'wt%' }, { key: 'api', value: '24', unit: '°API' }] },
+    ],
+  });
+  assert.ok(heelBlend.id);
+  await page.click("containing('button','Saved Blends & Templates')");
+  await page.expect(`$$('button').filter(b=>b.textContent.trim()==='Open in Studio').length>=2`, 'heel blend listed');
+  await page.evaluate(`(()=>{
+    const btn = $$('button').find(b => b.textContent.trim()==='Open in Studio' && (b.closest('.chy-saved-card, .chy-saved-item, tr, li, div')?.parentElement?.textContent || '').includes('Heel plus single cutter'));
+    (btn || $$('button').filter(b=>b.textContent.trim()==='Open in Studio')[0]).click();
+    return true;
+  })()`);
+  const heelCb = `$('.chy-sensitivity [aria-label="Include heel in sensitivity"]')`;
+  await page.expect(`${heelCb} && ${heelCb}.checked && ${exact} && Number(${exact}.value)===60`, 'heel included in sensitivity by default');
+  assert.ok(await page.evaluate(`$('.chy-sens-volumes tbody tr').textContent.includes('Heel · Varied')`));
+  await enter(exact, '40', 'input');
+  await page.expect(`!${apply}.disabled`, '40% heel scenario feasible');
+  await page.click(apply);
+  await page.expect(`$$('.chy-qty-inp')[0].value==='20000' && $$('.chy-qty-inp')[1].value==='30000'`, 'applied heel + cutter split');
+  await page.click("containing('button','Undo')");
+  await page.expect(`$$('.chy-qty-inp')[0].value==='30000' && $$('.chy-qty-inp')[1].value==='20000'`, 'undo restored heel volume');
+  await page.evaluate(`(()=>{const c=${heelCb}; c.checked=false; c.dispatchEvent(new Event('change')); return true})()`);
+  await page.expect(`!${heelCb}.checked && $('.chy-sensitivity').textContent.includes("Enable 'Include heel'")`, 'unchecking Include heel holds heel fixed');
+
   assert.deepEqual(errors, []);
-  console.log('Studio: multi-stream preview, exact percentage, no mutation before Apply, undo, pair, pinned lot and stale scenario guards passed.');
+  console.log('Studio: multi-stream preview, exact percentage, no mutation before Apply, undo, pair, pinned lot, heel sensitivity and stale scenario guards passed.');
 });

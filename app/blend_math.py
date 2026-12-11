@@ -54,20 +54,23 @@ def walther_visc_at_temp(v1, t1_c, t_target_c, v2=None, t2_c=None, default_slope
     return _cst_from_d7152(_d7152_index(v1) - b * math.log10((t_target_c + 273.15) / (t1_c + 273.15)))
 
 
-def viscosity_at_50(norm, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit"):
-    """Resolve each component before mixing. Do not fit a temperature curve to a reporting bound."""
+def viscosity_at_temp(norm, target_temp_c=50, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit"):
+    """Resolve each component at `target_temp_c` (50°C or 40°C) before mixing. Never fit Walther to a bound."""
+    t_key = VISC_TEMP_KEYS.get(int(target_temp_c), f"visc{int(target_temp_c)}")
+    direct_method = f"at_{int(target_temp_c)}c"
+
     def result(value, evidence, method, temps, values, note=None, b=None):
         return {"value_cst": value, "evidence": evidence, "method": method, "source_temps_c": temps,
-                "source_values_cst": values, "target_temp_c": 50, "walther_slope": b, "note": note}
+                "source_values_cst": values, "target_temp_c": int(target_temp_c), "walther_slope": b, "note": note}
 
-    r = norm.get("visc50")
+    r = norm.get(t_key)
     if r and not r["op"] and .2 < r["num"] < float("inf"):
         ev = r.get("evidence") or "measured"
-        src = result(r["num"], ev, "at_50c", [50], [r["num"]], r.get("visc_note"))
+        src = result(r["num"], ev, direct_method, [int(target_temp_c)], [r["num"]], r.get("visc_note"))
         if ev == "predicted" or "coverage_volume_pct" in r:
             src["coverage_volume_pct"] = r.get("coverage_volume_pct")
         return src
-    pairs = [(t, norm[k]["num"]) for t, k in VISC_TEMP_KEYS.items() if t != 50 and k in norm
+    pairs = [(t, norm[k]["num"]) for t, k in VISC_TEMP_KEYS.items() if t != int(target_temp_c) and k in norm
              and not norm[k]["op"] and .3 < norm[k]["num"] < float("inf")]
     if pairs:
         t, v = pairs[0]
@@ -78,7 +81,7 @@ def viscosity_at_50(norm, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit")
         else:
             method, basis, b = "walther_one_point", "assumed", clean_walther_slope(slope)
         try:
-            translated = round(walther_visc_at_temp(v, t, 50, default_slope=b), 2)
+            translated = round(walther_visc_at_temp(v, t, float(target_temp_c), default_slope=b), 2)
         except OverflowError:
             translated = None
         if translated is not None and math.isfinite(translated):
@@ -86,16 +89,27 @@ def viscosity_at_50(norm, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit")
             return {**result(translated, "estimated", method, [p[0] for p in pairs], [p[1] for p in pairs],
                              f"Walther estimate from {desc} ({basis} B={b:.5g})", b),
                     "source_evidence": [norm[VISC_TEMP_KEYS[t]]["evidence"] for t, _ in pairs]}
-    # Retain Studio's explicit policy for a known-temperature 50°C qualification only.
+    # Retain Studio's explicit policy for a known-temperature qualification only.
     if r and r["op"]:
         factor = ({"half_limit": .5, "zero": 0.}.get(censored_mode, 1.) if r["op"] == "<" else 1.)
         if r["num"] * factor > .2:
-            return result(r["num"] * factor, "assumption", "reported_bound", [50], [r["num"]],
-                          f"50°C reporting bound {r['raw']} cSt used as a planning assumption")
+            return result(r["num"] * factor, "assumption", "reported_bound", [int(target_temp_c)], [r["num"]],
+                          f"{int(target_temp_c)}°C reporting bound {r['raw']} cSt used as a planning assumption")
+    other_temps = tuple(t for t in VISC_TEMP_KEYS if t != int(target_temp_c))
     issues = [*(norm.get("_viscosity_issues") or []),
-              *(f"Censored {t}°C viscosity not used for Walther translation" for t in (40, 100)
+              *(f"Censored {t}°C viscosity not used for Walther translation" for t in other_temps
                 if VISC_TEMP_KEYS[t] in norm and norm[VISC_TEMP_KEYS[t]]["op"])]
     return result(None, "missing", "unavailable", [], [], "; ".join(issues) or None)
+
+
+def viscosity_at_50(norm, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit"):
+    """Resolve each component before mixing. Do not fit a temperature curve to a reporting bound."""
+    return viscosity_at_temp(norm, 50, slope=slope, censored_mode=censored_mode)
+
+
+def viscosity_at_40(norm, slope=DEFAULT_WALTHER_SLOPE, censored_mode="at_limit"):
+    """Resolve each component at 40°C (ISO 8217 Table 1 distillate basis) before mixing."""
+    return viscosity_at_temp(norm, 40, slope=slope, censored_mode=censored_mode)
 
 
 def viscosity_blend_spec(value, basis, sources):

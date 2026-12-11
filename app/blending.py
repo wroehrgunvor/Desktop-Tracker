@@ -22,7 +22,7 @@ from . import coa
 from .blend_math import (
     PLANNING_SG_FALLBACK, SEDIMENT_LABELS, _cst_from_d7152, _cst_from_vbi, _d7152_index, _vbi_from_cst,
     DEFAULT_WALTHER_SLOPE, blend_viscosity, clean_walther_slope, sediment_baselines,
-    synthetic_viscosity_specs, viscosity_at_50, viscosity_blend_spec, walther_visc_at_temp,
+    synthetic_viscosity_specs, viscosity_at_40, viscosity_at_50, viscosity_blend_spec, walther_visc_at_temp,
 )
 from .constants import API_MAX, API_MIN, api_from_sg, bbl_per_mt, default_bbl_per_unit, sg_from_api
 from .platts_specs import (
@@ -188,6 +188,430 @@ EXTRA_PROFILES: dict[str, dict] = {
     },
 }
 
+def _iso_min_api(max_dens: float) -> float:
+    return round(api_from_sg(sg60_from_dens15(max_dens)), 1)
+
+
+def _iso24_residual_profile(
+    code: str,
+    grade: str,
+    *,
+    table: int,
+    sulfur_max: float,
+    visc_min: float,
+    visc_max: float,
+    dens_max: float,
+    ccai_max: float,
+    mcr_max: float,
+    pour_max_c: float,
+    water_max: float,
+    ash_max: float,
+    v_max: float,
+    na_max: float,
+    alsi_max: float,
+    bio: bool = False,
+) -> dict:
+    """Build an ISO 8217:2024 (7th Edition) Table 2, Table 3, or Table 4 residual marine fuel profile."""
+    min_api = _iso_min_api(dens_max)
+    tsp_only = table in (2, 3)
+    sed_rule = (
+        {"key": "tsp", "label": "Total Sediment Potential (TSP)", "unit": "wt%",
+         "max": 0.10, "guard_max": 0.08, "iso_tsp_only": True, "short": "TSP"}
+        if tsp_only else
+        {"key": "sediment", "label": "Total Sediment Aged (TSP/TSA)", "unit": "wt%",
+         "max": 0.10, "guard_max": 0.08, "accept_methods": ("tsp", "tsa"), "short": "Sed"}
+    )
+    v_guard_lo = round(visc_min + max(0.5, 0.05 * (visc_max - visc_min)), 1)
+    v_guard_hi = round(visc_max - max(0.5, 0.05 * (visc_max - visc_min)), 1)
+    s_guard = round(max(0.08, sulfur_max - (0.01 if sulfur_max <= 0.10 else (0.03 if sulfur_max <= 0.50 else 0.15))), 2)
+    tbl_desc = (
+        "Table 2 (≤0.50% S Residual — TSP Only)" if table == 2 else
+        ("Table 3 (Bio-Residual RF — FAME up to 100%, TSP Only)" if table == 3 else
+         "Table 4 (>0.50% S Residual HSFO — TSA or TSP)")
+    )
+    prof: dict[str, Any] = {
+        "code": code,
+        "name": f"ISO 8217:2024 {grade} ({tbl_desc.split(' — ')[0]})",
+        "short_name": f"ISO24 {grade}",
+        "symbols": code,
+        "basis": (f"ISO 8217:2024 {tbl_desc} · {visc_min:g}–{visc_max:g} cSt @ 50°C · "
+                  f"≤{dens_max:g} kg/m³ · ≤{sulfur_max:.2f}% S · CCAI ≤{ccai_max:g}"),
+        "iso_edition": "2024",
+        "iso_table": table,
+        "forbid_hand_blend": False,
+        "require_tsp": tsp_only,
+        "check_ulo": True,
+        "check_organic_chlorides": True,
+        "allow_fame": bio,
+        "fame_max_pct": None if bio else 0.5,
+        "rules": [
+            {"key": "sulfur", "label": "Sulfur", "unit": "wt%", "max": sulfur_max, "guard_max": s_guard, "short": "S"},
+            {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt",
+             "min": visc_min, "max": visc_max, "guard_min": v_guard_lo, "guard_max": v_guard_hi, "short": "Visc"},
+            {"key": "density_api", "label": "Density / API", "max_density": dens_max,
+             "guard_density": round(dens_max - 2.0, 1), "min_api": min_api,
+             "guard_api": round(min_api + 0.3, 1), "short": "API/Dens"},
+            {"key": "ccai", "label": "CCAI", "unit": "", "max": ccai_max, "guard_max": ccai_max - 10.0, "short": "CCAI"},
+            {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.5, "short": "Flash"},
+            {"key": "h2s", "label": "H2S (liquid)", "unit": "mg/kg", "max": 2.00, "guard_max": 1.60, "short": "H2S"},
+            {"key": "tan", "label": "Acid number", "unit": "mg KOH/g", "max": 2.5, "guard_max": 2.1, "short": "TAN"},
+            sed_rule,
+            {"key": "carbon", "label": "Carbon residue (MCR)", "unit": "wt%",
+             "max": mcr_max, "guard_max": round(mcr_max - 1.0, 2), "short": "MCR"},
+            {"key": "pour", "label": "Pour point", "kind": "temp",
+             "max_c": pour_max_c, "guard_max_c": pour_max_c - 3.0, "short": "Pour"},
+            {"key": "water", "label": "Water", "unit": "vol%",
+             "max": water_max, "guard_max": round(water_max - 0.10, 2), "short": "Water"},
+            {"key": "ash", "label": "Ash", "unit": "wt%",
+             "max": ash_max, "guard_max": round(ash_max * 0.85, 3), "short": "Ash"},
+            {"key": "vanadium", "label": "Vanadium", "unit": "mg/kg",
+             "max": v_max, "guard_max": round(v_max * 0.9, 0), "short": "V"},
+            {"key": "sodium", "label": "Sodium", "unit": "mg/kg",
+             "max": na_max, "guard_max": round(na_max * 0.85, 0), "short": "Na"},
+            {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg",
+             "max": alsi_max, "guard_max": round(alsi_max - 8.0, 0), "short": "Al+Si"},
+        ],
+    }
+    return prof
+
+
+def _iso24_distillate_profile(
+    code: str,
+    grade: str,
+    *,
+    visc40_min: float,
+    visc40_max: float,
+    dens_max: float | None,
+    cetane_idx_min: float | None,
+    cetane_num_min: float | None,
+    flash_min_c: float,
+    pour_max_c: float | None,
+    cloud_max_c: float | None,
+    has_tse_water: bool,
+    bio: bool,
+    fame_free: bool = False,
+    sulfur_max: float = 0.10,
+) -> dict:
+    """Build an ISO 8217:2024 (7th Edition) Table 1 distillate or bio-distillate marine fuel profile."""
+    rules: list[dict[str, Any]] = [
+        {"key": "sulfur", "label": "Sulfur (statutory)", "unit": "wt%",
+         "max": sulfur_max, "guard_max": round(max(0.08, sulfur_max - 0.01), 2), "short": "S"},
+        {"key": "visc40", "label": "Viscosity @ 40°C", "unit": "cSt",
+         "min": visc40_min, "max": visc40_max,
+         "guard_min": round(visc40_min + 0.2, 2), "guard_max": round(visc40_max - 0.3, 2), "short": "Visc 40"},
+    ]
+    if dens_max is not None:
+        min_api = _iso_min_api(dens_max)
+        rules.append({"key": "density_api", "label": "Density / API", "max_density": dens_max,
+                      "guard_density": round(dens_max - 3.0, 1), "min_api": min_api,
+                      "guard_api": round(min_api + 0.5, 1), "short": "API/Dens"})
+    if cetane_idx_min is not None:
+        rules.append({"key": "cetane_index", "label": "Cetane index (ISO 4264)", "unit": "",
+                      "min": cetane_idx_min, "guard_min": cetane_idx_min + 1.0, "short": "CI"})
+    if cetane_num_min is not None:
+        rules.append({"key": "cetane_number", "label": "Cetane number", "unit": "",
+                      "min": cetane_num_min, "guard_min": cetane_num_min + 1.0, "short": "CN"})
+    rules.extend([
+        {"key": "flash", "label": "Flash point", "kind": "temp",
+         "min_c": flash_min_c, "guard_min_c": flash_min_c + 2.0, "short": "Flash"},
+        {"key": "h2s", "label": "H2S (liquid)", "unit": "mg/kg", "max": 2.00, "guard_max": 1.60, "short": "H2S"},
+        {"key": "tan", "label": "Acid number", "unit": "mg KOH/g", "max": 0.5, "guard_max": 0.4, "short": "TAN"},
+    ])
+    if has_tse_water:
+        rules.append({"key": "tse", "label": "Total Sediment Existent (TSE)", "unit": "wt%",
+                      "max": 0.10, "guard_max": 0.08, "short": "TSE"})
+    if bio:
+        rules.append({"key": "oxidation_stability_h", "label": "Oxidation stability (EN 15751)", "unit": "h",
+                      "min": 8.0, "guard_min": 9.0, "short": "OxStab"})
+    else:
+        rules.append({"key": "oxidation_stability", "label": "Oxidation stability (ISO 12205)", "unit": "g/m³",
+                      "max": 25.0, "guard_max": 20.0, "short": "OxStab"})
+    rules.append({"key": "carbon", "label": "Carbon residue (MCR)", "unit": "wt%",
+                  "max": 0.30, "guard_max": 0.25, "short": "MCR"})
+    if cloud_max_c is not None:
+        rules.append({"key": "cloud", "label": "Cloud point", "kind": "temp",
+                      "max_c": cloud_max_c, "guard_max_c": cloud_max_c - 2.0, "short": "Cloud"})
+    if pour_max_c is not None:
+        rules.append({"key": "pour", "label": "Pour point (winter)", "kind": "temp",
+                      "max_c": pour_max_c, "guard_max_c": pour_max_c - 2.0, "short": "Pour"})
+    if has_tse_water:
+        rules.append({"key": "water", "label": "Water", "unit": "vol%", "max": 0.30, "guard_max": 0.20, "short": "Water"})
+    rules.extend([
+        {"key": "ash", "label": "Ash", "unit": "wt%", "max": 0.010, "guard_max": 0.008, "short": "Ash"},
+        {"key": "lubricity", "label": "Lubricity (WSD @ 60°C)", "unit": "µm",
+         "max": 520.0, "guard_max": 480.0, "short": "Lub"},
+    ])
+    return {
+        "code": code,
+        "name": f"ISO 8217:2024 {grade} (Table 1 {'Bio-Distillate' if bio else 'Distillate'})",
+        "short_name": f"ISO24 {grade}",
+        "symbols": code,
+        "basis": (f"ISO 8217:2024 Table 1 · {visc40_min:g}–{visc40_max:g} cSt @ 40°C · "
+                  + (f"≤{dens_max:g} kg/m³ · " if dens_max else "")
+                  + ("FAME up to 100%" if bio else ("Free of FAME" if fame_free else "FAME ≤0.5% de minimis"))),
+        "iso_edition": "2024",
+        "iso_table": 1,
+        "fuel_type": "distillate",
+        "forbid_hand_blend": False,
+        "require_tsp": False,
+        "check_ulo": False,
+        "check_organic_chlorides": True,
+        "allow_fame": bio,
+        "fame_max_pct": None if bio else (0.0 if fame_free else 0.5),
+        "rules": rules,
+    }
+
+
+def _iso10_residual_profile(
+    code: str,
+    grade: str,
+    *,
+    sulfur_max: float,
+    visc_max: float,
+    dens_max: float,
+    ccai_max: float,
+    mcr_max: float,
+    pour_max_c: float,
+    water_max: float,
+    ash_max: float,
+    v_max: float,
+    na_max: float,
+    alsi_max: float,
+) -> dict:
+    """Build an ISO 8217:2010 (4th Edition) Table 2 residual marine fuel profile (no min visc50, TSA or TSP)."""
+    min_api = _iso_min_api(dens_max)
+    return {
+        "code": code,
+        "name": f"ISO 8217:2010 {grade} (4th Ed Table 2)",
+        "short_name": f"ISO10 {grade}",
+        "symbols": code,
+        "basis": (f"ISO 8217:2010 (4th Ed) Table 2 · ≤{visc_max:g} cSt @ 50°C (no min) · "
+                  f"≤{dens_max:g} kg/m³ · CCAI ≤{ccai_max:g} · TSA or TSP ≤0.10%"),
+        "iso_edition": "2010",
+        "iso_table": 2,
+        "forbid_hand_blend": False,
+        "require_tsp": False,
+        "check_ulo": True,
+        "check_organic_chlorides": False,
+        "allow_fame": False,
+        "fame_max_pct": 0.1,
+        "rules": [
+            {"key": "sulfur", "label": "Sulfur (statutory)", "unit": "wt%",
+             "max": sulfur_max, "guard_max": round(max(0.08, sulfur_max - 0.03), 2), "short": "S"},
+            {"key": "visc50", "label": "Viscosity @ 50°C", "unit": "cSt",
+             "max": visc_max, "guard_max": round(visc_max * 0.95, 1), "short": "Visc"},
+            {"key": "density_api", "label": "Density / API", "max_density": dens_max,
+             "guard_density": round(dens_max - 2.0, 1), "min_api": min_api,
+             "guard_api": round(min_api + 0.3, 1), "short": "API/Dens"},
+            {"key": "ccai", "label": "CCAI", "unit": "", "max": ccai_max, "guard_max": ccai_max - 10.0, "short": "CCAI"},
+            {"key": "flash", "label": "Flash point", "kind": "temp", "min_c": 60.0, "guard_min_c": 62.5, "short": "Flash"},
+            {"key": "h2s", "label": "H2S (liquid)", "unit": "mg/kg", "max": 2.00, "guard_max": 1.60, "short": "H2S"},
+            {"key": "tan", "label": "Acid number", "unit": "mg KOH/g", "max": 2.5, "guard_max": 2.1, "short": "TAN"},
+            {"key": "sediment", "label": "Total Sediment Aged (TSP/TSA)", "unit": "wt%",
+             "max": 0.10, "guard_max": 0.08, "accept_methods": ("tsp", "tsa"), "short": "Sed"},
+            {"key": "carbon", "label": "Carbon residue (MCR)", "unit": "wt%",
+             "max": mcr_max, "guard_max": round(max(0.5, mcr_max - 1.0), 2), "short": "MCR"},
+            {"key": "pour", "label": "Pour point", "kind": "temp",
+             "max_c": pour_max_c, "guard_max_c": pour_max_c - 3.0, "short": "Pour"},
+            {"key": "water", "label": "Water", "unit": "vol%",
+             "max": water_max, "guard_max": round(water_max - 0.10, 2), "short": "Water"},
+            {"key": "ash", "label": "Ash", "unit": "wt%",
+             "max": ash_max, "guard_max": round(ash_max * 0.85, 3), "short": "Ash"},
+            {"key": "vanadium", "label": "Vanadium", "unit": "mg/kg",
+             "max": v_max, "guard_max": round(v_max * 0.9, 0), "short": "V"},
+            {"key": "sodium", "label": "Sodium", "unit": "mg/kg",
+             "max": na_max, "guard_max": round(na_max * 0.85, 0), "short": "Na"},
+            {"key": "alsi", "label": "Al + Si (cat fines)", "unit": "mg/kg",
+             "max": alsi_max, "guard_max": round(alsi_max - 5.0, 0), "short": "Al+Si"},
+        ],
+    }
+
+
+ISO_8217_PROFILES: dict[str, dict] = {
+    # --- ISO 8217:2024 Table 2: Residual Marine Fuels ≤ 0.50% S (VLSFO -0,5 & ULSFO -0,1) ---
+    "ISO24_RMA20_05": _iso24_residual_profile(
+        "ISO24_RMA20_05", "RMA 20-0,5", table=2, sulfur_max=0.50, visc_min=2.0, visc_max=20.0,
+        dens_max=955.0, ccai_max=860.0, mcr_max=10.00, pour_max_c=6.0, water_max=0.30,
+        ash_max=0.070, v_max=150.0, na_max=50.0, alsi_max=40.0,
+    ),
+    "ISO24_RME180_05": _iso24_residual_profile(
+        "ISO24_RME180_05", "RME 180-0,5", table=2, sulfur_max=0.50, visc_min=20.0, visc_max=180.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=15.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMG380_05": _iso24_residual_profile(
+        "ISO24_RMG380_05", "RMG 380-0,5", table=2, sulfur_max=0.50, visc_min=120.0, visc_max=380.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=18.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMK500_05": _iso24_residual_profile(
+        "ISO24_RMK500_05", "RMK 500-0,5", table=2, sulfur_max=0.50, visc_min=150.0, visc_max=500.0,
+        dens_max=1010.0, ccai_max=870.0, mcr_max=20.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMA20_01": _iso24_residual_profile(
+        "ISO24_RMA20_01", "RMA 20-0,1", table=2, sulfur_max=0.10, visc_min=2.0, visc_max=20.0,
+        dens_max=955.0, ccai_max=860.0, mcr_max=10.00, pour_max_c=6.0, water_max=0.30,
+        ash_max=0.070, v_max=150.0, na_max=50.0, alsi_max=40.0,
+    ),
+    "ISO24_RME180_01": _iso24_residual_profile(
+        "ISO24_RME180_01", "RME 180-0,1", table=2, sulfur_max=0.10, visc_min=20.0, visc_max=180.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=15.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMG380_01": _iso24_residual_profile(
+        "ISO24_RMG380_01", "RMG 380-0,1", table=2, sulfur_max=0.10, visc_min=120.0, visc_max=380.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=18.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMK500_01": _iso24_residual_profile(
+        "ISO24_RMK500_01", "RMK 500-0,1", table=2, sulfur_max=0.10, visc_min=150.0, visc_max=500.0,
+        dens_max=1010.0, ccai_max=870.0, mcr_max=20.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0,
+    ),
+    # --- ISO 8217:2024 Table 3: Bio-Residual Marine Fuels (RF, FAME up to 100%, statutory 0.50% S default) ---
+    "ISO24_RF20": _iso24_residual_profile(
+        "ISO24_RF20", "RF 20", table=3, sulfur_max=0.50, visc_min=2.0, visc_max=20.0,
+        dens_max=955.0, ccai_max=860.0, mcr_max=10.00, pour_max_c=6.0, water_max=0.30,
+        ash_max=0.070, v_max=150.0, na_max=50.0, alsi_max=40.0, bio=True,
+    ),
+    "ISO24_RF80": _iso24_residual_profile(
+        "ISO24_RF80", "RF 80", table=3, sulfur_max=0.50, visc_min=20.0, visc_max=80.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=15.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0, bio=True,
+    ),
+    "ISO24_RF180": _iso24_residual_profile(
+        "ISO24_RF180", "RF 180", table=3, sulfur_max=0.50, visc_min=80.0, visc_max=180.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=15.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0, bio=True,
+    ),
+    "ISO24_RF380": _iso24_residual_profile(
+        "ISO24_RF380", "RF 380", table=3, sulfur_max=0.50, visc_min=120.0, visc_max=380.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=18.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0, bio=True,
+    ),
+    "ISO24_RF500": _iso24_residual_profile(
+        "ISO24_RF500", "RF 500", table=3, sulfur_max=0.50, visc_min=380.0, visc_max=500.0,
+        dens_max=1010.0, ccai_max=870.0, mcr_max=20.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0, bio=True,
+    ),
+    # --- ISO 8217:2024 Table 4: Residual Marine Fuels > 0.50% S (HSFO H Grades, statutory 3.50% S default) ---
+    "ISO24_RME180H": _iso24_residual_profile(
+        "ISO24_RME180H", "RME 180H", table=4, sulfur_max=3.50, visc_min=20.0, visc_max=180.0,
+        dens_max=991.0, ccai_max=860.0, mcr_max=15.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.070, v_max=150.0, na_max=50.0, alsi_max=50.0,
+    ),
+    "ISO24_RMG180H": _iso24_residual_profile(
+        "ISO24_RMG180H", "RMG 180H", table=4, sulfur_max=3.50, visc_min=20.0, visc_max=180.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=18.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMG380H": _iso24_residual_profile(
+        "ISO24_RMG380H", "RMG 380H", table=4, sulfur_max=3.50, visc_min=120.0, visc_max=380.0,
+        dens_max=991.0, ccai_max=870.0, mcr_max=18.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMK500H": _iso24_residual_profile(
+        "ISO24_RMK500H", "RMK 500H", table=4, sulfur_max=3.50, visc_min=150.0, visc_max=500.0,
+        dens_max=1010.0, ccai_max=870.0, mcr_max=20.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO24_RMK700H": _iso24_residual_profile(
+        "ISO24_RMK700H", "RMK 700H", table=4, sulfur_max=3.50, visc_min=150.0, visc_max=700.0,
+        dens_max=1010.0, ccai_max=870.0, mcr_max=20.00, pour_max_c=30.0, water_max=0.50,
+        ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0,
+    ),
+    # --- ISO 8217:2024 Table 1: Distillate & Bio-Distillate Marine Fuels (DM & DF Grades) ---
+    "ISO24_DMX": _iso24_distillate_profile(
+        "ISO24_DMX", "DMX", visc40_min=1.4, visc40_max=5.5, dens_max=None,
+        cetane_idx_min=45.0, cetane_num_min=None, flash_min_c=43.0, pour_max_c=None, cloud_max_c=-16.0,
+        has_tse_water=False, bio=False, fame_free=True, sulfur_max=0.10,
+    ),
+    "ISO24_DMA": _iso24_distillate_profile(
+        "ISO24_DMA", "DMA", visc40_min=2.0, visc40_max=6.0, dens_max=890.0,
+        cetane_idx_min=40.0, cetane_num_min=None, flash_min_c=60.0, pour_max_c=-6.0, cloud_max_c=None,
+        has_tse_water=False, bio=False, sulfur_max=0.10,
+    ),
+    "ISO24_DFA": _iso24_distillate_profile(
+        "ISO24_DFA", "DFA", visc40_min=2.0, visc40_max=6.0, dens_max=890.0,
+        cetane_idx_min=None, cetane_num_min=40.0, flash_min_c=60.0, pour_max_c=-6.0, cloud_max_c=None,
+        has_tse_water=False, bio=True, sulfur_max=0.10,
+    ),
+    "ISO24_DMZ": _iso24_distillate_profile(
+        "ISO24_DMZ", "DMZ", visc40_min=3.0, visc40_max=6.0, dens_max=890.0,
+        cetane_idx_min=40.0, cetane_num_min=None, flash_min_c=60.0, pour_max_c=-6.0, cloud_max_c=None,
+        has_tse_water=False, bio=False, sulfur_max=0.10,
+    ),
+    "ISO24_DFZ": _iso24_distillate_profile(
+        "ISO24_DFZ", "DFZ", visc40_min=3.0, visc40_max=6.0, dens_max=890.0,
+        cetane_idx_min=None, cetane_num_min=40.0, flash_min_c=60.0, pour_max_c=-6.0, cloud_max_c=None,
+        has_tse_water=False, bio=True, sulfur_max=0.10,
+    ),
+    "ISO24_DMB": _iso24_distillate_profile(
+        "ISO24_DMB", "DMB", visc40_min=2.0, visc40_max=11.0, dens_max=900.0,
+        cetane_idx_min=35.0, cetane_num_min=None, flash_min_c=60.0, pour_max_c=0.0, cloud_max_c=None,
+        has_tse_water=True, bio=False, sulfur_max=0.50,
+    ),
+    "ISO24_DFB": _iso24_distillate_profile(
+        "ISO24_DFB", "DFB", visc40_min=2.0, visc40_max=11.0, dens_max=900.0,
+        cetane_idx_min=None, cetane_num_min=35.0, flash_min_c=60.0, pour_max_c=0.0, cloud_max_c=None,
+        has_tse_water=True, bio=True, sulfur_max=0.50,
+    ),
+    # --- ISO 8217:2010 (4th Edition) Reference Profiles ---
+    "ISO10_RMA10": _iso10_residual_profile(
+        "ISO10_RMA10", "RMA 10", sulfur_max=0.50, visc_max=10.0, dens_max=920.0, ccai_max=850.0,
+        mcr_max=2.50, pour_max_c=6.0, water_max=0.30, ash_max=0.040, v_max=50.0, na_max=50.0, alsi_max=25.0,
+    ),
+    "ISO10_RMB30": _iso10_residual_profile(
+        "ISO10_RMB30", "RMB 30", sulfur_max=0.50, visc_max=30.0, dens_max=960.0, ccai_max=860.0,
+        mcr_max=10.00, pour_max_c=6.0, water_max=0.50, ash_max=0.070, v_max=150.0, na_max=100.0, alsi_max=40.0,
+    ),
+    "ISO10_RMD80": _iso10_residual_profile(
+        "ISO10_RMD80", "RMD 80", sulfur_max=0.50, visc_max=80.0, dens_max=975.0, ccai_max=860.0,
+        mcr_max=14.00, pour_max_c=30.0, water_max=0.50, ash_max=0.070, v_max=150.0, na_max=100.0, alsi_max=40.0,
+    ),
+    "ISO10_RME180": _iso10_residual_profile(
+        "ISO10_RME180", "RME 180", sulfur_max=0.50, visc_max=180.0, dens_max=991.0, ccai_max=860.0,
+        mcr_max=15.00, pour_max_c=30.0, water_max=0.50, ash_max=0.070, v_max=150.0, na_max=50.0, alsi_max=50.0,
+    ),
+    "ISO10_RMG380": _iso10_residual_profile(
+        "ISO10_RMG380", "RMG 380", sulfur_max=0.50, visc_max=380.0, dens_max=991.0, ccai_max=870.0,
+        mcr_max=18.00, pour_max_c=30.0, water_max=0.50, ash_max=0.100, v_max=350.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO10_RMK700": _iso10_residual_profile(
+        "ISO10_RMK700", "RMK 700", sulfur_max=3.50, visc_max=700.0, dens_max=1010.0, ccai_max=870.0,
+        mcr_max=20.00, pour_max_c=30.0, water_max=0.50, ash_max=0.150, v_max=450.0, na_max=100.0, alsi_max=60.0,
+    ),
+    "ISO10_DMA": {
+        **_iso24_distillate_profile(
+            "ISO10_DMA", "DMA", visc40_min=2.0, visc40_max=6.0, dens_max=890.0,
+            cetane_idx_min=40.0, cetane_num_min=None, flash_min_c=60.0, pour_max_c=-6.0, cloud_max_c=None,
+            has_tse_water=False, bio=False, sulfur_max=1.50,
+        ),
+        "name": "ISO 8217:2010 DMA (4th Ed Table 1)",
+        "short_name": "ISO10 DMA",
+        "basis": "ISO 8217:2010 (4th Ed) Table 1 · 2.0–6.0 cSt @ 40°C · ≤890 kg/m³ · ≤1.50% S · FAME ≤0.1% de minimis",
+        "iso_edition": "2010",
+        "check_organic_chlorides": False,
+        "fame_max_pct": 0.1,
+    },
+    "ISO10_DMB": {
+        **_iso24_distillate_profile(
+            "ISO10_DMB", "DMB", visc40_min=2.0, visc40_max=11.0, dens_max=900.0,
+            cetane_idx_min=35.0, cetane_num_min=None, flash_min_c=60.0, pour_max_c=0.0, cloud_max_c=None,
+            has_tse_water=True, bio=False, sulfur_max=2.00,
+        ),
+        "name": "ISO 8217:2010 DMB (4th Ed Table 1)",
+        "short_name": "ISO10 DMB",
+        "basis": "ISO 8217:2010 (4th Ed) Table 1 · 2.0–11.0 cSt @ 40°C · ≤900 kg/m³ · ≤2.00% S · FAME ≤0.1% de minimis",
+        "iso_edition": "2010",
+        "check_organic_chlorides": False,
+        "fame_max_pct": 0.1,
+    },
+}
+
+EXTRA_PROFILES.update(ISO_8217_PROFILES)
+
 BLEND_PROFILES: dict[str, dict] = {**PLATTS_PROFILES, **EXTRA_PROFILES}
 
 COUNTERPARTY_OVERLAYS: list[dict] = [
@@ -253,12 +677,24 @@ def _profile_envelope(p: dict) -> dict:
         "visc50_max": None,
         "visc50_guard_min": None,
         "visc50_guard_max": None,
+        "visc40_min": None,
+        "visc40_max": None,
         "api_min": None,
         "api_max": None,
         "density_max": None,
+        "ccai_max": None,
         "flash_min_f": None,
         "pour_max_f": None,
         "alsi_max": None,
+        "carbon_max": None,
+        "water_max": None,
+        "ash_max": None,
+        "vanadium_max": None,
+        "sodium_max": None,
+        "h2s_max": None,
+        "tan_max": None,
+        "fame_max": p.get("fame_max_pct"),
+        "organic_chlorides_max": 50.0 if p.get("check_organic_chlorides") else None,
     }
     for r in p.get("rules", []):
         k = r["key"]
@@ -270,6 +706,9 @@ def _profile_envelope(p: dict) -> dict:
             env["visc50_max"] = r.get("max")
             env["visc50_guard_min"] = r.get("guard_min")
             env["visc50_guard_max"] = r.get("guard_max")
+        elif k == "visc40":
+            env["visc40_min"] = r.get("min")
+            env["visc40_max"] = r.get("max")
         elif k == "density_api":
             env["api_min"] = r.get("min_api")
             env["density_max"] = r.get("max_density")
@@ -278,12 +717,14 @@ def _profile_envelope(p: dict) -> dict:
             env["api_max"] = r.get("max")
         elif k == "density":
             env["density_max"] = r.get("max")
+        elif k == "ccai":
+            env["ccai_max"] = r.get("max")
         elif k == "flash" and r.get("min_c") is not None:
             env["flash_min_f"] = round(r["min_c"] * 9.0 / 5.0 + 32.0, 1)
         elif k == "pour" and r.get("max_c") is not None:
             env["pour_max_f"] = round(r["max_c"] * 9.0 / 5.0 + 32.0, 1)
-        elif k == "alsi":
-            env["alsi_max"] = r.get("max")
+        elif k in ("alsi", "carbon", "water", "ash", "vanadium", "sodium", "h2s", "tan", "fame", "organic_chlorides"):
+            env[f"{k}_max"] = r.get("max")
         elif k in SEDIMENT_LABELS:
             for bound in ("min", "max"):
                 if r.get(bound) is not None:
@@ -298,6 +739,10 @@ BLEND_PROFILE_META = [
         "short_name": p["short_name"],
         "symbols": p["symbols"],
         "basis": p["basis"],
+        "iso_edition": p.get("iso_edition"),
+        "iso_table": p.get("iso_table"),
+        "allow_fame": bool(p.get("allow_fame")),
+        "require_tsp": bool(p.get("require_tsp")),
         "forbid_hand_blend": bool(p.get("forbid_hand_blend")),
         "in_platts_deal": p["code"] in PLATTS_PROFILES,
         "envelope": _profile_envelope(p),
@@ -335,6 +780,7 @@ CUSTOM_RULE_CATALOG = {
     "pour": {"label": "Pour point", "kind": "temp", "short": "Pour"},     # bounds entered in °F by default
     "aniline": {"label": "Aniline point", "kind": "temp", "short": "Aniline"},
     "cloud": {"label": "Cloud point", "kind": "temp", "short": "Cloud"},
+    "cfpp": {"label": "Cold Filter Plugging Point (CFPP)", "kind": "temp", "short": "CFPP"},
     "alsi": {"label": "Al + Si (cat fines)", "unit": "mg/kg", "short": "Al+Si"},
     "water": {"label": "Water", "unit": "vol%", "short": "Water"},
     "bsw": {"label": "BS&W", "unit": "vol%", "short": "BS&W"},
@@ -348,9 +794,18 @@ CUSTOM_RULE_CATALOG = {
     "calcium": {"label": "Calcium", "unit": "mg/kg", "short": "Ca"},
     "zinc": {"label": "Zinc", "unit": "mg/kg", "short": "Zn"},
     "phosphorus": {"label": "Phosphorus", "unit": "mg/kg", "short": "P"},
-    "organic_chlorides": {"label": "Organic Chlorides (D7536)", "unit": "mg/kg", "short": "Org Cl"},
+    "organic_chlorides": {"label": "Organic Chlorides (EN 14077 / D7536)", "unit": "mg/kg", "short": "Org Cl"},
     "chlorides": {"label": "Total Chlorides", "unit": "mg/kg", "short": "Cl"},
     "asphaltenes": {"label": "Asphaltenes", "unit": "wt%", "short": "Asph"},
+    "fame": {"label": "FAME Content", "unit": "wt%", "short": "FAME"},
+    "net_energy": {"label": "Net Specific Energy", "unit": "MJ/kg", "short": "Qnp"},
+    "gross_energy": {"label": "Gross Specific Energy", "unit": "MJ/kg", "short": "Qgv"},
+    "vgc": {"label": "Viscosity-Gravity Constant (VGC)", "unit": "", "short": "VGC"},
+    "cetane_index": {"label": "Cetane Index (ISO 4264)", "unit": "", "short": "CI"},
+    "cetane_number": {"label": "Cetane Number", "unit": "", "short": "CN"},
+    "lubricity": {"label": "Lubricity (WSD @ 60°C)", "unit": "µm", "short": "Lub"},
+    "oxidation_stability": {"label": "Oxidation Stability (ISO 12205)", "unit": "g/m³", "short": "OxStab"},
+    "oxidation_stability_h": {"label": "Oxidation Stability (EN 15751)", "unit": "h", "short": "OxStab h"},
     "h2s": {"label": "H2S", "unit": "mg/kg", "short": "H2S"},
     "tan": {"label": "Acid number", "unit": "mg KOH/g", "short": "TAN"},
     "ccai": {"label": "CCAI", "unit": "", "short": "CCAI"},
@@ -519,6 +974,90 @@ def calc_ccai(density_15_kgm3: float, visc50_cst: float) -> float:
     return round(density_15_kgm3 - 140.7 * math.log10(math.log10(visc50_cst + 0.85)) - 80.6, 1)
 
 
+def calc_specific_energy(
+    density_15_kgm3: float,
+    sulfur_wt_pct: float = 0.0,
+    water_vol_pct: float = 0.0,
+    ash_wt_pct: float = 0.0,
+    *,
+    distillate: bool = False,
+    fame_wt_pct: float | None = None,
+) -> dict[str, float] | None:
+    """ISO 8217:2024 Annex J / ISO 8217:2010 Annex E Net & Gross Specific Energy (MJ/kg).
+
+    Per Clause 6.18 & Annex J.1, this empirical density-based equation is valid only for FAME-free
+    petroleum marine fuels (`fame <= 0.5 wt%`); when `fame > 0.5 wt%`, returns `None` because ASTM D240
+    calorimetric determination is required.
+    """
+    if density_15_kgm3 is None or density_15_kgm3 <= 500.0:
+        return None
+    if fame_wt_pct is not None and fame_wt_pct > 0.5:
+        return None
+    rho = float(density_15_kgm3)
+    w_s = max(0.0, float(sulfur_wt_pct or 0.0))
+    w_a = max(0.0, float(ash_wt_pct or 0.0))
+    # Convert water % V/V to % m/m using density of water at 15°C (~999.0 kg/m³)
+    w_w = max(0.0, float(water_vol_pct or 0.0)) * (999.0 / rho)
+    f_hc = max(0.0, 1.0 - 0.01 * (w_w + w_a + w_s))
+    if distillate:
+        q_np = (46.423 - 8.792e-6 * (rho ** 2) + 3.170e-3 * rho) * f_hc + 0.0942 * w_s - 0.02449 * w_w
+        q_gv = (51.916 - 8.792e-6 * (rho ** 2)) * f_hc + 0.0942 * w_s
+    else:
+        q_np = (46.704 - 8.802e-6 * (rho ** 2) + 3.167e-3 * rho) * f_hc + 0.0942 * w_s - 0.02449 * w_w
+        q_gv = (52.190 - 8.802e-6 * (rho ** 2)) * f_hc + 0.0942 * w_s
+    return {"net_mj_kg": round(q_np, 2), "gross_mj_kg": round(q_gv, 2)}
+
+
+def calc_vgc(
+    density_15_kgm3: float,
+    *,
+    visc100_cst: float | None = None,
+    visc50_cst: float | None = None,
+    visc40_cst: float | None = None,
+    walther_slope: float = DEFAULT_WALTHER_SLOPE,
+    fame_wt_pct: float | None = None,
+) -> float | None:
+    """ISO 8217:2024 Clause 7 & Annex K Formula (K.1) / ASTM D2501 Viscosity-Gravity Constant (VGC).
+
+    Characterizes hydrocarbon chemical nature (~0.80 paraffinic, ~0.85 naphthenic, >=0.90 aromatic/cracked)
+    for compatibility & stability screening. Per Annex K, not applicable when FAME > 0.5 wt%.
+    """
+    if density_15_kgm3 is None or density_15_kgm3 <= 500.0:
+        return None
+    if fame_wt_pct is not None and fame_wt_pct > 0.5:
+        return None
+    rho_kgl = float(density_15_kgm3) / 1000.0
+    eta100 = visc100_cst
+    if eta100 is None:
+        if visc50_cst is not None and visc40_cst is not None and visc50_cst > 0.5 and visc40_cst > visc50_cst:
+            # Exact two-point Walther translation to 100°C
+            z40 = math.log10(math.log10(visc40_cst + 0.7))
+            z50 = math.log10(math.log10(visc50_cst + 0.7))
+            slope = (z40 - z50) / (math.log10(323.15) - math.log10(313.15))
+            eta100 = walther_visc_at_temp(visc50_cst, 50.0, 100.0, max(1.2, min(6.5, slope)))
+        elif visc50_cst is not None and visc50_cst > 0.5:
+            eta100 = walther_visc_at_temp(visc50_cst, 50.0, 100.0, walther_slope)
+        elif visc40_cst is not None and visc40_cst > 0.5:
+            eta100 = walther_visc_at_temp(visc40_cst, 40.0, 100.0, walther_slope)
+
+    if eta100 is not None and eta100 > 0.95:
+        log_term = math.log10(eta100 - 0.8)
+        denom = 0.90 - 0.097 * log_term
+        if abs(denom) > 1e-6:
+            return round((rho_kgl - 0.108 - 0.1255 * log_term) / denom, 3)
+
+    # ASTM D2501 40°C correlation fallback when 100°C viscosity is below the Formula (K.1) 0.95 cSt domain
+    eta40 = visc40_cst
+    if eta40 is None and visc50_cst is not None and visc50_cst > 0.5:
+        eta40 = walther_visc_at_temp(visc50_cst, 50.0, 40.0, walther_slope)
+    if eta40 is not None and eta40 > 5.8:
+        log_term40 = math.log10(eta40 - 5.5)
+        denom40 = 0.94 - 0.109 * log_term40
+        if abs(denom40) > 1e-6:
+            return round((rho_kgl - 0.0664 - 0.1154 * log_term40) / denom40, 3)
+    return None
+
+
 def _reading_num(norm: dict, key: str, censored_mode: str = "at_limit") -> float | None:
     r = norm.get(key)
     if not r:
@@ -537,8 +1076,8 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walth
     specs = _parse_specs_list(specs_raw)
     norm = _extract_normalized(specs)
 
-    # Temperature normalization for cloud & aniline (platts_specs._extract_normalized already handles flash & pour)
-    for tkey in ("cloud", "aniline"):
+    # Temperature normalization for cloud, cfpp & aniline (platts_specs._extract_normalized handles flash, pour, cloud, cfpp)
+    for tkey in ("cloud", "cfpp", "aniline"):
         tr = norm.get(tkey)
         if tr and "c_num" not in tr:
             sc = tr.get("scale") or ""
@@ -561,11 +1100,13 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walth
     if dens is None:
         dens = round(dens15_from_sg60(sg), 1)
 
-    # Viscosity resolution at 50°C
+    # Viscosity resolution at 50°C (residual) and 40°C (distillate)
     visc_source = viscosity_at_50(norm, walther_slope, censored_mode)
+    visc40_source = viscosity_at_40(norm, walther_slope, censored_mode)
     # A reporting bound is not a second point on a Walther curve, including
     # when synthetic other-temperature rows are later reused as a component.
     v40 = norm["visc40"]["num"] if "visc40" in norm and not norm["visc40"]["op"] else None
+    v40_eff = v40 if (v40 and v40 > 0.2) else visc40_source["value_cst"]
     v100 = norm["visc100"]["num"] if "visc100" in norm and not norm["visc100"]["op"] else None
 
     return {
@@ -576,12 +1117,15 @@ def _extract_stream_props(specs_raw: Any, censored_mode: str = "at_limit", walth
         "dens15": dens,
         "visc50": visc_source["value_cst"],
         "visc40": v40 if (v40 and v40 > 0.2) else None,
+        "visc40_eff": v40_eff if (v40_eff and v40_eff > 0.2) else None,
+        "visc40_source": visc40_source,
         "visc100": v100 if (v100 and v100 > 0.2) else None,
         "visc_note": visc_source["note"],
         "viscosity_source": visc_source,
         "flash_f": norm["flash"]["f_num"] if "flash" in norm and "f_num" in norm["flash"] else None,
         "pour_f": norm["pour"]["f_num"] if "pour" in norm and "f_num" in norm["pour"] else None,
         "cloud_f": norm["cloud"]["f_num"] if "cloud" in norm and "f_num" in norm["cloud"] else None,
+        "cfpp_f": norm["cfpp"]["f_num"] if "cfpp" in norm and "f_num" in norm["cfpp"] else None,
         "aniline_f": norm["aniline"]["f_num"] if "aniline" in norm and "f_num" in norm["aniline"] else None,
     }
 
@@ -639,20 +1183,28 @@ MASS_SPEC_DEFS = (
     ("h2s", "H2S", "mg/kg", 2),
     ("tan", "Acid number", "mg KOH/g", 2),
     ("asphaltenes", "Asphaltenes", "wt%", 2),
+    ("fame", "FAME Content", "wt%", 2),
+    ("net_energy", "Net Specific Energy", "MJ/kg", 2),
+    ("gross_energy", "Gross Specific Energy", "MJ/kg", 2),
 )
 
 VOL_SPEC_DEFS = (
     ("water", "Water", "vol%", 2),
     ("bsw", "BS&W", "vol%", 2),
+    ("cetane_index", "Cetane Index (ISO 4264)", "", 1),
+    ("cetane_number", "Cetane Number", "", 1),
+    ("lubricity", "Lubricity (WSD @ 60°C)", "µm", 0),
+    ("oxidation_stability", "Oxidation Stability (ISO 12205)", "g/m³", 1),
+    ("oxidation_stability_h", "Oxidation Stability (EN 15751)", "h", 1),
 )
 
 
 def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | None = None, *,
                            model_config: dict | None = None) -> dict:
-    """Evaluate a COA-shaped `specs` list against an effective profile dict (Platts or Custom)."""
+    """Evaluate a COA-shaped `specs` list against an effective profile dict (Platts, ISO 8217, or Custom)."""
     sliders = sliders or {}
     norm = _extract_normalized(specs)
-    for tkey in ("cloud", "aniline"):
+    for tkey in ("cloud", "cfpp", "aniline"):
         tr = norm.get(tkey)
         if tr and "c_num" not in tr:
             sc = tr.get("scale") or ("F" if tr["num"] > 95 else "C")
@@ -663,11 +1215,15 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
             tr["display"] = f"{tr['f_num']:g} °F ({tr['c_num']:g} °C)"
 
     spec_count = sum(1 for k in norm if not k.startswith("_"))
-    _viscosity_scorecard(norm, model_config)
+    rules = profile.get("rules", [])
+    has_v40_rule = any(r["key"] == "visc40" for r in rules)
+    has_v50_rule = any(r["key"] == "visc50" for r in rules)
+    if has_v50_rule or not has_v40_rule:
+        _viscosity_scorecard(norm, model_config, target_temp_c=50)
+    if has_v40_rule:
+        _viscosity_scorecard(norm, model_config, target_temp_c=40)
     rows: list[dict] = []
     extra_alerts: list[dict] = []
-
-    rules = profile.get("rules", [])
     for rule in rules:
         if (rule["key"] == "sediment" and profile.get("require_tsp")
                 and not any(r["key"] == "tsp" for r in rules)):
@@ -739,7 +1295,7 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
             else:
                 tr = norm.get(rkey)
                 if not tr:
-                    if rkey == "visc50" and norm["_viscosity_issues"]:
+                    if rkey in ("visc50", "visc40") and norm["_viscosity_issues"]:
                         extra_alerts.append({"severity": "warning", "code": "visc_temp", "short": "Visc temp",
                                              "text": "; ".join(norm["_viscosity_issues"])})
                     continue
@@ -792,15 +1348,85 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
         p_v = p["num"] if (p and not p["op"]) else None
         if ca_v is not None and ca_v > 30.0 and ((zn_v is not None and zn_v > 15.0) or (p_v is not None and p_v > 15.0)):
             parts = [f"Ca {ca_v:g}"] + ([f"Zn {zn_v:g}"] if zn_v is not None else []) + ([f"P {p_v:g}"] if p_v is not None else [])
+            ulo_24 = profile.get("iso_edition") == "2024"
             rows.append({
                 "key": "ulo",
-                "label": "Used lube oil (Ca/Zn/P)",
+                "label": "Unrefined used lube oil (Ca/Zn/P)" if ulo_24 else "Used lube oil (Ca/Zn/P)",
                 "short": "ULO",
                 "reading": ", ".join(parts) + " mg/kg",
                 "num": ca_v,
-                "limit": "No ULO (Ca≤30 or Zn,P≤15)",
+                "limit": "Absent (Ca≤30 or Zn,P≤15)" if ulo_24 else "No ULO (Ca≤30 or Zn,P≤15)",
                 "status": "fail",
-                "note": "Exceeds ISO 8217 Used Lubricating Oil fingerprint limits",
+                "note": ("Exceeds ISO 8217:2024 Clause 6.16 Unrefined Used Lubricating Oil limits"
+                         if ulo_24 else "Exceeds ISO 8217 Used Lubricating Oil fingerprint limits"),
+            })
+
+    # ISO 8217:2024 Clause 5.3 & 6.17 Organic Chlorides (EN 14077 ≤ 50 mg/kg when reported)
+    if profile.get("check_organic_chlorides") and "organic_chlorides" in norm and not any(
+        r["key"] == "organic_chlorides" for r in rules
+    ):
+        ocr = norm["organic_chlorides"]
+        oc_st, _ = _check_bounds(ocr["num"], ocr["op"], hi=50.0, guard_hi=40.0)
+        rows.append({
+            "key": "organic_chlorides",
+            "label": "Organic Chlorides (EN 14077)",
+            "short": "Org Cl",
+            "reading": f"{ocr['op']}{ocr['num']:g} mg/kg",
+            "num": ocr["num"],
+            "lo": None,
+            "hi": 50.0,
+            "guard_lo": None,
+            "guard_hi": 40.0,
+            "limit": "≤ 50 mg/kg",
+            "status": oc_st,
+            "note": ("Exceeds ISO 8217:2024 Clause 6.17 organic chlorides limit (≤ 50 mg/kg EN 14077)"
+                     if oc_st == "fail" else ("Near ISO 8217:2024 organic chlorides limit (≤ 50 mg/kg)" if oc_st == "warn" else None)),
+        })
+
+    # ISO 8217 Clause 5.1 & 6.9 FAME de minimis (0.5% on 2024 RM/DMA/DMZ/DMB, 0.0% on DMX, 0.1% on 2010; Report on DF/RF)
+    if "fame" in norm and not any(r["key"] == "fame" for r in rules):
+        fr = norm["fame"]
+        fame_max = profile.get("fame_max_pct")
+        if fame_max is not None:
+            f_guard = 0.45 if fame_max >= 0.5 else None
+            f_st, _ = _check_bounds(fr["num"], fr["op"], hi=float(fame_max), guard_hi=f_guard)
+            lim_f_str = "Free of FAME (0%)" if fame_max == 0.0 else f"≤ {fame_max:g} wt% (de minimis)"
+            f_note = None
+            if f_st == "fail":
+                if profile.get("iso_edition") == "2024" and fame_max > 0.0:
+                    f_note = f"Above ISO 8217:2024 de minimis ({lim_f_str}) — classify under DF (Table 1) or RF (Table 3) bio-marine fuel"
+                else:
+                    f_note = f"Above FAME limit ({lim_f_str})"
+            elif f_st == "warn":
+                f_note = f"Near FAME de minimis limit ({lim_f_str})"
+            rows.append({
+                "key": "fame",
+                "label": "FAME Content",
+                "short": "FAME",
+                "reading": f"{fr['op']}{fr['num']:g} wt%",
+                "num": fr["num"],
+                "lo": None,
+                "hi": float(fame_max),
+                "guard_lo": None,
+                "guard_hi": f_guard,
+                "limit": lim_f_str,
+                "status": f_st,
+                "note": f_note,
+            })
+        elif profile.get("allow_fame"):
+            rows.append({
+                "key": "fame",
+                "label": "FAME Content",
+                "short": "FAME",
+                "reading": f"{fr['op']}{fr['num']:g} wt%",
+                "num": fr["num"],
+                "lo": None,
+                "hi": 100.0,
+                "guard_lo": None,
+                "guard_hi": None,
+                "limit": "Report (up to 100%)",
+                "status": "ok",
+                "note": "Reported bio-content per ISO 8217:2024 DF/RF grade",
             })
 
     breaches = [r for r in rows if r["status"] == "fail"]
@@ -809,7 +1435,7 @@ def evaluate_profile_specs(specs: list[dict], profile: dict, sliders: dict | Non
     unverified = [r for r in rows if r["status"] == "unverified"]
     extra_alerts.extend(_unverified_sediment_alert(r) for r in unverified if r["key"] in SEDIMENT_LABELS)
     extra_alerts.extend({"severity": "warning", "code": "visc_temp", "short": "Visc temp", "text": r["note"]}
-                        for r in unverified if r["key"] == "visc50")
+                        for r in unverified if r["key"] in ("visc50", "visc40"))
     overall = "fail" if breaches else ("warn" if warns or unverified or extra_alerts else ("ok" if rows else "pending"))
 
     return {
@@ -922,6 +1548,19 @@ def estimate_stream_composition(comp: dict, props: dict, censored_mode: str = "a
     asph_best = asph_c7 if asph_c7 is not None else (asph_unspec if asph_unspec is not None else asph_c5)
     bmci = _reading_num(norm, "bmci", censored_mode)
     watson_k = _reading_num(norm, "watson_k", censored_mode)
+    vgc_lab = _reading_num(norm, "vgc", censored_mode)
+    fame_val = _reading_num(norm, "fame", censored_mode)
+    stream_vgc = (
+        round(vgc_lab, 3) if vgc_lab is not None else (
+            calc_vgc(
+                dens15,
+                visc100_cst=props.get("visc100"),
+                visc50_cst=visc50,
+                visc40_cst=props.get("visc40"),
+                fame_wt_pct=fame_val,
+            ) if has_density else None
+        )
+    )
 
     scores = {"paraffinic": 0.0, "naphthenic": 0.0, "asphaltenic": 0.0, "aromatic_stabilizer": 0.0}
     lab_clues: list[str] = []
@@ -1023,6 +1662,17 @@ def estimate_stream_composition(comp: dict, props: dict, censored_mode: str = "a
         elif watson_k < 11.2:
             scores["aromatic_stabilizer"] += 2.5
             lab_clues.append(f"Watson K {watson_k:g} (aromatic)")
+
+    if vgc_lab is not None:
+        if vgc_lab <= 0.82:
+            scores["paraffinic"] += 2.5
+            lab_clues.append(f"VGC {vgc_lab:.3g} (paraffinic, ISO 8217 Annex K)")
+        elif 0.83 <= vgc_lab <= 0.87:
+            scores["naphthenic"] += 2.0
+            lab_clues.append(f"VGC {vgc_lab:.3g} (naphthenic, ISO 8217 Annex K)")
+        elif vgc_lab >= 0.90:
+            scores["aromatic_stabilizer"] += 2.5
+            lab_clues.append(f"VGC {vgc_lab:.3g} (aromatic/cracked, ISO 8217 Annex K)")
 
     if p_val is not None and p_val <= 1.25:
         scores["asphaltenic"] += 2.0
@@ -1159,6 +1809,7 @@ def estimate_stream_composition(comp: dict, props: dict, censored_mode: str = "a
         "confidence": confidence,
         "basis": basis,
         "ccai": stream_ccai,
+        "vgc": stream_vgc,
         "est_c7_asphaltenes_range": est_c7_range,
         "clues": (lab_clues + rmg_clues)[:5],
         "warnings": warnings,
@@ -1633,12 +2284,15 @@ def predict_blend(
             "api": round(props["api"], 2),
             "dens15": round(props["dens15"], 1),
             "visc50": props["visc50"],
+            "visc40": props["visc40_eff"],
             "visc_note": props["visc_note"],
             "viscosity_source": props["viscosity_source"],
             "vbi50": round(_vbi_from_cst(props["visc50"]), 3) if props["visc50"] else None,
             "sulfur": _reading_num(props["norm"], "sulfur", cfg["censored_mode"]),
+            "fame": _reading_num(props["norm"], "fame", cfg["censored_mode"]),
             "flash_f": props["flash_f"],
             "pour_f": props["pour_f"],
+            "cfpp_f": props["cfpp_f"],
             "aniline_f": props["aniline_f"],
             "alsi": _reading_num(props["norm"], "alsi", cfg["censored_mode"]),
             "sbn": _reading_num(props["norm"], "sbn", cfg["censored_mode"]),
@@ -1752,12 +2406,36 @@ def predict_blend(
             coverage["visc50"] = round(vr["coverage_volume_pct"], 1)
         blended_specs.append(vr)
 
-    for vkey, vlbl in (("visc40", "Viscosity @ 40°C"), ("visc100", "Viscosity @ 100°C")):
-        v_sub = [c for c in active if c["_props"][vkey] is not None]
-        if v_sub and len(v_sub) == len(active):
-            bv = round(blend_viscosity(((c["volume_bbl"], c["sg"], c["_props"][vkey]) for c in v_sub),
-                                      cfg["visc_basis"]), 2)
-            blended_specs.append({"key": vkey, "label": vlbl, "value": f"{bv:g}", "unit": "cSt", "evidence": "predicted"})
+    b_visc40 = None
+    b_visc100 = None
+    has_v40_profile_rule = any(r["key"] == "visc40" for r in profile.get("rules", []))
+    v40_direct = [c for c in active if c["_props"]["visc40"] is not None]
+    v40_resolved = [c for c in active if c["_props"]["visc40_eff"] is not None]
+    if v40_direct and len(v40_direct) == len(active):
+        b_visc40 = round(blend_viscosity(((c["volume_bbl"], c["sg"], c["_props"]["visc40"]) for c in v40_direct),
+                                         cfg["visc_basis"]), 2)
+        coverage["visc40"] = 100.0
+        blended_specs.append({"key": "visc40", "label": "Viscosity @ 40°C", "value": f"{b_visc40:g}",
+                              "unit": "cSt", "evidence": "predicted"})
+    elif v40_resolved and (has_v40_profile_rule or len(v40_resolved) == len(active)):
+        b_visc40 = round(blend_viscosity(((c["volume_bbl"], c["sg"], c["_props"]["visc40_eff"]) for c in v40_resolved),
+                                         cfg["visc_basis"]), 2)
+        v40_cov = round(100.0 * sum(c["volume_bbl"] for c in v40_resolved) / gross_vol, 1)
+        coverage["visc40"] = v40_cov
+        if has_v40_profile_rule:
+            vr40 = viscosity_blend_spec(b_visc40, cfg["visc_basis"],
+                                        ((c["label"], c["volume_bbl"], c["_props"]["visc40_source"]) for c in active))
+            vr40["key"] = "visc40"
+            vr40["label"] = "Viscosity @ 40°C"
+            blended_specs.append(vr40)
+
+    v100_direct = [c for c in active if c["_props"]["visc100"] is not None]
+    if v100_direct and len(v100_direct) == len(active):
+        b_visc100 = round(blend_viscosity(((c["volume_bbl"], c["sg"], c["_props"]["visc100"]) for c in v100_direct),
+                                          cfg["visc_basis"]), 2)
+        coverage["visc100"] = 100.0
+        blended_specs.append({"key": "visc100", "label": "Viscosity @ 100°C", "value": f"{b_visc100:g}",
+                              "unit": "cSt", "evidence": "predicted"})
 
     for c in active:
         if c["visc_note"]:
@@ -1772,13 +2450,15 @@ def predict_blend(
     zero_trace_keys = {
         "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-        "organic_chlorides", "chlorides", "h2s",
+        "organic_chlorides", "chlorides", "h2s", "fame",
     }
     headline_vals: dict[str, float | None] = {
         "api": b_api,
         "sg": round(b_sg, 4),
         "density": b_dens,
         "visc50": b_visc50,
+        "visc40": b_visc40,
+        "visc100": b_visc100,
         "vbi50": round(b_vbi50, 3) if b_vbi50 is not None else None,
         "visc50_linear": b_visc50_linear,
         "gross_bbl": round(gross_vol, 2),
@@ -1803,8 +2483,11 @@ def predict_blend(
         if pts:
             cov_v = sum(v for v, _, _ in pts)
             is_zero_diluted = cfg["missing_spec_mode"] == "zero_trace" and k in zero_trace_keys and total_mass > 0
+            # Bio-marine blending (ISO 8217:2024 DF/RF): when an active bio-component reports FAME > 0.5%,
+            # petroleum streams without a FAME line dilute FAME by mass at 0 wt%.
+            has_bio_fame = k == "fame" and any(val > 0.5 for _, _, val in pts) and total_mass > 0
             coverage[k] = 100.0 if is_zero_diluted else round(100.0 * cov_v / gross_vol, 1)
-            denom = total_mass if is_zero_diluted else (sum(w for _, w, _ in pts) or 1.0)
+            denom = total_mass if (is_zero_diluted or has_bio_fame) else (sum(w for _, w, _ in pts) or 1.0)
             avg_raw = sum(w * val for _, w, val in pts) / denom
             if k == "sulfur" and abs(float(cfg["sulfur_bias_wt"] or 0.0)) > 1e-6:
                 avg_raw = max(0.0, avg_raw + float(cfg["sulfur_bias_wt"]))
@@ -1866,16 +2549,88 @@ def predict_blend(
     cloud_pts = [(c["volume_bbl"], c["_props"]["cloud_f"]) for c in active if c["_props"]["cloud_f"] is not None]
     if cloud_pts:
         vs = sum(v for v, _ in cloud_pts) or 1.0
+        coverage["cloud"] = round(100.0 * vs / gross_vol, 1)
         idx_avg = sum(v * pour_index(val, "ethyl") for v, val in cloud_pts) / vs
         b_cloud_f = round(pour_from_index(idx_avg, "ethyl"), 1)
         blended_specs.append({"key": "cloud", "label": "Cloud point", "value": f"{b_cloud_f:g}", "unit": "°F"})
         headline_vals["cloud_f"] = b_cloud_f
+        headline_vals["cloud_c"] = round(_f_to_c(b_cloud_f), 1)
 
-    # 7. Derived ISO 8217 CCAI (from blended Density@15C + Refutas Visc@50C)
-    if b_visc50 is not None:
+    cfpp_pts = [(c["volume_bbl"], c["_props"]["cfpp_f"]) for c in active if c["_props"]["cfpp_f"] is not None]
+    if cfpp_pts:
+        vs = sum(v for v, _ in cfpp_pts) or 1.0
+        coverage["cfpp"] = round(100.0 * vs / gross_vol, 1)
+        idx_avg = sum(v * pour_index(val, "ethyl") for v, val in cfpp_pts) / vs
+        b_cfpp_f = round(pour_from_index(idx_avg, "ethyl"), 1)
+        blended_specs.append({"key": "cfpp", "label": "Cold Filter Plugging Point (CFPP)", "value": f"{b_cfpp_f:g}", "unit": "°F"})
+        headline_vals["cfpp_f"] = b_cfpp_f
+        headline_vals["cfpp_c"] = round(_f_to_c(b_cfpp_f), 1)
+
+    # 7. Derived ISO 8217 CCAI, VGC (Annex K), and Specific Energy (Annex J / Clause 6.18)
+    is_distillate_blend = (
+        profile.get("fuel_type") == "distillate"
+        or has_v40_profile_rule
+        or (b_visc50 is None and b_visc40 is not None and b_dens < 910.0)
+    )
+    if b_visc50 is not None and profile.get("fuel_type") != "distillate":
         b_ccai = calc_ccai(b_dens, b_visc50)
         blended_specs.append({"key": "ccai", "label": "CCAI", "value": f"{round(b_ccai):g}", "unit": ""})
         headline_vals["ccai"] = b_ccai
+
+    b_fame = headline_vals.get("fame")
+    vgc_measured = [(c["volume_bbl"], _reading_num(c["_props"]["norm"], "vgc", cfg["censored_mode"])) for c in active]
+    vgc_measured = [(v, val) for v, val in vgc_measured if val is not None]
+    if vgc_measured and len(vgc_measured) == len(active):
+        b_vgc = round(sum(v * val for v, val in vgc_measured) / (gross_vol or 1.0), 3)
+        coverage["vgc"] = 100.0
+    else:
+        b_vgc = calc_vgc(
+            b_dens,
+            visc100_cst=b_visc100,
+            visc50_cst=b_visc50,
+            visc40_cst=b_visc40,
+            walther_slope=cfg["walther_slope"],
+            fame_wt_pct=b_fame,
+        )
+    if b_vgc is not None:
+        blended_specs.append({"key": "vgc", "label": "Viscosity-Gravity Constant (VGC)", "value": f"{b_vgc:.3f}", "unit": ""})
+        headline_vals["vgc"] = b_vgc
+
+    spec_energy = calc_specific_energy(
+        b_dens,
+        sulfur_wt_pct=headline_vals.get("sulfur") or 0.0,
+        water_vol_pct=headline_vals.get("water") or headline_vals.get("bsw") or 0.0,
+        ash_wt_pct=headline_vals.get("ash") or 0.0,
+        distillate=is_distillate_blend,
+        fame_wt_pct=b_fame,
+    )
+    if spec_energy is not None:
+        if "net_energy" not in headline_vals:
+            headline_vals["net_energy"] = spec_energy["net_mj_kg"]
+            blended_specs.append({
+                "key": "net_energy",
+                "label": "Net Specific Energy (ISO 8217 Annex J)",
+                "value": f"{spec_energy['net_mj_kg']:.2f}",
+                "unit": "MJ/kg",
+            })
+        if "gross_energy" not in headline_vals:
+            headline_vals["gross_energy"] = spec_energy["gross_mj_kg"]
+            blended_specs.append({
+                "key": "gross_energy",
+                "label": "Gross Specific Energy (ISO 8217 Annex J)",
+                "value": f"{spec_energy['gross_mj_kg']:.2f}",
+                "unit": "MJ/kg",
+            })
+    elif b_fame is not None and b_fame > 0.5 and "net_energy" not in headline_vals:
+        alerts.append({
+            "severity": "info",
+            "code": "fame_specific_energy",
+            "short": "ASTM D240 energy required",
+            "text": (
+                f"FAME content is {b_fame:g} wt% (>0.5% de minimis): ISO 8217:2024 Clause 6.18 / Annex J "
+                "empirical specific energy equation is not applicable to FAME blends — determine Net/Gross Specific Energy by ASTM D240."
+            ),
+        })
 
     # Metals sum
     mb = coa.metals_breakdown(blended_specs)
@@ -1981,7 +2736,7 @@ def predict_blend(
                 dt_notes.append(f"Pour point ({p_f_blend:g}°F) is only {pour_margin_f:g}°F below {dt_f:g}°F delivery temp — high waxing/gelling risk")
             elif pour_margin_f < 18.0:
                 dt_status = "warn"
-                dt_notes.append(f"Tight pour margin ({pour_margin_f:g}°F above {p_f_blend:g}°F pour; target ≥18°F)")
+                dt_notes.append(f"Tight pour margin ({pour_margin_f:g}°F above {p_f_blend:g}°F pour; ISO 8217 Annex F target ≥18°F / 10°C)")
         if visc_at_dt is not None and visc_at_dt > 600.0:
             if dt_status == "ok":
                 dt_status = "warn"
@@ -2001,6 +2756,23 @@ def predict_blend(
                 "code": "delivery_temp_pumpability",
                 "short": f"{dt_f:g}°F delivery risk",
                 "text": f"Max delivery temp {dt_f:g}°F check: {delivery_temp_check['note']}.",
+            })
+
+    # 8a5. ISO 8217:2024 Annex G Sodium-to-Vanadium ~1:3 low-melting ash stiction advisory
+    v_blend = headline_vals.get("vanadium")
+    na_blend = headline_vals.get("sodium")
+    if v_blend is not None and na_blend is not None and v_blend > 150.0 and na_blend >= 30.0:
+        na_v_ratio = na_blend / v_blend
+        if 0.25 <= na_v_ratio <= 0.42:
+            alerts.append({
+                "severity": "info",
+                "code": "iso_annex_g_na_v",
+                "short": f"Na:V ~1:{v_blend / na_blend:.1f} (Annex G)",
+                "text": (
+                    f"ISO 8217:2024 Annex G note: Sodium ({na_blend:g} mg/kg) to Vanadium ({v_blend:g} mg/kg) "
+                    f"is near the ~1:3 low-melting ash eutectic zone ({na_v_ratio:.2f}), where exhaust valve / "
+                    "turbocharger hot-corrosion stiction can increase."
+                ),
             })
 
     # 8b. Platts USGC 0.5%S Marine Fuel MOC hand-blend prohibition on inline multi-source loads
@@ -2150,6 +2922,7 @@ def predict_blend(
         }
 
     compatibility = _compute_compatibility(active, gross_vol, total_mass, cfg["censored_mode"])
+    compatibility["blend_vgc"] = headline_vals.get("vgc")
 
     for c in enriched:
         c.pop("_props", None)
@@ -2213,23 +2986,28 @@ def solve_two_component_target(
     zero_trace_keys = {
         "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
         "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-        "organic_chlorides", "chlorides", "h2s",
+        "organic_chlorides", "chlorides", "h2s", "fame",
     }
+    has_bio_fame = key == "fame" and any(
+        (_reading_num(p["norm"], "fame", cfg["censored_mode"]) or 0.0) > 0.5 for p in props
+    )
 
     # Build linear equation in v_a (where v_b = var_pool_vol - v_a):
     # Sum_i coeff_i * v_i = 0  =>  coeff_a * v_a + coeff_b * (var_pool_vol - v_a) + fixed_term = 0
     def stream_coeff(idx: int) -> float | None:
         p = props[idx]
         sg = p["sg"]
-        if key == "visc50":
-            if p["visc50"] is None:
+        if key in ("visc50", "visc40"):
+            v_val = p["visc50"] if key == "visc50" else p["visc40_eff"]
+            if v_val is None:
                 return None
-            eff_t = max(0.3, float(target_value) - float(cfg["visc_bias_cst"] or 0.0))
+            bias = float(cfg["visc_bias_cst"] or 0.0) if key == "visc50" else 0.0
+            eff_t = max(0.3, float(target_value) - bias)
             if cfg["visc_basis"] == "linear":
-                return p["visc50"] - eff_t
+                return v_val - eff_t
             if cfg["visc_basis"] == "mass":
-                return sg * (_d7152_index(p["visc50"]) - _d7152_index(eff_t))
-            return _vbi_from_cst(p["visc50"]) - _vbi_from_cst(eff_t)
+                return sg * (_d7152_index(v_val) - _d7152_index(eff_t))
+            return _vbi_from_cst(v_val) - _vbi_from_cst(eff_t)
         if key == "api":
             eff_t = float(target_value) - float(cfg["api_bias"] or 0.0)
             t_sg = sg_from_api(eff_t)
@@ -2242,20 +3020,22 @@ def solve_two_component_target(
             eff_t = float(target_value) - float(cfg["flash_bias_f"] or 0.0)
             m = "ethyl" if cfg["flash_method"] == "min" else cfg["flash_method"]
             return flash_index(p["flash_f"], m, cfg["flash_exponent"]) - flash_index(eff_t, m, cfg["flash_exponent"])
-        if key == "pour":
-            if p["pour_f"] is None:
+        if key in ("pour", "cloud", "cfpp"):
+            t_f = p["pour_f"] if key == "pour" else (p["cloud_f"] if key == "cloud" else p["cfpp_f"])
+            if t_f is None:
                 return None
-            eff_t = float(target_value) - float(cfg["pour_bias_f"] or 0.0)
-            m = "ethyl" if cfg["pour_method"] == "max" else cfg["pour_method"]
-            return pour_index(p["pour_f"], m, cfg["pour_exponent"]) - pour_index(eff_t, m, cfg["pour_exponent"])
-        if key in ("water", "bsw"):
+            eff_t = float(target_value) - (float(cfg["pour_bias_f"] or 0.0) if key == "pour" else 0.0)
+            m = ("ethyl" if cfg["pour_method"] == "max" else cfg["pour_method"]) if key == "pour" else "ethyl"
+            p_exp = cfg["pour_exponent"] if key == "pour" else None
+            return pour_index(t_f, m, p_exp) - pour_index(eff_t, m, p_exp)
+        if key in ("water", "bsw", "cetane_index", "cetane_number", "lubricity", "oxidation_stability", "oxidation_stability_h"):
             val = _reading_num(p["norm"], key, cfg["censored_mode"])
-            if val is None and cfg["missing_spec_mode"] == "zero_trace":
+            if val is None and cfg["missing_spec_mode"] == "zero_trace" and key in ("water", "bsw"):
                 val = 0.0
             return (val - float(target_value)) if val is not None else None
         # Gravimetric concentration targets (sediment excluded above).
         val = _reading_num(p["norm"], key, cfg["censored_mode"])
-        if val is None and cfg["missing_spec_mode"] == "zero_trace" and key in zero_trace_keys:
+        if val is None and ((cfg["missing_spec_mode"] == "zero_trace" and key in zero_trace_keys) or has_bio_fame):
             val = 0.0
         eff_t = float(target_value) - (float(cfg["sulfur_bias_wt"] or 0.0) if key == "sulfur" else 0.0)
         return sg * (val - eff_t) if val is not None else None
@@ -2441,6 +3221,10 @@ def _quantity_issues(components, volumes, pred, blend_mode):
         avail = c.get("available_bbl")
         if avail not in (None, "") and vol > float(avail) + 1e-6:
             issues.append(f"{label}: {vol:,.2f} bbl exceeds available stock {float(avail):,.2f} bbl.")
+        if str(c.get("source_kind") or "").upper() == "HEEL" and c.get("_projected_bbl") is not None:
+            proj = float(c["_projected_bbl"])
+            if vol > proj + 1e-6:
+                issues.append(f"{label}: {vol:,.2f} bbl exceeds projected tank balance {proj:,.2f} bbl.")
         if str(c.get("source_kind") or "").upper() == "TANK" and c.get("tank_id"):
             min_circ = pred["model_config"]["drain_floor_mode"] == "min_circ"
             cap = c.get("_above_min_circ_bbl" if min_circ else "_pumpable_bbl")
@@ -2583,8 +3367,11 @@ def _sensitivity_point(pct, volumes, pred, components, normalized, limits, chart
         markers = [predicted_specs[k] for k in ("calcium", "zinc", "phosphorus") if k in predicted_specs and supported(k)]
         if not evaluate_profile_specs(markers, {"rules": [], "check_ulo": True})["breaches"]:
             other_unverified.append("ulo")
+    for xk in ("organic_chlorides", "fame"):
+        if xk in rows and xk not in limits and not supported(xk):
+            other_unverified.append(xk)
     # A fail computed solely from an incomplete assay is a screen, not proof.
-    chart_key = {"density_api": "density", "flash": "flash_f", "pour": "pour_f"}
+    chart_key = {"density_api": "density", "flash": "flash_f", "pour": "pour_f", "cloud": "cloud_f", "cfpp": "cfpp_f", "aniline": "aniline_f"}
     confirmed_breach = any(r["key"] not in other_unverified and
                            by_key.get(chart_key.get(r["key"], r["key"]), {}).get("status") != "unverified"
                            for r in evaluation["breaches"])
@@ -2599,15 +3386,21 @@ def _sensitivity_point(pct, volumes, pred, components, normalized, limits, chart
 def recipe_sensitivity(components, request, *, current_prediction, whole_railcars=True, **settings):
     """Model a continuous exchange inside the current variable pool, not the target cargo size."""
     mode = request.get("mode", "rest")
+    include_heel = bool(request.get("include_heel"))  # True: include tank heels in variable pool (unless pinned/lot)
     base = current_prediction["components"]
     original = [resolve_component_bbl(c, b, settings.get("target_total_bbl")) for c, b in zip(components, base)]
     adjustable = []
+    has_heel = False
     for i, c in enumerate(components):
         kind = str(c.get("source_kind") or "").strip().upper()
         rail = kind == "RAIL" or str(c.get("input_unit") or "").strip().upper() == "CARS"
         lo, hi = base[i]["min_bbl"], base[i]["max_bbl"]
         pinned = hi is not None and hi == (lo or 0)
-        if not (c.get("is_fixed") or pinned or kind == "HEEL" or (rail and whole_railcars) or float(c.get("lot_bbl") or 0) > 0):
+        if kind == "HEEL":
+            has_heel = True
+            if include_heel and not (pinned or float(c.get("lot_bbl") or 0) > 0):
+                adjustable.append(i)
+        elif not (c.get("is_fixed") or pinned or (rail and whole_railcars) or float(c.get("lot_bbl") or 0) > 0):
             adjustable.append(i)
     b = request.get("comp_b_idx") if mode == "pair" else None
     a = request.get("comp_a_idx")
@@ -2623,14 +3416,16 @@ def recipe_sensitivity(components, request, *, current_prediction, whole_railcar
     limits = _chart_limits(build_effective_profile(settings.get("spec_profile"), settings.get("custom_limits")))
     chart_specs, metric_meta = _chart_metrics(limits)
     result = {"mode": mode, "comp_a_idx": a, "comp_b_idx": b, "adjustable_indices": adjustable,
+              "include_heel": include_heel,
               "current_pct": None, "pool_bbl": 0.0, "total_bbl": sum(original), "current": None, "points": [],
               "x_label": "Stream A share of variable pool (% of gross input barrels)", "metric_meta": metric_meta}
     if mode not in ("rest", "pair"):
         return {**result, "reason": "Choose rest or pair sensitivity mode."}
     if len(adjustable) < 2:
-        return {**result, "reason": "Need two adjustable streams; fixed streams, heels and whole lots stay unchanged."}
+        hint = " Enable 'Include heel' to vary a tank heel." if (has_heel and not include_heel) else ""
+        return {**result, "reason": f"Need two adjustable streams; locked streams and whole lots stay unchanged.{hint}"}
     if type(a) is not int or a not in adjustable:
-        return {**result, "reason": "Select an adjustable Stream A; fixed streams, heels and whole lots cannot vary."}
+        return {**result, "reason": "Select an adjustable Stream A; locked streams and whole lots cannot vary."}
     if mode == "pair" and (type(b) is not int or b not in adjustable or a == b):
         return {**result, "reason": "Select two different adjustable streams for pair mode."}
     rest = [b] if mode == "pair" else [i for i in adjustable if i != a and original[i] > 0]
@@ -2921,12 +3716,13 @@ def solve_linear_program(
 _ZERO_TRACE_SPEC_KEYS = {
     "ash", "alsi", "aluminium", "silicon", "vanadium", "nickel",
     "sodium", "iron", "calcium", "zinc", "phosphorus", "potassium", "copper",
-    "organic_chlorides", "chlorides", "h2s",
+    "organic_chlorides", "chlorides", "h2s", "fame",
 }
 
 _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
     "sulfur": (0.02, 0.01, "0.01 wt%"),
     "visc50": (5.0, 10.0, "10 cSt"),
+    "visc40": (0.2, 0.5, "0.5 cSt"),
     "api": (0.25, 0.5, "0.5 °API"),
     "density": (2.0, 2.0, "2 kg/m³"),
     "density_api": (2.0, 2.0, "2 kg/m³"),
@@ -2934,6 +3730,7 @@ _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
     "pour": (2.0, 2.0, "2 °F"),
     "aniline": (2.0, 2.0, "2 °F"),
     "cloud": (2.0, 2.0, "2 °F"),
+    "cfpp": (2.0, 2.0, "2 °F"),
     "alsi": (2.0, 2.0, "2 mg/kg"),
     "vanadium": (5.0, 5.0, "5 mg/kg"),
     "sodium": (2.0, 2.0, "2 mg/kg"),
@@ -2941,12 +3738,21 @@ _SPEC_TOL_META: dict[str, tuple[float, float, str]] = {
     "calcium": (2.0, 2.0, "2 mg/kg"),
     "zinc": (0.5, 0.5, "0.5 mg/kg"),
     "phosphorus": (0.5, 0.5, "0.5 mg/kg"),
-    "organic_chlorides": (0.5, 0.5, "0.5 mg/kg"),
+    "organic_chlorides": (0.5, 1.0, "1 mg/kg"),
     "chlorides": (1.0, 1.0, "1 mg/kg"),
     "water": (0.05, 0.05, "0.05 vol%"),
     "bsw": (0.05, 0.05, "0.05 vol%"),
     "carbon": (0.25, 0.25, "0.25 wt%"),
     "ash": (0.01, 0.01, "0.01 wt%"),
+    "fame": (0.05, 0.1, "0.1 wt%"),
+    "net_energy": (0.1, 0.2, "0.2 MJ/kg"),
+    "gross_energy": (0.1, 0.2, "0.2 MJ/kg"),
+    "vgc": (0.005, 0.01, "0.01 VGC"),
+    "cetane_index": (0.5, 1.0, "1 CI"),
+    "cetane_number": (0.5, 1.0, "1 CN"),
+    "lubricity": (10.0, 10.0, "10 µm"),
+    "oxidation_stability": (1.0, 2.0, "2 g/m³"),
+    "oxidation_stability_h": (0.5, 0.5, "0.5 h"),
     "ccai": (3.0, 5.0, "5 CCAI"),
 }
 
@@ -3032,7 +3838,7 @@ def compute_headroom_aims(
                 aim_d = round(float(max_d) - ins, 2)
                 if aim_d < float(max_d) - 1e-9:
                     auto_aims.setdefault("density", {})["max"] = aim_d
-        elif rule.get("kind") == "temp" or rk in ("flash", "pour", "aniline", "cloud"):
+        elif rule.get("kind") == "temp" or rk in ("flash", "pour", "aniline", "cloud", "cfpp"):
             lo_f = _c_to_f(rule["min_c"]) if rule.get("min_c") is not None else None
             hi_f = _c_to_f(rule["max_c"]) if rule.get("max_c") is not None else None
             ins_f = 100.0 * (p / 100.0)
@@ -3130,7 +3936,7 @@ def _format_single_bound(prop_key: str, bdir: str, val: float) -> str:
         if abs(val * 100.0 - round(val * 100.0)) < 1e-6:
             return f"{op_sym} {val:.2f}%"
         return f"{op_sym} {val:g}%"
-    if prop_key in ("flash", "pour", "aniline", "cloud"):
+    if prop_key in ("flash", "pour", "aniline", "cloud", "cfpp"):
         return f"{op_sym} {val:g} °F"
     unit = CUSTOM_RULE_CATALOG.get(prop_key, {}).get("unit") or ("kg/m³" if prop_key == "density_api" else "")
     return f"{op_sym} {val:g}{f' {unit}' if unit else ''}"
@@ -3276,41 +4082,44 @@ def _build_linear_spec_constraints(
                     bdir, lim_d, coeffs, [1.0] * n, lim_txt,
                     d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
                 )
-        elif rk == "visc50":
+        elif rk in ("visc50", "visc40"):
+            p_field = "visc50" if rk == "visc50" else "visc40_eff"
+            v_lbl = "Viscosity @ 50°C" if rk == "visc50" else "Viscosity @ 40°C"
+            v_b = visc_bias if rk == "visc50" else 0.0
             for bdir in ("max", "min"):
                 if rule.get(bdir) is None:
                     continue
                 raw_lim = float(rule[bdir])
-                eff_lim = max(0.3, raw_lim - visc_bias)
+                eff_lim = max(0.3, raw_lim - v_b)
                 if cfg["visc_basis"] == "linear":
                     idx_lim = eff_lim
                     d_u = 1.0
                     coeffs = [
-                        ((p["visc50"] - idx_lim) if bdir == "max" else (idx_lim - p["visc50"]))
-                        if p["visc50"] is not None else None
+                        ((p[p_field] - idx_lim) if bdir == "max" else (idx_lim - p[p_field]))
+                        if p[p_field] is not None else None
                         for p in props
                     ]
-                    wts = [1.0 if p["visc50"] is not None else 0.0 for p in props]
+                    wts = [1.0 if p[p_field] is not None else 0.0 for p in props]
                 elif cfg["visc_basis"] == "mass":
                     idx_lim = _d7152_index(eff_lim)
                     d_u = abs(_d7152_index(eff_lim + 1.0) - _d7152_index(max(0.3, eff_lim - 1.0))) / 2.0
                     coeffs = [
-                        (p["sg"] * ((_d7152_index(p["visc50"]) - idx_lim) if bdir == "max" else (idx_lim - _d7152_index(p["visc50"]))))
-                        if p["visc50"] is not None else None
+                        (p["sg"] * ((_d7152_index(p[p_field]) - idx_lim) if bdir == "max" else (idx_lim - _d7152_index(p[p_field]))))
+                        if p[p_field] is not None else None
                         for p in props
                     ]
-                    wts = [p["sg"] if p["visc50"] is not None else 0.0 for p in props]
+                    wts = [p["sg"] if p[p_field] is not None else 0.0 for p in props]
                 else:
                     idx_lim = _vbi_from_cst(eff_lim)
                     d_u = abs(_vbi_from_cst(eff_lim + 1.0) - _vbi_from_cst(max(0.3, eff_lim - 1.0))) / 2.0
                     coeffs = [
-                        ((_vbi_from_cst(p["visc50"]) - idx_lim) if bdir == "max" else (idx_lim - _vbi_from_cst(p["visc50"])))
-                        if p["visc50"] is not None else None
+                        ((_vbi_from_cst(p[p_field]) - idx_lim) if bdir == "max" else (idx_lim - _vbi_from_cst(p[p_field])))
+                        if p[p_field] is not None else None
                         for p in props
                     ]
-                    wts = [1.0 if p["visc50"] is not None else 0.0 for p in props]
+                    wts = [1.0 if p[p_field] is not None else 0.0 for p in props]
                 add_row(
-                    f"Viscosity @ 50°C {bdir}{tag}", "visc50", f"visc50_{bdir}{'_aim' if is_aim else ''}",
+                    f"{v_lbl} {bdir}{tag}", rk, f"{rk}_{bdir}{'_aim' if is_aim else ''}",
                     bdir, raw_lim, coeffs, wts, lim_txt,
                     d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
                 )
@@ -3373,7 +4182,9 @@ def _build_linear_spec_constraints(
                     bdir, round(lim_f, 1), coeffs, wts, lim_txt,
                     d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
                 )
-        elif rk == "cloud":
+        elif rk in ("cloud", "cfpp"):
+            cf_field = "cloud_f" if rk == "cloud" else "cfpp_f"
+            cf_lbl = "Cloud point" if rk == "cloud" else "CFPP"
             for bkey, bdir in (("max_c", "max"), ("min_c", "min")):
                 if rule.get(bkey) is None:
                     continue
@@ -3381,13 +4192,13 @@ def _build_linear_spec_constraints(
                 idx_lim = pour_index(lim_f, "ethyl")
                 d_u = abs(pour_index(lim_f + 1.0, "ethyl") - pour_index(lim_f - 1.0, "ethyl")) / 2.0
                 coeffs = [
-                    ((pour_index(p["cloud_f"], "ethyl") - idx_lim) if bdir == "max" else (idx_lim - pour_index(p["cloud_f"], "ethyl")))
-                    if p["cloud_f"] is not None else None
+                    ((pour_index(p[cf_field], "ethyl") - idx_lim) if bdir == "max" else (idx_lim - pour_index(p[cf_field], "ethyl")))
+                    if p[cf_field] is not None else None
                     for p in props
                 ]
-                wts = [1.0 if p["cloud_f"] is not None else 0.0 for p in props]
+                wts = [1.0 if p[cf_field] is not None else 0.0 for p in props]
                 add_row(
-                    f"Cloud point {bdir}{tag}", "cloud", f"cloud_{bdir}{'_aim' if is_aim else ''}",
+                    f"{cf_lbl} {bdir}{tag}", rk, f"{rk}_{bdir}{'_aim' if is_aim else ''}",
                     bdir, round(lim_f, 1), coeffs, wts, lim_txt,
                     d_idx_d_unit=d_u, is_soft=is_soft, is_aim=is_aim,
                 )
@@ -3431,7 +4242,7 @@ def _build_linear_spec_constraints(
                     bdir, lim_c, coeffs, wts, lim_txt,
                     d_idx_d_unit=1.0, is_soft=is_soft, is_aim=is_aim,
                 )
-        elif rk in ("water", "bsw"):
+        elif rk in ("water", "bsw", "cetane_index", "cetane_number", "lubricity", "oxidation_stability", "oxidation_stability_h"):
             for bdir in ("max", "min"):
                 if rule.get(bdir) is None:
                     continue
@@ -3443,7 +4254,7 @@ def _build_linear_spec_constraints(
                     continue
                 for p in props:
                     rv = _reading_num(p["norm"], rk, cfg["censored_mode"])
-                    if rv is None and eff_missing == "zero_trace":
+                    if rv is None and eff_missing == "zero_trace" and rk in ("water", "bsw"):
                         rv = 0.0
                     if rv is not None:
                         coeffs.append((rv - lim_w) if bdir == "max" else (lim_w - rv))
@@ -3461,6 +4272,9 @@ def _build_linear_spec_constraints(
             has_known = any(_reading_num(p["norm"], rk, cfg["censored_mode"]) is not None for p in props)
             if not has_known:
                 return
+            has_bio_fame_lp = rk == "fame" and any(
+                (_reading_num(p["norm"], "fame", cfg["censored_mode"]) or 0.0) > 0.5 for p in props
+            )
             for bdir in ("max", "min"):
                 if rule.get(bdir) is None:
                     continue
@@ -3470,7 +4284,7 @@ def _build_linear_spec_constraints(
                 wts = []
                 for p in props:
                     rv = _reading_num(p["norm"], rk, cfg["censored_mode"])
-                    if rv is None and eff_missing == "zero_trace" and rk in _ZERO_TRACE_SPEC_KEYS:
+                    if rv is None and ((eff_missing == "zero_trace" and rk in _ZERO_TRACE_SPEC_KEYS) or has_bio_fame_lp):
                         rv = 0.0
                     if rv is not None:
                         coeffs.append(p["sg"] * ((rv - eff_lim) if bdir == "max" else (eff_lim - rv)))
@@ -3486,6 +4300,20 @@ def _build_linear_spec_constraints(
 
     for rule in profile.get("rules", []):
         emit_rule(rule, is_aim=False)
+
+    # ISO 8217 Clause 5.1/6.9 FAME de minimis & Clause 5.3/6.17 Organic Chlorides constraints when present on streams
+    if profile.get("fame_max_pct") is not None and not any(r["key"] == "fame" for r in profile.get("rules", [])):
+        if any(_reading_num(p["norm"], "fame", cfg["censored_mode"]) is not None for p in props):
+            emit_rule({
+                "key": "fame", "label": "FAME Content", "unit": "wt%",
+                "max": float(profile["fame_max_pct"]), "short": "FAME",
+            }, is_aim=False)
+    if profile.get("check_organic_chlorides") and not any(r["key"] == "organic_chlorides" for r in profile.get("rules", [])):
+        if any(_reading_num(p["norm"], "organic_chlorides", cfg["censored_mode"]) is not None for p in props):
+            emit_rule({
+                "key": "organic_chlorides", "label": "Organic Chlorides (EN 14077)", "unit": "mg/kg",
+                "max": 50.0, "short": "Org Cl",
+            }, is_aim=False)
 
     aims_clean = _clean_spec_aims(spec_aims)
     if aims_clean:
@@ -3514,9 +4342,9 @@ def _classify_target_grade(
     if any(tok in rt_grade for tok in ("LSFO", "VLSFO", "ULSFO", "MF05", "MF 0.5")):
         return "LSFO"
     sp = str(spec_profile or "").upper()
-    if "HSFO" in sp:
+    if "HSFO" in sp or (sp.startswith("ISO24_") and sp.endswith("H")):
         return "HSFO"
-    if any(tok in sp for tok in ("MF_05", "LSFO", "VLSFO", "ULSFO")):
+    if any(tok in sp for tok in ("MF_05", "LSFO", "VLSFO", "ULSFO", "_05", "_01", "ISO24_RF", "ISO24_DM", "ISO24_DF")):
         return "LSFO"
     for c, p in zip(components, props):
         if str(c.get("source_kind") or "").upper() == "HEEL":
@@ -4620,7 +5448,8 @@ def optimize_blend(
     sediment_targets = sorted(target_keys & SEDIMENT_LABELS.keys())
     vr = next((r for r in pred["predicted_specs"] if r["key"] == "visc50"), {})
     incomplete_visc = "visc50" in target_keys and (vr.get("coverage_volume_pct") or 0.) < 99.999999
-    unverified_specs = sediment_targets + (["visc50"] if incomplete_visc else [])
+    incomplete_visc40 = "visc40" in target_keys and (pred["coverage"].get("visc40") or 0.) < 99.999999
+    unverified_specs = sediment_targets + (["visc50"] if incomplete_visc else []) + (["visc40"] if incomplete_visc40 else [])
     if relaxed:
         summary_msg = f"Infeasible to meet {', '.join(violated_notes)} — showing closest achievable recipe."
     elif unverified_specs:
@@ -4632,7 +5461,7 @@ def optimize_blend(
     if sediment_targets:
         summary_msg += (f" Sediment target(s) {', '.join(sediment_targets)} unverified; "
                         "test a representative blend sample.")
-    if incomplete_visc:
+    if incomplete_visc or incomplete_visc40:
         summary_msg += " Viscosity target unverified: not all active streams have a temperature-qualified viscosity."
 
     return {

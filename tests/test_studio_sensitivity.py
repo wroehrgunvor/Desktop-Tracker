@@ -322,3 +322,71 @@ class StudioSensitivityTest(unittest.TestCase):
             self.assertEqual(api.charybdis_export_xlsx(payload).body, b"x")
         self.assertEqual(book.call_args.kwargs["eval_res"], expected)
         self.assertEqual(book.call_args.kwargs["draft"]["sensitivity"], payload["sensitivity"])
+
+    def test_heels_included_in_sensitivity_and_bounded_by_tank_balance(self):
+        # 1. Heel + single incoming stream works when include_heel=True even if heel is_fixed=True (Studio default)
+        comps = [
+            stream("Tank 200-7 Heel", 30000, source_kind="HEEL", tank_id="200-7",
+                   min_bbl=2000, max_bbl=180000, is_fixed=True,
+                   specs=quality(12, 320, 0.55, 180, 40, 20, 0.2)),
+            stream("Tank 100-16", 20000, source_kind="TANK", tank_id="100-16",
+                   specs=quality(22, 28, 0.18, 160, 50, 5, 0.1)),
+        ]
+        tanks_ctx = {
+            "200-7": {"projected_bbl": 30000, "pumpable_bbl": 28000, "above_min_circ_bbl": 20000,
+                      "critical_heel": 2000, "min_circ": 10000, "gross_safe_fill": 180000, "net_safe_fill": 170000, "rate_in": 5000},
+            "100-16": {"projected_bbl": 60000, "pumpable_bbl": 58000, "above_min_circ_bbl": 50000,
+                       "critical_heel": 2000, "min_circ": 10000, "gross_safe_fill": 100000, "net_safe_fill": 95000, "rate_in": 5000},
+        }
+        payload = {
+            "blend_mode": "in_tank",
+            "receiving_tank_id": "200-7",
+            "components": comps,
+            "sensitivity": {"mode": "rest", "comp_a_idx": 0, "include_heel": True, "preview_pct": 40.0},
+        }
+        with patch.object(api.db, "session"), patch.object(api.domain, "load"), \
+                patch.object(api, "_tank_context_map", return_value=tanks_ctx):
+            res = api.charybdis_evaluate(payload)
+        s = res["sensitivity"]
+        self.assertEqual(s["adjustable_indices"], [0, 1])
+        self.assertTrue(s["include_heel"])
+        self.assertAlmostEqual(s["pool_bbl"], 50000.0)
+        self.assertAlmostEqual(s["current_pct"], 60.0)
+        pts = {p["pct"]: p for p in s["points"]}
+        # 40% heel (20,000 bbl) + 60% 100-16 (30,000 bbl) is completely feasible
+        self.assertEqual(pts[40.0]["volumes_bbl"], [20000.0, 30000.0])
+        self.assertEqual(pts[40.0]["issues"], [])
+        # 0% heel violates min_bbl (2,000 bbl critical heel)
+        self.assertTrue(any("below minimum" in msg for msg in pts[0]["issues"]))
+        # 80% heel (40,000 bbl) exceeds projected tank balance (30,000 bbl) in in_tank mode
+        self.assertTrue(any("projected tank balance" in msg for msg in pts[80]["issues"]))
+
+        # 2. Toggling include_heel=False excludes the heel and shows a helpful hint
+        payload_off = {**payload, "sensitivity": {"mode": "rest", "include_heel": False}}
+        with patch.object(api.db, "session"), patch.object(api.domain, "load"), \
+                patch.object(api, "_tank_context_map", return_value=tanks_ctx):
+            res_off = api.charybdis_evaluate(payload_off)
+        self.assertEqual(res_off["sensitivity"]["adjustable_indices"], [1])
+        self.assertFalse(res_off["sensitivity"]["include_heel"])
+        self.assertIn("Include heel", res_off["sensitivity"]["reason"])
+
+        # 3. Pair mode between heel and incoming stream in what_if mode (no tank balance cap)
+        what_if_comps = [
+            stream("Heel", 30000, source_kind="HEEL", min_bbl=2000, is_fixed=True,
+                   specs=quality(12, 320, 0.55, 180, 40, 20, 0.2)),
+            stream("Cutter", 20000, specs=quality(22, 28, 0.18, 160, 50, 5, 0.1)),
+        ]
+        s_pair = self.calculate(
+            what_if_comps, blend_mode="what_if",
+            sensitivity={"mode": "pair", "comp_a_idx": 0, "comp_b_idx": 1, "include_heel": True},
+        )["sensitivity"]
+        self.assertEqual(s_pair["adjustable_indices"], [0, 1])
+        self.assertTrue(s_pair["include_heel"])
+        pts_wi = {p["pct"]: p for p in s_pair["points"]}
+        self.assertEqual(pts_wi[80]["issues"], [])  # what_if does not enforce tank balance cap
+        self.assertTrue(any("below minimum" in msg for msg in pts_wi[0]["issues"]))
+
+        # 4. Omitting include_heel preserves backwards-compatible fixed-heel default
+        s_legacy = self.calculate(what_if_comps, blend_mode="what_if", sensitivity={"mode": "rest"})["sensitivity"]
+        self.assertEqual(s_legacy["adjustable_indices"], [1])
+        self.assertFalse(s_legacy["include_heel"])

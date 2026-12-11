@@ -227,6 +227,24 @@ def linkage_list(text) -> list[str]:
     return out
 
 T4_RE = re.compile(r"KM[EI]-[A-Z]+-[A-Z ]+-\d{3}-[A-Z]{3}")
+_T4_RUN = re.compile(rf"(?:{T4_RE.pattern}\s+)+{T4_RE.pattern}")
+
+
+def t4_list(text) -> list[str]:
+    """The T4 nomination numbers in a movement's T4 text, in order, each once. A movement can carry as many as it
+    needs (for example one per tank, barge or grade); they are kept as "A / B / C". They may be typed one per line
+    or with / , ; between them, and full T4 numbers with only spaces between them are split as well."""
+    out = []
+    for part in re.split(r"[/,;\n]+", str(text or "").upper()):
+        part = part.strip()
+        items = ([re.sub(r"\s+", " ", m).strip() for m in T4_RE.findall(part)]
+                 if _T4_RUN.fullmatch(part) else [part])
+        for one in items:
+            if one and one not in out:
+                out.append(one)
+    return out
+
+
 TRADE_RE = re.compile(r"Z[PS]\d[\d.]*\d|(?<![\dA-Z.])3\d{7}(?!\d)")
 TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
 # Spot deals are booked as an 8-digit deal number (the trader's "B* 33177410") and later show up

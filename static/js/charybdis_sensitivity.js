@@ -85,9 +85,14 @@ function verdict(row, value) {
   return row.status === 'ok' ? 'Within modeled limits' : 'Not verified';
 }
 
-function controls(s, components, opts, onChange) {
-  const eligible = components.flatMap((c, i) => !c.is_fixed && c.source_kind !== 'HEEL'
-    && (!Array.isArray(s.adjustable_indices) || s.adjustable_indices.includes(i)) ? [i] : []);
+function controls(s, components, opts, onChange, { includeHeel, onToggleHeel } = {}) {
+  const hasHeel = components.some(c => c.source_kind === 'HEEL');
+  const heelOn = includeHeel != null ? !!includeHeel : !!s.include_heel;
+  const eligible = components.flatMap((c, i) => {
+    if (Array.isArray(s.adjustable_indices)) return s.adjustable_indices.includes(i) ? [i] : [];
+    if (c.source_kind === 'HEEL') return (heelOn || !c.is_fixed) ? [i] : [];
+    return !c.is_fixed ? [i] : [];
+  });
   const mode = s.mode === 'pair' ? 'pair' : 'rest';
   const a = eligible.includes(s.comp_a_idx) ? s.comp_a_idx : s.reason ? null : eligible[0] ?? null;
   const partner = (first, preferred) => eligible.includes(preferred) && first !== preferred
@@ -107,7 +112,16 @@ function controls(s, components, opts, onChange) {
     field('Vary by', [['rest', 'One vs. rest'], ['pair', 'Pair exchange']], mode,
       v => { const first = a ?? eligible[0] ?? null; onChange(v, first, partner(first, b)); }),
     field('Vary stream', streamOptions(eligible), a, v => onChange(mode, Number(v), partner(Number(v), b === Number(v) ? a : b))),
-    mode === 'pair' && field('Exchange with', streamOptions(eligible.filter(i => i !== a)), b, v => onChange(mode, a, Number(v))));
+    mode === 'pair' && field('Exchange with', streamOptions(eligible.filter(i => i !== a)), b, v => onChange(mode, a, Number(v))),
+    hasHeel && onToggleHeel && h('label', {
+      class: 'chy-sens-check',
+      title: 'Include the receiving-tank heel in the adjustable sensitivity pool (respecting min/max & tank balance bounds)',
+    }, h('input', {
+      type: 'checkbox',
+      checked: heelOn,
+      'aria-label': 'Include heel in sensitivity',
+      onchange: e => onToggleHeel(e.target.checked),
+    }), 'Include heel'));
   return { node, a, b, mode, eligible };
 }
 
@@ -135,9 +149,13 @@ function composition(components, s, config, color) {
   const previewCells = [];
   const rows = components.map((c, i) => {
     const held = current[i] === 0 ? 'Held at zero' : 'Held';
-    const role = c.source_kind === 'HEEL' ? 'Fixed heel' : c.is_fixed ? 'Locked' : !pool.has(i) ? held
-      : i === config.a ? 'Varied' : config.mode === 'pair' ? 'Exchange'
-      : current[i] > 0 ? 'Proportional' : current[i] === 0 ? held : 'Quantity unavailable';
+    const isHeel = c.source_kind === 'HEEL';
+    const role = !pool.has(i)
+      ? (isHeel ? 'Fixed heel' : c.is_fixed ? 'Locked' : held)
+      : i === config.a ? (isHeel ? 'Heel · Varied' : 'Varied')
+      : config.mode === 'pair' ? (isHeel ? 'Heel · Exchange' : 'Exchange')
+      : current[i] > 0 ? (isHeel ? 'Heel · Proportional' : 'Proportional')
+      : current[i] === 0 ? held : 'Quantity unavailable';
     const preview = h('td', {});
     previewCells.push(preview);
     return h('tr', { dataset: { streamIdx: i } },
@@ -263,7 +281,7 @@ function trendCard({ key, label, unit, points, current, currentPct, fallback, ax
 }
 
 export function sensitivityDashboard({
-  sensitivity, components = [], viscBasis, onChangeSettings, onRequestPct, onKeepPct, onApplyPoint, previewPct,
+  sensitivity, components = [], viscBasis, onChangeSettings, onToggleHeel, includeHeel, onRequestPct, onKeepPct, onApplyPoint, previewPct,
   optionsHelper = options, profile, pendingSediment = false,
 }, { streamColor, viscosityMethodLabel, isSedimentAssay }) {
   const s = sensitivity ?? {};
@@ -271,7 +289,13 @@ export function sensitivityDashboard({
   const config = controls(s, components, optionsHelper, onChangeSettings && ((...args) => {
     invalidate();
     onChangeSettings(...args);
-  }));
+  }), {
+    includeHeel,
+    onToggleHeel: onToggleHeel && ((checked) => {
+      invalidate();
+      onToggleHeel(checked);
+    }),
+  });
   const aName = config.a == null ? 'Selected stream' : nameOf(components[config.a], config.a);
   const axis = `${aName} as % of the adjustable gross pool`;
   const comp = composition(components, s, config, streamColor);
@@ -292,7 +316,7 @@ export function sensitivityDashboard({
   const sedimentNote = () => h('p', { class: 'chy-sens-notice' }, 'Sediment target unverified. A blend lab assay is required; no sediment curve is modeled.');
   if (s.reason || !(s.points?.length && points.length) || config.eligible.length < 2) {
     panel.append(h('p', { class: 'chy-sens-notice', role: 'status' }, s.reason || (config.eligible.length < 2
-      ? 'Add or unlock at least two non-heel streams to compare splits.' : 'No modeled splits available for this pool.')));
+      ? 'Add or unlock at least two adjustable streams (or enable Include heel) to compare splits.' : 'No modeled splits available for this pool.')));
     if (components.length) { comp.update(null); panel.append(comp.node); }
     if (hasSediment) panel.append(sedimentNote());
     return panel;

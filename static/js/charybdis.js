@@ -9,6 +9,7 @@ import { confirmDialog } from './modals.js';
 import { wireDrop } from './drawer.js';
 import { postBus, onBus, hasOpenPeer } from './bus.js';
 import { sensitivitySheet } from './charybdis_sensitivity.js';
+import { createStagedPlanController } from './charybdis_staged.js';
 import {
   SEDIMENT_ASSAYS, isSedimentAssay, syntheticSource, sedimentInputDisplay, sedimentReadout, sedimentTargets, savedSedimentSummary, blendVerdict, viscosityMethodLabel,
   streamColor,
@@ -38,7 +39,8 @@ const root = () => document.getElementById('view-charybdis');
 export const isCharybdisPopout = () => new URLSearchParams(location.search).get('popout') === 'charybdis';
 
 let els = null;
-let subMode = 'workbench'; // 'workbench' | 'library' (Pop-Out Studio)
+let subMode = 'workbench'; // 'workbench' | 'staged' | 'library' (Pop-Out Studio)
+let stagedCtrl = null;
 let ctx = null;
 let evalRes = null;
 let blendsList = [];
@@ -97,7 +99,7 @@ const optUi = {
 const ZERO_TRACE_KEYS = new Set([
   'ash', 'alsi', 'aluminium', 'silicon', 'vanadium', 'nickel',
   'sodium', 'iron', 'calcium', 'zinc', 'phosphorus', 'potassium', 'copper',
-  'organic_chlorides', 'chlorides', 'h2s', 'water', 'bsw',
+  'organic_chlorides', 'chlorides', 'h2s', 'fame', 'water', 'bsw',
 ]);
 
 function jsBblPerMt(api = 15) {
@@ -338,7 +340,7 @@ function computeBufferedSpecBoundsJs(key, lim, headroomPct = 4) {
   const hi = lim.max != null && lim.max !== '' && Number.isFinite(Number(lim.max)) ? Number(lim.max) : null;
   if (lo == null && hi == null) return {};
 
-  if (['flash', 'pour', 'aniline', 'cloud'].includes(key)) {
+  if (['flash', 'pour', 'aniline', 'cloud', 'cfpp'].includes(key)) {
     const sc = lim.scale === 'C' ? 'C' : 'F';
     let ins = sc === 'C' ? (100 * (p / 100)) * (5 / 9) : 100 * (p / 100);
     if (lo != null && hi != null) ins = Math.min(ins, 0.25 * Math.max(0, hi - lo));
@@ -399,15 +401,30 @@ function resolveEffectiveClientLimits(specProfile, customLimits) {
         if (env.visc50_min != null) cl.visc50.min = env.visc50_min;
         if (env.visc50_max != null) cl.visc50.max = env.visc50_max;
       }
+      if (!cl.visc40 && (env.visc40_min != null || env.visc40_max != null)) {
+        cl.visc40 = {};
+        if (env.visc40_min != null) cl.visc40_min = env.visc40_min;
+        if (env.visc40_max != null) cl.visc40_max = env.visc40_max;
+      }
       if (!cl.density && !cl.api && env.density_max != null) cl.density = { max: env.density_max };
       else if (!cl.api && (env.api_min != null || env.api_max != null)) {
         cl.api = {};
         if (env.api_min != null) cl.api.min = env.api_min;
         if (env.api_max != null) cl.api.max = env.api_max;
       }
+      if (!cl.ccai && env.ccai_max != null) cl.ccai = { max: env.ccai_max };
       if (!cl.flash && env.flash_min_f != null) cl.flash = { min: env.flash_min_f, scale: 'F' };
       if (!cl.pour && env.pour_max_f != null) cl.pour = { max: env.pour_max_f, scale: 'F' };
       if (!cl.alsi && env.alsi_max != null) cl.alsi = { max: env.alsi_max };
+      if (!cl.carbon && env.carbon_max != null) cl.carbon = { max: env.carbon_max };
+      if (!cl.water && env.water_max != null) cl.water = { max: env.water_max };
+      if (!cl.ash && env.ash_max != null) cl.ash = { max: env.ash_max };
+      if (!cl.vanadium && env.vanadium_max != null) cl.vanadium = { max: env.vanadium_max };
+      if (!cl.sodium && env.sodium_max != null) cl.sodium = { max: env.sodium_max };
+      if (!cl.h2s && env.h2s_max != null) cl.h2s = { max: env.h2s_max };
+      if (!cl.tan && env.tan_max != null) cl.tan = { max: env.tan_max };
+      if (!cl.fame && env.fame_max != null) cl.fame = { max: env.fame_max };
+      if (!cl.organic_chlorides && env.organic_chlorides_max != null) cl.organic_chlorides = { max: env.organic_chlorides_max };
     }
   }
   return cl;
@@ -598,6 +615,122 @@ const TARGET_SPEC_PRESETS = {
       pour: { max: 86, scale: 'F' },
       alsi: { max: 60 },
       water: { max: 0.50 },
+    },
+  },
+  ISO24_RMG380_05: {
+    label: 'ISO24 RMG 380-0,5',
+    profile: 'ISO24_RMG380_05',
+    grade: 'VLSFO',
+    limits: {
+      sulfur: { max: 0.50 },
+      visc50: { min: 120, max: 380 },
+      density: { max: 991.0 },
+      ccai: { max: 870 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 86, scale: 'F' },
+      alsi: { max: 60 },
+      water: { max: 0.50 },
+      tsp: { max: 0.10 },
+      carbon: { max: 18.0 },
+      ash: { max: 0.100 },
+      vanadium: { max: 350 },
+      sodium: { max: 100 },
+    },
+  },
+  ISO24_RME180_05: {
+    label: 'ISO24 RME 180-0,5',
+    profile: 'ISO24_RME180_05',
+    grade: 'VLSFO',
+    limits: {
+      sulfur: { max: 0.50 },
+      visc50: { min: 20, max: 180 },
+      density: { max: 991.0 },
+      ccai: { max: 870 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 86, scale: 'F' },
+      alsi: { max: 60 },
+      water: { max: 0.50 },
+      tsp: { max: 0.10 },
+      carbon: { max: 15.0 },
+      ash: { max: 0.100 },
+      vanadium: { max: 350 },
+      sodium: { max: 100 },
+    },
+  },
+  ISO24_RMA20_05: {
+    label: 'ISO24 RMA 20-0,5',
+    profile: 'ISO24_RMA20_05',
+    grade: 'VLSFO',
+    limits: {
+      sulfur: { max: 0.50 },
+      visc50: { min: 2, max: 20 },
+      density: { max: 955.0 },
+      ccai: { max: 860 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 42.8, scale: 'F' },
+      alsi: { max: 40 },
+      water: { max: 0.30 },
+      tsp: { max: 0.10 },
+      carbon: { max: 10.0 },
+      ash: { max: 0.070 },
+      vanadium: { max: 150 },
+      sodium: { max: 50 },
+    },
+  },
+  ISO24_RF380: {
+    label: 'ISO24 RF 380 (Bio)',
+    profile: 'ISO24_RF380',
+    grade: 'VLSFO',
+    limits: {
+      sulfur: { max: 0.50 },
+      visc50: { min: 120, max: 380 },
+      density: { max: 991.0 },
+      ccai: { max: 870 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 86, scale: 'F' },
+      alsi: { max: 60 },
+      water: { max: 0.50 },
+      tsp: { max: 0.10 },
+      carbon: { max: 18.0 },
+      ash: { max: 0.100 },
+      vanadium: { max: 350 },
+      sodium: { max: 100 },
+    },
+  },
+  ISO24_RMG380H: {
+    label: 'ISO24 RMG 380H',
+    profile: 'ISO24_RMG380H',
+    grade: 'HSFO',
+    limits: {
+      sulfur: { max: 3.50 },
+      visc50: { min: 120, max: 380 },
+      density: { max: 991.0 },
+      ccai: { max: 870 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 86, scale: 'F' },
+      alsi: { max: 60 },
+      water: { max: 0.50 },
+      sediment: { max: 0.10 },
+      carbon: { max: 18.0 },
+      ash: { max: 0.100 },
+      vanadium: { max: 350 },
+      sodium: { max: 100 },
+    },
+  },
+  ISO24_DMA: {
+    label: 'ISO24 DMA (MGO)',
+    profile: 'ISO24_DMA',
+    grade: 'LSFO',
+    limits: {
+      sulfur: { max: 0.10 },
+      visc40: { min: 2.0, max: 6.0 },
+      density: { max: 890.0 },
+      cetane_index: { min: 40.0 },
+      flash: { min: 140, scale: 'F' },
+      pour: { max: 21.2, scale: 'F' },
+      carbon: { max: 0.30 },
+      ash: { max: 0.010 },
+      lubricity: { max: 520 },
     },
   },
 };
@@ -896,13 +1029,27 @@ export function initCharybdis() {
       qualitySlot: h('div', { class: 'chy-slot' }),
       assumptionsPanel: h('div', { class: 'panel chy-assump-panel' }),
       sensitivityRow: h('div', { class: 'chy-sensitivity-row' }),
+      stagedWrap: h('div', { class: 'coa-view-stack hidden' }),
       libWrap: h('div', { class: 'coa-view-stack hidden' }),
     };
     els.leftCol.append(els.streamsPanel, els.assumptionsPanel);
     els.rightCol.append(els.qualitySlot, els.compatSlot);
     els.wbGrid.append(els.leftCol, els.rightCol);
     els.wbWrap.append(els.configPanel, els.flowPanel, els.wbGrid, els.sensitivityRow);
-    root().append(filePicker, els.modeBar, els.wbWrap, els.libWrap);
+    root().append(filePicker, els.modeBar, els.wbWrap, els.stagedWrap, els.libWrap);
+    stagedCtrl = createStagedPlanController({
+      getCtx: () => ctx,
+      getBlends: () => blendsList,
+      onRefreshContext: (d) => fetchContext(d, null).catch(() => {}),
+      onMaterialized: async (res) => {
+        await refreshBoard();
+        await loadBlendsLibrary();
+        if (res?.parcel_blends?.length || res?.parcel_blend) {
+          subMode = 'library';
+          renderStudioAll();
+        }
+      },
+    });
 
     try {
       const rawDraft = localStorage.getItem('charybdis_handoff');
@@ -2320,25 +2467,32 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
   const tolMeta = {
     sulfur: [0.02, 0.01, '0.01 wt%'],
     visc50: [5, 10, '10 cSt'],
+    visc40: [0.2, 0.5, '0.5 cSt'],
     api: [0.25, 0.5, '0.5 °API'],
     density: [2, 2, '2 kg/m³'],
     flash: [2, 2, '2 °F'],
     pour: [2, 2, '2 °F'],
+    cfpp: [2, 2, '2 °F'],
     alsi: [2, 2, '2 mg/kg'],
     calcium: [2, 2, '2 mg/kg'],
     zinc: [0.5, 0.5, '0.5 mg/kg'],
     phosphorus: [0.5, 0.5, '0.5 mg/kg'],
-    organic_chlorides: [0.5, 0.5, '0.5 mg/kg'],
+    organic_chlorides: [0.5, 1, '1 mg/kg'],
     chlorides: [1, 1, '1 mg/kg'],
+    fame: [0.05, 0.1, '0.1 wt%'],
+    net_energy: [0.1, 0.2, '0.2 MJ/kg'],
+    vgc: [0.005, 0.01, '0.01 VGC'],
     ccai: [3, 5, '5 CCAI'],
   };
   const propNames = {
     sulfur: 'Sulfur',
     visc50: 'Viscosity @ 50°C',
+    visc40: 'Viscosity @ 40°C',
     api: 'API gravity',
     density: 'Density @ 15°C',
     flash: 'Flash point',
     pour: 'Pour point',
+    cfpp: 'CFPP',
     alsi: 'Al + Si (cat fines)',
     water: 'Water',
     bsw: 'BS&W',
@@ -2351,6 +2505,13 @@ function buildClientConstraintsForOpt(props, limitsObj, cfg, { specAims = {}, ex
     phosphorus: 'Phosphorus',
     organic_chlorides: 'Organic Chlorides',
     chlorides: 'Chlorides',
+    fame: 'FAME Content',
+    net_energy: 'Net Specific Energy',
+    gross_energy: 'Gross Specific Energy',
+    vgc: 'VGC',
+    cetane_index: 'Cetane Index',
+    cetane_number: 'Cetane Number',
+    lubricity: 'Lubricity (WSD)',
     ccai: 'CCAI',
   };
   const fmtBound = (k, bdir, val, scScale) => {
@@ -4169,14 +4330,17 @@ function inputAssayChips(c) {
 let pendingMassTarget = false;
 function sensitivitySelection() {
   if (!sensitivitySelections.has(draft)) {
-    sensitivitySelections.set(draft, { mode: 'rest', a: null, b: null, pct: null });
+    sensitivitySelections.set(draft, { mode: 'rest', a: null, b: null, pct: null, includeHeel: true });
   }
   const sel = sensitivitySelections.get(draft);
+  if (sel.includeHeel == null) sel.includeHeel = true;
   // Follow the selected material across insertions/removals, not its old row number.
   for (const k of ['a', 'b']) {
     const c = sel[k];
-    if (c && (!draft.components.includes(c) || c.is_fixed || c.source_kind === 'HEEL' ||
-        (optUi.wholeRailcars && (c.source_kind === 'RAIL' || c.input_unit === 'CARS')) ||
+    const isHeel = c?.source_kind === 'HEEL';
+    const heelBlocked = isHeel ? !sel.includeHeel : !!c?.is_fixed;
+    if (c && (!draft.components.includes(c) || heelBlocked ||
+        (!isHeel && optUi.wholeRailcars && (c.source_kind === 'RAIL' || c.input_unit === 'CARS')) ||
         Number(c.lot_bbl) > 0 || (c.max_bbl != null && c.max_bbl !== '' && Number(c.max_bbl) === Number(c.min_bbl || 0)))) {
       sel[k] = null;
       sel.pct = null;
@@ -4197,7 +4361,7 @@ function evaluationPayload() {
     whole_railcars: optUi.wholeRailcars,
     sensitivity: { mode: sel.mode, comp_a_idx: sel.a ? draft.components.indexOf(sel.a) : null,
       comp_b_idx: sel.mode === 'pair' && sel.b ? draft.components.indexOf(sel.b) : null,
-      preview_pct: sel.pct },
+      preview_pct: sel.pct, include_heel: !!sel.includeHeel },
   };
 }
 
@@ -4364,6 +4528,7 @@ async function saveCurrentBlend(targetStatus = null) {
 function renderStudioAll() {
   if (!els?.wbWrap) return;
   els.wbWrap.classList.toggle('hidden', subMode !== 'workbench');
+  els.stagedWrap?.classList.toggle('hidden', subMode !== 'staged');
   els.libWrap.classList.toggle('hidden', subMode !== 'library');
   renderStudioTopBar();
   if (subMode === 'workbench') {
@@ -4372,6 +4537,8 @@ function renderStudioAll() {
     renderStudioStreams();
     renderStudioAssumptions();
     renderStudioRight();
+  } else if (subMode === 'staged') {
+    stagedCtrl?.mount(els.stagedWrap);
   } else {
     renderStudioLibrary();
   }
@@ -4392,6 +4559,11 @@ function renderStudioTopBar() {
         class: `coa-seg-btn ${subMode === 'workbench' ? 'active' : ''}`,
         onclick: () => { subMode = 'workbench'; renderStudioAll(); },
       }, '⚗ Blending Studio'),
+      h('button', {
+        class: `coa-seg-btn ${subMode === 'staged' ? 'active' : ''}`,
+        title: 'Multi-stage pooling & joint optimization (Incoming Supplies → Intermediate Tanks → Final Parcel)',
+        onclick: () => { subMode = 'staged'; renderStudioAll(); },
+      }, '🔀 Staged Plan'),
       h('button', {
         class: `coa-seg-btn ${subMode === 'library' ? 'active' : ''}`,
         onclick: () => { subMode = 'library'; loadBlendsLibrary().then(() => renderStudioAll()); },
@@ -4863,9 +5035,9 @@ function renderStudioSetup() {
         Object.entries(TARGET_SPEC_PRESETS).map(([code, pr]) =>
           h('button', {
             type: 'button',
-            class: 'chy-prop-pill',
+            class: `chy-prop-pill ${pr.profile && draft.spec_profile === pr.profile ? 'active' : ''}`,
             onclick: () => {
-              draft.spec_profile = 'CUSTOM';
+              draft.spec_profile = pr.profile || 'CUSTOM';
               draft.custom_limits = cloneObj(pr.limits);
               if (pr.grade) draft.target_grade = pr.grade;
               optUi.activeTypicals = pr.typicals ? cloneObj(pr.typicals) : null;
@@ -4875,6 +5047,28 @@ function renderStudioSetup() {
             },
           }, pr.label))),
       h('div', { class: 'spacer' }),
+      (ctx?.profiles || []).some((p) => p.iso_edition)
+        ? h('select', {
+            class: 'small',
+            title: 'Select full ISO 8217:2024 (7th Ed), ISO 8217:2010 (4th Ed), or Platts specification standard',
+            style: { maxWidth: '210px', height: '24px', fontSize: '11px' },
+            value: draft.spec_profile || 'CUSTOM',
+            onchange: (e) => {
+              const selCode = e.target.value || 'CUSTOM';
+              draft.spec_profile = selCode;
+              if (selCode !== 'CUSTOM') {
+                draft.custom_limits = resolveEffectiveClientLimits(selCode, {});
+              }
+              renderStudioSetup();
+              if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
+              runEvaluate();
+            },
+          }, [
+            h('option', { value: 'CUSTOM' }, 'Standard: Custom / Inline'),
+            ...(ctx?.profiles || []).filter((p) => p.code !== 'CUSTOM').map((p) =>
+              h('option', { value: p.code }, p.short_name || p.name)),
+          ])
+        : null,
       h('button', {
         type: 'button',
         class: 'btn xs',
@@ -5957,6 +6151,7 @@ function renderStudioRight() {
   const rowDefs = [
     { key: 'sulfur', label: 'Sulfur', num: hl.sulfur, disp: hl.sulfur != null ? `${hl.sulfur.toFixed(3)} wt%` : '—', unit: 'wt%', dp: 3, basis: 'Mass-wt', solvable: true },
     { key: 'visc50', label: 'Viscosity @ 50°C', num: hl.visc50, disp: hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—', unit: 'cSt', dp: 1, basis: viscMethodLbl, solvable: true },
+    { key: 'visc40', label: 'Viscosity @ 40°C', num: hl.visc40, disp: hl.visc40 != null ? `${fmtNum(hl.visc40, 2)} cSt` : '—', unit: 'cSt', dp: 2, basis: viscMethodLbl, solvable: true },
     { key: 'api', label: 'API Gravity', num: hl.api, disp: hl.api != null ? `${hl.api.toFixed(2)} °API` : '—', unit: '°API', dp: 2, basis: cfg.shrinkage_pct || cfg.auto_shrinkage ? 'Vol + shrink' : 'Volumetric SG', solvable: true },
     { key: 'density', label: 'Density @ 15°C / SG', num: hl.density, disp: hl.density != null ? `${hl.density} kg/m³ (${hl.sg != null ? hl.sg.toFixed(4) : '—'})` : '—', unit: 'kg/m³', dp: 1, basis: 'ASTM D1250', solvable: true },
     { key: 'flash', label: 'Flash Point', num: hl.flash_f, disp: hl.flash_f != null ? `${hl.flash_f.toFixed(1)} °F (${hl.flash_c?.toFixed(1) ?? '—'} °C)` : '—', unit: '°F', dp: 1, basis: flashMethodLbl, solvable: true },
@@ -5971,7 +6166,11 @@ function renderStudioRight() {
     { key: 'ash', label: 'Ash', num: hl.ash, disp: hl.ash != null ? `${hl.ash} wt%` : '—', unit: 'wt%', dp: 3, basis: traceBasisLbl, solvable: true },
     { key: 'vanadium', label: 'Vanadium', num: hl.vanadium, disp: hl.vanadium != null ? `${fmtNum(hl.vanadium, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
     { key: 'sodium', label: 'Sodium', num: hl.sodium, disp: hl.sodium != null ? `${fmtNum(hl.sodium, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
+    { key: 'fame', label: 'FAME Content', num: hl.fame, disp: hl.fame != null ? `${hl.fame} wt%` : '—', unit: 'wt%', dp: 2, basis: 'Mass-wt (bio)', solvable: true },
+    { key: 'organic_chlorides', label: 'Organic Chlorides (EN 14077)', num: hl.organic_chlorides, disp: hl.organic_chlorides != null ? `${fmtNum(hl.organic_chlorides, 1)} mg/kg` : '—', unit: 'mg/kg', dp: 1, basis: traceBasisLbl, solvable: true },
     { key: 'ccai', label: 'CCAI', num: hl.ccai, disp: hl.ccai != null ? `${Math.round(hl.ccai)}` : '—', unit: '', dp: 0, basis: 'ISO 8217', solvable: false },
+    { key: 'vgc', label: 'VGC (Viscosity-Gravity Constant)', num: hl.vgc, disp: hl.vgc != null ? `${hl.vgc.toFixed(3)}` : '—', unit: '', dp: 3, basis: 'ISO 8217 Annex K', solvable: false },
+    { key: 'net_energy', label: 'Net Specific Energy', num: hl.net_energy, disp: hl.net_energy != null ? `${hl.net_energy.toFixed(2)} MJ/kg` : '—', unit: 'MJ/kg', dp: 2, basis: cov.net_energy ? 'ASTM D240 Mass-wt' : 'ISO 8217 Annex J', solvable: false },
   ].filter((r) => r.num != null || cl[r.key] != null ||
     (isSedimentAssay(r.key) && (predMap[r.key] || evalRes.components?.some((c) => c.volume_bbl > 0 && c.specs?.some((s) => s.key === r.key)))) ||
     ['sulfur', 'visc50', 'api', 'density', 'flash', 'pour', 'alsi'].includes(r.key));
@@ -6129,11 +6328,18 @@ function renderStudioRight() {
     components: draft.components,
     profile: result.profile || buildEffectiveChartProfile(),
     previewPct: sel.pct,
+    includeHeel: !!sel.includeHeel,
     optionsHelper: options,
     onChangeSettings: sensitivity && ((mode, a, b) => {
       if (draft !== recipe) return;
       Object.assign(sel, { mode, a: draft.components[a] ?? null, b: draft.components[b] ?? null, pct: null });
       if (mode === 'pair' && a != null && b != null) Object.assign(chartState, { compA: a, compB: b });
+      runEvaluate({ syncMassTarget: false });
+    }),
+    onToggleHeel: sensitivity && ((checked) => {
+      if (draft !== recipe) return;
+      sel.includeHeel = !!checked;
+      sel.pct = null;
       runEvaluate({ syncMassTarget: false });
     }),
     onKeepPct: pct => { if (fresh()) sel.pct = pct; },
@@ -6154,8 +6360,11 @@ function renderStudioRight() {
       rememberRecipe('Apply sensitivity preview');
       optUi.lastResult = null;
       p.volumes_bbl.forEach((v, i) => {
-        // Untouched sources (including heels, rail lots and MT entries) keep their original input facts.
-        if (v !== current[i]) setQuantity(recipe.components[i], v, 'BBL');
+        // Untouched sources (including fixed heels, rail lots and MT entries) keep their original input facts.
+        if (v !== current[i]) {
+          setQuantity(recipe.components[i], v, 'BBL');
+          if (recipe.components[i].source_kind === 'HEEL') recipe.components[i]._heelBasis = 'custom';
+        }
       });
       sel.pct = null;
       renderStudioSetup();
@@ -6329,6 +6538,7 @@ function renderCompatibilityPanel(result) {
                 h('span', { class: `chy-compat-pill ${archPillCls(ce.archetype)}` }, ce.label || 'Unknown'),
                 h('span', { class: 'chy-compat-pill' }, `${basisNames[ce.basis] || ce.basis} · ${ce.confidence || 'low'}`),
                 ce.ccai != null ? h('span', { class: 'small muted' }, `CCAI ${Math.round(ce.ccai)}`) : null,
+                ce.vgc != null ? h('span', { class: 'small muted', title: 'ISO 8217:2024 Annex K Viscosity-Gravity Constant' }, `VGC ${Number(ce.vgc).toFixed(2)}`) : null,
                 h('span', { class: 'small muted', style: { marginLeft: 'auto' } }, `Role: ${roleNote}`)),
               ce.clues?.length || ce.est_c7_asphaltenes_range
                 ? h('div', { class: 'chy-comp-est-clues small muted' },
@@ -6619,7 +6829,10 @@ function buildStudioWorkbook({ draft, evalRes, blendsList, ctx, hubOnly = false 
         return [k, label, value, 'wt%', 4, value == null ? 'No matching input baseline' : 'Planning baseline on represented input mass only'];
       }),
       ['carbon', 'Carbon Residue (MCR)', hl.carbon, 'wt%', 2, 'Mass-wt'],
+      ['fame', 'FAME Content', hl.fame, 'wt%', 2, 'Mass-wt (bio)'],
       ['ccai', 'CCAI', hl.ccai, '', 0, 'ISO 8217'],
+      ['vgc', 'VGC', hl.vgc, '', 3, 'ISO 8217 Annex K'],
+      ['net_energy', 'Net Specific Energy', hl.net_energy, 'MJ/kg', 2, 'ISO 8217 Annex J / D240'],
     ];
     for (const [k, lbl, val, unit, dp, basis] of qDefs) {
       const rawLim = cl[k] || {};

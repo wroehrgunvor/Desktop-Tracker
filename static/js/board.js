@@ -1,8 +1,8 @@
-// Operations Board: tank cards, filters and the "attention" chips around the schedule.
+// Operations Board: tank readings and movement filters around the schedule.
 // The schedule itself is drawn by sheet.js and edited in place through cells.js.
 import { post, del } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
-import { h, setChildren, fmtNum, fmtDate, toast, debounce, options, stageName, addDays, parseISO, iso } from './util.js';
+import { h, svg, setChildren, fmtNum, fmtDate, fmtDay, toast, debounce, options, stageName, addDays, parseISO, iso } from './util.js';
 import { openDrawer, closeDrawer } from './drawer.js';
 import { openMonthEndDrawer } from './monthend.js';
 import { colorKey } from './colorkey.js';
@@ -14,7 +14,7 @@ export { scrollToToday };
 const root = () => document.getElementById('view-board');
 let els = null;
 
-// What each guardrail is called on screen. Order = order of the "Attention" chips.
+// Display order of the issue filters.
 export const ISSUES = [
   { code: 'platts_spec', label: 'Platts spec' },
   { code: 'platts_verify', label: 'Platts verification' },
@@ -37,12 +37,12 @@ const PERIODS = [
 export function initBoard() {
   const r = root();
   els = {
-    strip: h('div', { class: 'tank-strip' }),
+    strip: h('div', { class: 'tank-strip', role: 'group', 'aria-label': 'Tank balances at today’s close. Filter movements by tank.' }),
     filters: h('div', { class: 'filters' }),
     issues: h('div', { class: 'issue-bar' }),
     sheet: h('div', { class: 'sheet-panel' }),
   };
-  r.append(els.strip, h('div', { class: 'board-bar panel' }, els.filters, els.issues), els.sheet);
+  r.append(els.strip, h('div', { class: 'board-bar' }, els.filters, els.issues), els.sheet);
   initSheet(els.sheet, { open: openDrawer, close: closeDrawer, add: addMovement, openMonthEnd: openMonthEndDrawer });
   buildFilters();
   on('board', () => renderAll());
@@ -74,50 +74,73 @@ export function restoreBoard(ctx) {
 
 // ---------------------------------------------------------------- tank strip
 
+// Side elevation: 50 drawing units from empty to gross safe fill. Clamp only the
+// drawing; the adjacent percentage must still show a negative or overfull balance.
+function tankGauge(t) {
+  const y = pct => 64 - Math.min(100, Math.max(0, pct)) / 2;
+  const level = y(t.pct_net);
+  const min = t.gross_safe_fill > 0 ? y(100 * t.min_circ / t.gross_safe_fill) : null;
+  const path = (d, attrs) => svg('path', { d, ...attrs });
+  const rim = cy => svg('ellipse', { cx: 25, cy, rx: 21, ry: 5 });
+  const shell = 'M4 14v50a21 5 0 0 0 42 0V14';
+  return svg('svg', { class: 'tank-gauge', viewBox: '0 0 56 73', 'aria-hidden': 'true', fill: 'none' },
+    path(shell, { fill: '#edf1f3' }),
+    level < 64 ? svg('g', { fill: 'currentColor' },
+      path(`M4 ${level}V64a21 5 0 0 0 42 0V${level}Z`),
+      rim(level),
+      svg('ellipse', { cx: 25, cy: level, rx: 21, ry: 5, fill: 'white', opacity: 0.36 })) : null,
+    path('M9 16v51l5 1V16Z', { fill: 'white', opacity: 0.35 }),
+    path('M37 15v53l9-3V15Z', { fill: '#14324a', opacity: 0.1 }),
+    svg('g', { stroke: '#526879', 'stroke-linejoin': 'round' },
+      path(shell), svg('g', { fill: '#fafcfd' }, rim(14)),
+      path('M11 10V5h16v4M19 5v4M33 13V8h6v6z', { fill: '#fff' }),
+      path('M49 14h6m-6 5h3m-3 5h3m-3 5h3m-3 5h3m-3 5h6m-6 5h3m-3 5h3m-3 5h3m-3 5h3m-3 5h6')),
+    min !== null ? svg('g', { class: 'min-mark', transform: `translate(0 ${min})` },
+      path('M4 0H46', { stroke: '#172f43', 'stroke-dasharray': '2 2' }),
+      path('M0 -3 5 0 0 3Z', { fill: '#172f43' })) : null);
+}
+
+function tankButton(t, today, active, onclick) {
+  const over = t.current_bbl > t.gross_safe_fill;
+  const under = t.current_bbl < t.min_circ;
+  const b = t.worst_breach;
+  const days = t.lookahead_days ?? 14;
+  const outlook = b
+    ? `${b.kind === 'danger' ? 'Over safe fill' : 'Below min circulation'} from ${fmtDay(b.since)}; worst by ${fmtNum(b.excess)} bbl on ${fmtDay(b.date)}`
+    : `Within limits for the next ${days} days`;
+  return h('button', {
+    class: `tank-card ${active ? 'active' : ''} ${over ? 'over' : under ? 'under' : ''}`,
+    'aria-pressed': String(active), onclick,
+    title: `${t.id} · ${fmtDay(today)} closing balance · ${fmtNum(t.current_bbl)} bbl\n` +
+      `Gross safe fill ${fmtNum(t.gross_safe_fill)} · Net ${fmtNum(t.net_safe_fill)} · Min circulation (dashed) ${fmtNum(t.min_circ)}\n` +
+      `Rates: in ${fmtNum(t.rate_in)}/hr · out ${fmtNum(t.rate_out)}/hr · strip ${fmtNum(t.rate_strip)}/hr\n${outlook}\n\n` +
+      (active ? 'Show all tanks' : 'Filter movements by this tank'),
+  },
+    tankGauge(t),
+    h('span', { class: 'tank-reading' },
+      h('span', { class: 'head' },
+        h('strong', { class: 'name' }, t.id),
+        h('span', { class: `grade-tag grade-${t.grade}` }, t.grade),
+        h('span', { class: 'pct' }, `${fmtNum(t.pct_net)}%`)),
+      h('span', { class: 'bbl' }, fmtNum(t.current_bbl), h('small', {}, ' bbl')),
+      h('span', { class: 'room' }, over ? 'Over ' : 'Room ', h('b', {}, fmtNum(Math.abs(t.ullage_bbl))),
+        h('span', { class: 'cap' }, ` / ${fmtNum(t.gross_safe_fill)}`)),
+      h('span', { class: `outlook-tag ${b?.kind || 'ok'}`, title: outlook },
+        b ? `${b.kind === 'danger' ? '▲ +' : '▼ −'}${fmtNum(b.excess)} · ${b.since === today ? 'today' : fmtDate(b.since)}`
+          : `Within limits · ${days}d`)));
+}
+
 function renderStrip() {
   const tanks = state.board?.tanks || [];
-  const today = state.board?.today;
-  setChildren(els.strip, ...tanks.map((t) => {
-    const pct = Math.max(0, Math.min(100, t.pct_net));
-    const circPct = (t.min_circ / t.gross_safe_fill) * 100;
-    const over = t.current_bbl > t.gross_safe_fill;
-    const under = t.current_bbl < t.min_circ;
-    const b = t.worst_breach;
-    let statusTag;
-    if (b) {
-      const when = b.since === today ? 'now' : fmtDate(b.since);
-      statusTag = h('span', {
-        class: `outlook-tag ${b.kind}`,
-        title: b.kind === 'danger'
-          ? `Over gross safe fill by ${fmtNum(b.excess)} bbl (${when === 'now' ? 'today' : 'from ' + when})`
-          : `Under min circulation by ${fmtNum(b.excess)} bbl (${when === 'now' ? 'today' : 'from ' + when})`,
-      }, b.kind === 'danger' ? `▲ +${fmtNum(b.excess)} · ${when}` : `▼ −${fmtNum(b.excess)} · ${when}`);
-    } else {
-      const days = t.lookahead_days ?? 14;
-      statusTag = h('span', { class: 'outlook-tag ok', title: `Within limits for the next ${days} days` }, `✓ ${days}d ok`);
-    }
+  const focused = [...els.strip.children].indexOf(document.activeElement);
+  setChildren(els.strip, tanks.map(t => {
     const active = state.filters.tank === t.id;
-    return h('div', {
-      class: `tank-card ${active ? 'active' : ''} ${b ? b.kind : ''}`,
-      title: `Gross safe fill ${fmtNum(t.gross_safe_fill)} · Net ${fmtNum(t.net_safe_fill)} · Min circulation ${fmtNum(t.min_circ)}\n` +
-        `Rates: in ${fmtNum(t.rate_in)}/hr · out ${fmtNum(t.rate_out)}/hr · strip ${fmtNum(t.rate_strip)}/hr\n\n` +
-        (active ? 'Click to show all tanks again' : 'Click to show only movements touching this tank'),
-      onclick: () => { state.filters.tank = active ? '' : t.id; applyFilters(); },
-    },
-      h('div', { class: 'head' },
-        h('span', { class: 'name' }, t.id),
-        h('span', { class: `grade-tag grade-${t.grade}` }, t.grade),
-        h('span', { class: 'bbl' }, fmtNum(t.current_bbl)),
-        h('span', { class: 'pct' }, `${fmtNum(t.pct_net)}%`)),
-      h('div', { class: 'meter' },
-        h('div', { class: `fill ${over ? 'danger' : under ? 'warn' : ''}`, style: { width: `${pct}%` } }),
-        h('div', { class: 'circ', style: { left: `${circPct}%` } })),
-      h('div', { class: 'foot' },
-        over
-          ? h('span', { class: 'over' }, `Over +${fmtNum(-t.ullage_bbl)}`)
-          : h('span', { class: 'room' }, 'Room ', h('b', {}, fmtNum(t.ullage_bbl)), h('span', { class: 'cap' }, ` / ${fmtNum(t.gross_safe_fill)}`)),
-        statusTag));
+    return tankButton(t, state.board.today, active, () => {
+      state.filters.tank = active ? '' : t.id;
+      applyFilters();
+    });
   }));
+  els.strip.children[focused]?.focus({ preventScroll: true });
 }
 
 // ---------------------------------------------------------------- filters
@@ -153,8 +176,8 @@ function buildFilters() {
   const f = state.filters;
   const m = state.meta;
   const search = h('input', {
-    type: 'search', placeholder: 'Search counterparty, vessel, trade #, T4, linkage…', value: f.q,
-    title: 'Searches every date. Shortcut: /',
+    type: 'search', placeholder: 'Search movements…', value: f.q, 'aria-label': 'Search movements across all dates',
+    title: 'Search counterparty, vessel, trade #, T4, linkage and notes across all dates (/)',
     oninput: debounce((e) => { f.q = e.target.value; renderTable(); syncReset(); }, 120),
     onkeydown: (e) => {
       if (e.key !== 'Enter') return;
@@ -165,6 +188,16 @@ function buildFilters() {
     },
   });
 
+  const searchBox = h('label', { class: 'board-search' },
+    svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+      svg('circle', { cx: 10, cy: 10, r: 7 }), svg('path', { d: 'm15 15 6 6' })),
+    search, h('kbd', {}, '/'));
+  els.todayLabel = h('span', {}, `Today · ${fmtDay(state.board?.today || m.today)}`);
+  const today = h('button', {
+    class: 'btn jump-today', title: 'Jump to today or the nearest visible day (T)', onclick: scrollToToday,
+  }, svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' },
+    svg('rect', { x: 3, y: 5, width: 18, height: 16, rx: 2 }),
+    svg('path', { d: 'M7 3v4m10-4v4M3 10h18M7 15h3' })), els.todayLabel);
   const period = h('select', {
     title: 'Which dates to show',
     onchange: (e) => { applyPeriod(e.target.value); applyFilters(); },
@@ -176,8 +209,8 @@ function buildFilters() {
         h('input', { type: 'date', value: f.to || '', onchange: (e) => { f.to = e.target.value; renderTable(); } }))
     : null;
 
-  const stagePill = (label, active, onclick) => h('button', { class: `toggle-pill ${active ? 'on' : ''}`, onclick }, label);
-  const stages = h('div', { class: 'group seg' },
+  const stagePill = (label, active, onclick) => h('button', { class: `toggle-pill ${active ? 'on' : ''}`, 'aria-pressed': String(active), onclick }, label);
+  const stages = h('div', { class: 'group seg', role: 'group', 'aria-label': 'Filter by stage' },
     stagePill('All', !f.stages.size, () => { f.stages.clear(); applyFilters(); }),
     m.stages.map((s) => stagePill(stageName(s), f.stages.has(s), () => {
       f.stages.has(s) ? f.stages.delete(s) : f.stages.add(s);
@@ -193,9 +226,9 @@ function buildFilters() {
     ? h('button', { class: 'active-chip', title: 'Show all tanks again', onclick: () => { f.tank = ''; applyFilters(); } }, `Tank ${f.tank}`, h('span', { class: 'x' }, '✕'))
     : null;
 
-  els.count = h('span', { class: 'result-count' });
+  els.count = h('span', { class: 'result-count', role: 'status' });
   els.reset = h('button', { class: 'btn xs', onclick: resetFilters, title: 'Back to the default view' }, 'Reset');
-  setChildren(els.filters, search, period, custom, stages, loc, tankChip, els.count, els.reset);
+  setChildren(els.filters, h('h2', {}, 'Movements', els.count), today, searchBox, period, custom, loc, stages, tankChip, els.reset);
   syncReset();
 }
 
@@ -214,22 +247,29 @@ function issueMatches(m, issue) {
 function renderIssues() {
   const f = state.filters;
   const moves = state.board?.movements || [];
+  const actionCount = moves.filter(m => issueMatches(m, 'action')).length;
+  const toggle = code => { f.issue = f.issue === code ? '' : code; applyFilters(); };
   const chips = [];
   for (const def of ISSUES) {
     const hits = moves.filter((m) => m.warnings.some((w) => w.code === def.code));
-    if (!hits.length) continue;
+    if (!hits.length && f.issue !== def.code) continue;
     const sev = hits.some((m) => m.warnings.some((w) => w.code === def.code && w.severity === 'danger')) ? 'danger'
       : hits.some((m) => m.warnings.some((w) => w.code === def.code && w.severity === 'warning')) ? 'warning' : 'info';
-    const active = f.issue === def.code || (f.issue === 'action' && sev !== 'info');
+    const active = f.issue === def.code;
     chips.push(h('button', {
       class: `issue-chip ${sev} ${active ? 'on' : ''}`,
-      title: active ? 'Click to show everything again' : `Show only the ${hits.length} movement${hits.length > 1 ? 's' : ''} with this issue`,
-      onclick: () => { f.issue = f.issue === def.code ? '' : def.code; applyFilters(); },
-    }, h('b', {}, hits.length), ` ${def.label}`));
+      'aria-pressed': String(active),
+      title: active ? 'Clear issue filter' : `Show ${hits.length} movement${hits.length > 1 ? 's' : ''} with this issue across all dates`,
+      onclick: () => toggle(def.code),
+    }, def.label, h('b', {}, hits.length)));
   }
   setChildren(els.issues,
-    h('span', { class: 'bar-label' }, 'Attention'),
-    chips.length ? chips : h('span', { class: 'all-clear' }, '✓ All clear'),
+    actionCount || f.issue === 'action' ? h('button', {
+      class: 'action-filter', 'aria-pressed': String(f.issue === 'action'),
+      title: 'Movements with a warning or blocker across all dates, counted once (A)',
+      onclick: () => toggle('action'),
+    }, 'Needs action', h('b', {}, actionCount)) : h('span', { class: 'all-clear' }, 'No movement warnings'),
+    chips,
     colorKey());
 }
 
@@ -249,7 +289,7 @@ function filtered() {
     if (f.location && m.location !== f.location) return false;
     if (f.tank && !m.tank_legs.some((l) => l.tank_id === f.tank)) return false;
     if (!issueMatches(m, f.issue)) return false;
-    // Search and the "Attention" chips look across all dates.
+    // Search and issue filters look across all dates.
     if (!terms.length && !f.issue) {
       if (f.from && m.move_date < f.from) return false;
       if (f.to && m.move_date > f.to) return false;
@@ -271,6 +311,7 @@ function renderTable() {
   els.count.textContent = `${rows.length} / ${state.board.movements.length}${f.q || f.issue ? ' · all dates' : ''}`;
   syncReset();
   const today = state.board.today;
+  els.todayLabel.textContent = `Today · ${fmtDay(today)}`;
   const plain = !f.q && !f.issue && !f.stages.size && !f.location && !f.tank;
   const searchTerms = f.q.toLowerCase().split(/\s+/).filter(Boolean);
   const showMonthEnds = !searchTerms.length && !f.issue && !f.stages.size && (!f.location || f.location === 'BOSTCO');

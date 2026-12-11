@@ -6,6 +6,21 @@
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
 }
 .sheet-scroll { flex: 1; min-height: 0; overflow: auto; }
+.first-movement {
+  position: sticky; left: 0; display: flex; justify-content: center; align-items: center;
+  padding: clamp(22px, 8vh, 90px) 14px 16px; gap: 36px;
+}
+.first-movement::before {
+  content: ""; width: min(36vw, 390px); aspect-ratio: 390 / 135;
+  background: url(/static/img/quay.svg) center / contain no-repeat;
+}
+.first-movement h3 { margin: 0; font-size: 21px; letter-spacing: -.025em; }
+.first-movement p { margin: 5px 0 16px; color: var(--muted); }
+.first-movement .btn { padding: 6px 12px; margin-right: 8px; }
+@media (max-width: 670px) {
+  .first-movement { flex-direction: column; gap: 14px; padding-top: 16px; text-align: center; }
+  .first-movement::before { width: min(60vw, 265px); }
+}
 
 /* Fixed column widths (set on <col>) so nothing jumps while typing; Movement takes what is left. */
 table.grid.sheet { table-layout: fixed; min-width: 1500px; font-size: 13px; }
@@ -52,7 +67,7 @@ table.grid.sheet td.desc .move-inds { margin-left: auto; flex: none; display: in
 .platts-tag.warn { background: #fef3c7; color: #92400e; box-shadow: inset 0 0 0 1px #f59e0b; }
 .platts-tag.fail { background: #fee2e2; color: #991b1b; box-shadow: inset 0 0 0 1px #ef4444; }
 .adj-tag { background: #ede9fe; color: #5b21b6; }
-/* several linkage numbers on a movement: one above the other, the same way */
+/* several T4 or linkage numbers on a movement: one above the other, the same way */
 table.grid.sheet td.stack .c { height: auto; padding: 3px 0; line-height: normal; }
 table.grid.sheet td.stack .t { height: 19px; line-height: 19px; overflow: hidden; text-overflow: ellipsis; }
 /* no linkage number yet: the deal legs' trade numbers stand in for it, in grey (on a yellow cell, in its ink) */
@@ -120,6 +135,7 @@ td.tank > .cell-editor { width: 100%; text-align: right; font-variant-numeric: t
 select.cell-editor { width: max(100%, 132px); padding: 0 2px; }
 input[type=date].cell-editor { width: 136px; }
 textarea.cell-editor { width: max(100%, 380px); height: auto; padding: 4px 6px; line-height: 1.35; resize: none; }
+td[data-col="t4_number"] > textarea.cell-editor { width: max(100%, 240px); } /* one T4 number per line */
 td[data-col="linkage"] > textarea.cell-editor { width: max(100%, 132px); } /* one linkage number per line */
 
 /* ---------- day rows ---------- */
@@ -222,10 +238,10 @@ table.grid.sheet tbody tr.month-end-row.is-reconciled td.me-linkage.me-lk-filled
 .me-lk-editor .me-lk-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; }
 .me-lk-lbl { display: flex !important; align-items: center; gap: 6px; flex-wrap: wrap; }
 table.grid.sheet tbody tr.month-end-row td.me-date {
-  font-weight: 700; font-variant-numeric: tabular-nums; color: #1d3557;
+  padding-inline: 3px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: #1d3557;
 }
 table.grid.sheet tbody tr.month-end-row td.me-type {
-  background: #2b4c7e; color: #fff; font-weight: 700; font-size: 11.5px; letter-spacing: .01em;
+  background: var(--accent); color: #fff; font-weight: 600; font-size: 11px; padding-inline: 2px; text-align: center;
 }
 table.grid.sheet tbody tr.month-end-row.is-reconciled td.me-type { background: #1e6b43; }
 table.grid.sheet tbody tr.month-end-row.future:not(.has-gauges) td.me-type { background: #64748b; }
@@ -235,9 +251,10 @@ table.grid.sheet tbody tr.month-end-row td.me-loc {
   background: #e9e3f9; color: #4c2a9b; font-weight: 700; font-size: 12px;
 }
 
+table.grid.sheet tbody tr.month-end-row td.me-stage { padding-inline: 2px; }
 .me-pill {
   display: inline-flex; align-items: center; justify-content: center; width: 100%;
-  height: 19px; margin-top: 4px; padding: 0 6px; border-radius: 999px;
+  height: 19px; margin-top: 4px; padding: 0 2px; border-radius: 3px;
   font-size: 11px; font-weight: 700; line-height: 1;
 }
 .me-pill.me-st-reconciled { background: #16a34a; color: #fff; }
@@ -247,7 +264,13 @@ table.grid.sheet tbody tr.month-end-row td.me-loc {
 
 .me-label-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .me-title { font-weight: 700; color: #162a47; flex: none; }
-.me-sub { font-size: 11.5px; color: #445a78; flex: none; }
+.me-sub { font-size: 11.5px; color: #445a78; }
+@media (max-width: 1460px) {
+  .me-sub { display: none; }
+  table.grid.sheet tbody tr.month-end-row td.me-cell .me-label-wrap:has(.me-var-tag) {
+    height: auto; flex-wrap: wrap; line-height: 17px; gap: 2px;
+  }
+}
 .me-var-tag {
   flex: none; padding: 0 5px; border-radius: 4px; font-size: 11px; font-weight: 700;
   font-variant-numeric: tabular-nums; line-height: 17px;

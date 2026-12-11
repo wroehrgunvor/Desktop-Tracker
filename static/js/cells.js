@@ -2,7 +2,7 @@
 // sheet.js draws the cells; this module moves the cursor, opens an editor inside a cell and saves what was typed.
 import { post, put, del } from './api.js';
 import { state, refreshBoard, movementById } from './state.js';
-import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName, linkageList } from './util.js';
+import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName } from './util.js';
 import { confirmDialog } from './modals.js';
 import { isConflict, resolveConflict, withWas } from './share.js';
 
@@ -157,7 +157,7 @@ function offerNextStage(detail) {
 }
 
 async function saveField(m, col, raw) {
-  const value = col.list ? linkageList(raw).join(' / ') : raw.trim();
+  const value = col.list ? col.list(raw).join(' / ') : raw.trim();
   const old = m[col.key] ?? '';
   if (value === old || (!value && !col.blank && col.kind !== 'text')) return;
   const detail = await guardedPut(`/movements/${m.id}`, { [col.key]: value }, m);
@@ -253,8 +253,8 @@ export function edit(typed) {
     }
     el = h('input', { type: 'text', class: 'num', value: typed ?? (legs[0] ? String(legs[0].effective_bbl) : '') });
   } else if (col.multiline || col.list) {
-    // a list (the linkage numbers) is typed one per line: Alt+Enter starts the next one
-    const text = typed ?? (col.list ? linkageList(m[col.key]).join('\n') : (m[col.key] || ''));
+    // a list (T4 or linkage numbers) is typed one per line: Alt+Enter starts the next one
+    const text = typed ?? (col.list ? col.list(m[col.key]).join('\n') : (m[col.key] || ''));
     el = h('textarea', { rows: text.split('\n').length, value: text });
   } else {
     el = h('input', { type: 'text', value: typed ?? (m[col.key] || '') });
