@@ -37,11 +37,15 @@ function fillCell(stats, previous) {
     comparison(stats, previous, 'fill'));
 }
 
-function limitCell(points, from) {
-  const breach = points.find(p => p.date >= from && p.state);
-  return breach ? td(`usage-limit ${breach.state}`,
-    breach.state === 'danger' ? 'Over fill' : 'Below min', sub(fmtDate(breach.date)))
-    : td('usage-limit', 'Within limits');
+function limitCell({ points, tank }, from, inspect) {
+  const day = points.find(p => p.date >= from && (p.state || p.breach));
+  if (!day) return td('usage-limit', 'Within limits');
+  const level = day.breach?.level ?? day.close;
+  const over = level > tank.gross_safe_fill;
+  const gap = over ? level - tank.gross_safe_fill : tank.min_circ - level;
+  return td(`usage-limit ${over ? 'danger' : 'warning'}`, h('button', { class: 'linkbtn',
+    title: 'Inspect this day in the tank ledger', onclick: () => inspect(day.date, tank.id, day.breach?.id) },
+    `${fmtNum(Math.ceil(gap))} ${over ? 'over' : 'below min'}`), sub(fmtDate(day.date), !day.state ? ' · intraday' : ''));
 }
 
 function trend(row, stats, context) {
@@ -73,10 +77,11 @@ function trend(row, stats, context) {
     graph.append(path(`${close}V35H${x(first)}Z`, 'usage-area'), path(close, 'usage-close'), path(mean, 'usage-mean'));
   }
   points.forEach((p, i) => {
-    if (!stats[i + offset] || (!p.state && !p.gauge)) return;
-    graph.append(svg('circle', { cx: x(i), cy: y(p.close), r: 2.2,
-      fill: p.state === 'danger' ? '#bd2028' : p.state ? '#aa5800' : '#fff',
-      stroke: p.state ? 'none' : '#253846' }));
+    if (!stats[i + offset] || (!p.state && !p.breach && !p.gauge)) return;
+    const level = p.breach?.level ?? p.close;
+    graph.append(svg('circle', { cx: x(i), cy: y(level), r: 2.2,
+      fill: level > cap ? '#bd2028' : p.state || p.breach ? '#aa5800' : '#fff',
+      stroke: p.state || p.breach ? 'none' : '#253846' }));
   });
   graph.append(path(`M${x(index)} 0V${H}`, 'usage-anchor'));
   if (stats[index + offset]) graph.append(svg('circle', {
@@ -98,6 +103,7 @@ function trend(row, stats, context) {
       `${row.tank.id || 'Active leases'} · ${fmtDay(p.date)}${p.date > today ? ' · projected' : ''}${p.gauge ? ' · gauge' : ''}`),
       s ? [
         pair('Closing balance', `${barrels(p.close)} bbl`),
+        p.breach ? pair('First breach', `${barrels(p.breach.level)} bbl`) : null,
         pair(`${s.days}d average`, `${barrels(s.average)} bbl`),
         pair('Average fill', percent(s.fill)),
         pair(`${s.days}d out`, `${barrels(s.outgoing)} bbl`),
@@ -117,7 +123,7 @@ function trend(row, stats, context) {
   return cell;
 }
 
-export function utilizationPanel(data, opts, select, openTank) {
+export function utilizationPanel(data, opts, select, openTank, inspect) {
   const { days, start, end, today, offset, usage } = data;
   const window = opts.window;
   const requested = opts.asOf || today;
@@ -143,6 +149,9 @@ export function utilizationPanel(data, opts, select, openTank) {
       ? h('button', { class: 'btn xs', onclick: () => select({ asOf: null }) }, 'Today') : null,
     h('span', { class: `usage-basis ${asOf > today ? 'forecast' : ''}` },
       `${asOf > today ? 'Projected' : 'Book'} · ${fmtDate(addDays(asOf, 1 - window))} – ${fmtDate(asOf)} · ${data.include_potential ? 'includes potential' : 'firm only'}`),
+    h('select', { 'aria-label': 'Order utilization', value: opts.order, onchange: e => select({ order: e.target.value }) },
+      [['tank', 'Tank order'], ['breach', 'First limit breach'], ['turns', 'Lowest turns'], ['idle', 'Most idle days'], ['fill', 'Lowest avg fill']]
+        .map(([key, label]) => h('option', { value: key }, label))),
     h('button', { class: 'linkbtn', 'aria-expanded': String(opts.showMath), onclick: () => select({ showMath: !opts.showMath }) },
       opts.showMath ? 'Hide definitions' : 'How it’s calculated'));
 
@@ -158,11 +167,23 @@ export function utilizationPanel(data, opts, select, openTank) {
     th('Out · bbl', 'Withdrawals and transfers out during the window'),
     th('Turns', 'Outbound barrels ÷ average inventory for this window'),
     th('Idle days', 'Days without a receipt or withdrawal'),
-    th('Next EOD limit', `First closing breach from ${fmtDay(asOf)} through ${fmtDay(end)}`, 'usage-limit')));
+    th('First breach', `First movement or closing breach from ${fmtDay(asOf)} through ${fmtDay(end)}`, 'usage-limit')));
 
+  const seriesByTank = new Map([...usage.rows, usage.fleet].map(row => [row, rolling(row, window)]));
+  const rank = row => {
+    const s = seriesByTank.get(row)[offset + index];
+    if (!s) return Infinity;
+    if (opts.order === 'breach') {
+      const i = row.points.findIndex(p => p.date >= asOf && (p.state || p.breach));
+      return i < 0 ? Infinity : i;
+    }
+    return opts.order === 'idle' ? -s.idle : s[opts.order] ?? Infinity;
+  };
+  const rows = [...usage.rows];
+  if (opts.order !== 'tank') rows.sort((a, b) => rank(a) - rank(b));
   function line(row, fleet = false) {
     const t = row.tank;
-    const series = rolling(row, window);
+    const series = seriesByTank.get(row);
     const s = series[offset + index];
     const prior = series[offset + index - window];
     const previous = prior?.days === window && s?.days === window ? prior : null;
@@ -181,7 +202,7 @@ export function utilizationPanel(data, opts, select, openTank) {
       td('num usage-turns', h('span', {}, turns(s)),
         s && s.turns == null ? sub('Check stock') : comparison(s, previous, 'turns')),
       td('num', s ? `${s.idle} / ${s.days}` : '—'),
-      fleet || !s ? td('usage-limit', '—') : limitCell(row.points, asOf));
+      fleet || !s ? td('usage-limit', '—') : limitCell(row, asOf, inspect));
   }
   return h('div', { class: 'usage' }, heading,
     opts.showMath ? h('div', { class: 'usage-math' },
@@ -190,7 +211,7 @@ export function utilizationPanel(data, opts, select, openTank) {
       h('div', {}, h('b', {}, 'Active leases. '), 'Current active tanks only, from their first shared day. Transfers count at each tank but net within each movement for the fleet. Mixed net flows are marked planned. Idle days have no flow across the relevant boundary.')) : null,
     h('div', { class: 'usage-scroll' },
       h('table', { class: 'usage-table', 'aria-label': `Tank utilization over ${window} days through ${asOf}` },
-        head, h('tbody', {}, usage.rows.map(row => line(row))), h('tfoot', {}, line(usage.fleet, true)))),
+        head, h('tbody', {}, rows.map(row => line(row))), h('tfoot', {}, line(usage.fleet, true)))),
     h('div', { class: 'usage-key' },
       h('span', {}, 'Click a trend to change the date'),
       h('span', { class: 'usage-shade' }, 'Forecast'),

@@ -4,7 +4,9 @@
 import { get, post, put, del, upload } from './api.js';
 import { readDocument } from './intake.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtQty, fmtDate, options, toast, stageName, parseNumber, parseISO } from './util.js';
+import { h, setChildren, fmtNum, fmtQty, fmtDate, options, toast, stageName, parseNumber, parseISO, addDays } from './util.js';
+import { coverage, currentCoverage } from './term_coverage.js';
+import { bucket, meter, monthGrid, portfolio, statusText } from './term_book.js';
 import { openModal, confirmDialog } from './modals.js';
 import { slug, typeChip, gradeWord, incotermTip, isAdded } from './colorkey.js';
 
@@ -14,6 +16,8 @@ let termsData = [];
 let month = null;          // YYYY-MM; null = current month
 let filter = 'current';    // current (active + upcoming) | active | past (past + archived)
 let query = '';
+const book = { side: '', status: '', mode: 'contracts', sort: 'name' };
+let requestId = 0, loadedMonth = null;
 const expanded = new Set();
 const liftScope = new Map(); // term_stem -> 'all' | 'month'
 
@@ -32,9 +36,10 @@ const termTitle = (t) => t?.title || [t?.counterparty, t?.grade].filter(Boolean)
 const openMovement = (movementId, dealId) => document.dispatchEvent(new CustomEvent('open-movement', {
   detail: { movementId, target: dealId ? { key: 'term', dealId } : null },
 }));
-export const termsContext = () => ({ month, filter, query, expanded: [...expanded], scope: [...liftScope] });
+export const termsContext = () => ({ month, filter, query, book: { ...book }, expanded: [...expanded], scope: [...liftScope] });
 export async function restoreTerms(ctx) {
   month = ctx.month; filter = ctx.filter; query = ctx.query;
+  Object.assign(book, ctx.book);
   expanded.clear(); ctx.expanded.forEach(x => expanded.add(x));
   liftScope.clear(); ctx.scope.forEach(([k,v]) => liftScope.set(k,v));
   await showTerms();
@@ -47,42 +52,71 @@ function closeAllMenus() {
 export function initTerms() {
   els = {
     bar: h('div', { class: 'terms-bar' }),
+    totals: h('div', { class: 'tc-totals' }),
+    tools: h('div', { class: 'tc-tools' }),
     panel: h('div', { class: 'panel terms-panel' }),
   };
-  root().append(els.bar, els.panel);
-  on('board', () => { if (state.view === 'terms') showTerms(); });
+  root().append(els.bar, els.totals, els.tools, els.panel);
+  on('board', () => { if (state.view === 'terms') showTerms(true); });
   document.addEventListener('click', () => closeAllMenus());
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAllMenus(); });
 }
 
 export async function focusTerm(detail = {}) {
   if (detail?.month) month = detail.month;
-  await showTerms();
+  if (!await showTerms()) return;
   if (detail?.stem) {
     query = '';
+    Object.assign(book, { side: '', status: '', mode: 'contracts' });
     expanded.add(detail.stem);
     const found = termsData.find((t) => t.term_stem === detail.stem);
-    if (found && (found.period_status === 'past' || found.period_status === 'archived')) {
-      filter = 'past';
-    } else if (found && filter === 'past') {
-      filter = 'current';
-    }
+    filter = ['past', 'archived'].includes(found?.period_status) ? 'past' : 'current';
+    liftScope.set(detail.stem, detail.dealId && found?.liftings.some(l => l.deal_id === detail.dealId &&
+      l.effective_month !== shownTermMonth()) ? 'all' : 'month');
     render();
     const row = (detail.dealId && root().querySelector(`tr[data-lifting="${Number(detail.dealId)}"]`))
       || root().querySelector(`tr[data-stem="${CSS.escape(detail.stem)}"]`);
-    row?.scrollIntoView({ block: 'nearest' });
+    row?.scrollIntoView({ block: 'center' });
   }
 }
 
-export async function showTerms() {
+export async function showTerms(background = false) {
+  const seq = ++requestId, m = shownTermMonth();
+  const changed = loadedMonth !== m;
+  if (changed) {
+    root().setAttribute('aria-busy', 'true');
+    els.panel.inert = els.tools.inert = els.totals.inert = true;
+  }
   try {
-    const m = shownTermMonth();
-    termsData = await get(`/terms?month=${encodeURIComponent(m)}&include_archived=true`);
-    if (!document.activeElement?.closest?.('#view-terms input, #view-terms select')) {
-      render();
+    const data = await get(`/terms?month=${encodeURIComponent(m)}&include_archived=true`);
+    if (seq !== requestId) return false;
+    // A live board update shouldn't discard an unfinished inline quantity.
+    const editor = document.activeElement;
+    if (!changed && background && editor?.matches('.terms-panel input, .terms-panel select')) {
+      editor.addEventListener('blur', () => {
+        if (seq === requestId && state.view === 'terms') showTerms(true);
+      }, { once: true });
+      return false;
     }
+    loadedMonth = m;
+    termsData = data;
+    if (changed || !editor?.matches('.terms-search')) render();
+    else { renderPortfolio(m); renderTable(); }
+    if (changed) els.panel.querySelector('.scroll').scrollTop = 0;
+    return true;
   } catch (err) {
+    if (seq !== requestId) return false;
+    month = loadedMonth;
     toast(err.message, { kind: 'error' });
+    if (loadedMonth && changed) renderBar();
+    if (!loadedMonth) setChildren(els.panel, h('div', { class: 'empty' }, 'Contracts unavailable. ',
+      h('button', { class: 'linkbtn', onclick: () => showTerms() }, 'Retry')));
+    return false;
+  } finally {
+    if (seq === requestId) {
+      root().removeAttribute('aria-busy');
+      els.panel.inert = els.tools.inert = els.totals.inert = false;
+    }
   }
 }
 
@@ -92,8 +126,8 @@ function stepMonth(n) {
 }
 
 function jumpToMonth(ym, stemToKeep = null) {
+  if (stemToKeep) return focusTerm({ month: ym, stem: stemToKeep });
   month = ym;
-  if (stemToKeep) expanded.add(stemToKeep);
   showTerms();
 }
 
@@ -128,8 +162,8 @@ function ranges(nums) {
 function matchesSearch(t, q) {
   if (!q) return true;
   const hay = [
-    t.counterparty, t.grade, t.side, t.incoterm, t.display_stem, t.notes,
-    ...t.liftings.map((l) => `${l.trade_number || ''} ${l.move_code || ''} ${l.description || ''}`),
+    t.counterparty, t.grade, t.side, t.incoterm, t.display_stem, t.notes, t.month_detail.notes,
+    ...t.liftings.flatMap(l => [l.trade_number, l.move_code, l.description, l.transport, l.notes]),
   ].join(' ').toLowerCase();
   return q.split(/\s+/).every((w) => hay.includes(w));
 }
@@ -145,7 +179,7 @@ function visibleTerms() {
     } else if (filter === 'past') {
       if (st !== 'past' && st !== 'archived') return false;
     }
-    return matchesSearch(t, q);
+    return (!book.side || t.side === book.side) && matchesSearch(t, q);
   });
 }
 
@@ -174,57 +208,48 @@ function render() {
   renderTable();
 }
 
+function renderPortfolio(m) {
+  setChildren(els.totals, portfolio(termsData, monthName(m), book, (side, status) => {
+    const clear = side === book.side && status === book.status;
+    filter = clear ? 'current' : 'active'; query = '';
+    Object.assign(book, { side: clear ? '' : side, status: clear ? '' : status, mode: 'contracts' });
+    render();
+  }));
+}
+
 function renderBar() {
   const m = shownTermMonth();
   const curMonth = today().slice(0, 7);
   const activeList = termsData.filter((t) => t.period_status === 'active');
   const upcomingList = termsData.filter((t) => t.period_status === 'upcoming');
   const pastList = termsData.filter((t) => t.period_status === 'past' || t.period_status === 'archived');
-
-  const sumSide = (side) => {
-    const subset = activeList.filter((t) => t.side === side && t.month.monthly_bbl != null);
-    if (!subset.length) return null;
-    const target = subset.reduce((s, t) => s + (t.month.monthly_bbl || 0), 0);
-    const nom = subset.reduce((s, t) => s + (t.month.lifted_bbl || 0) + (t.month.scheduled_bbl || 0), 0);
-    const outsideTol = subset.filter((t) => !t.month_detail.within_tolerance && Math.abs(t.month.remaining_bbl || 0) > 0.5);
-    const left = target - nom;
-    const statusTxt = !outsideTol.length
-      ? (Math.abs(left) <= 0.5 ? '(✓ matched)' : '(✓ in tol.)')
-      : left > 0.5 ? `(${fmtNum(left)} left)` : left < -0.5 ? `(${fmtNum(-left)} over)` : '(✓ matched)';
-    return h('span', { class: 'kpi' },
-      `${side === 'BUY' ? 'Buys' : 'Sells'}: `,
-      h('b', {}, fmtNum(nom)), ` / ${fmtNum(target)} bbl `,
-      statusTxt);
-  };
-
-  const pick = (key, label, title) => h('button', {
-    class: `btn xs ${filter === key ? 'primary' : ''}`,
-    title,
-    onclick: () => { filter = key; render(); },
-  }, label);
-
+  renderPortfolio(m);
   const searchInput = h('input', {
     type: 'search',
-    class: 'terms-search',
-    placeholder: 'Search counterparty, grade, trade #…',
+    class: 'terms-search', 'aria-label': 'Search contracts and liftings',
+    placeholder: 'Counterparty, grade, trade, vessel…',
     value: query,
     oninput: (e) => { query = e.target.value; renderTable(); },
   });
 
   setChildren(els.bar,
     h('span', { class: 'month-step' },
-      h('button', { class: 'btn xs', title: 'Previous month', onclick: () => stepMonth(-1) }, '‹'),
-      h('b', {}, monthName(m)),
-      h('button', { class: 'btn xs', title: 'Next month', onclick: () => stepMonth(1) }, '›'),
+      h('button', { class: 'btn', title: 'Previous month', onclick: () => stepMonth(-1) }, '‹'),
+      h('input', { type: 'month', value: m, 'aria-label': 'Quota month', onchange: e => {
+        if (e.target.value) jumpToMonth(e.target.value); else e.target.value = m;
+      } }),
+      h('button', { class: 'btn', title: 'Next month', onclick: () => stepMonth(1) }, '›'),
       m !== curMonth ? h('button', { class: 'btn xs', onclick: () => { month = null; showTerms(); } }, 'This month') : null),
-    h('div', { class: 'group' },
-      pick('current', `Active & Upcoming (${activeList.length + upcomingList.length})`, `Contracts active in ${monthName(m)} plus upcoming contracts`),
-      upcomingList.length ? pick('active', `Active in ${shortMonthName(m)} (${activeList.length})`, `Only contracts active in ${monthName(m)}`) : null,
-      pastList.length || filter === 'past'
-        ? pick('past', `Past & Archived (${pastList.length})`, 'Ended or archived term contracts (hidden by default)')
-        : null),
+    h('div', { class: 'tc-views' }, [['contracts', 'Contracts'], ['matrix', '6 months']].map(([key, text]) =>
+      h('button', { 'aria-pressed': String(book.mode === key), onclick: () => { book.mode = key; render(); } }, text))),
+    h('select', { 'aria-label': 'Contract period', onchange: e => {
+      filter = e.target.value; book.status = ''; render();
+    } }, options([['current', `Active & upcoming (${activeList.length + upcomingList.length})`],
+      ['active', `Active (${activeList.length})`], ['past', `Past & archived (${pastList.length})`],
+      ['all', `All periods (${termsData.length})`]], filter)),
+    h('select', { 'aria-label': 'Contract side', onchange: e => { book.side = e.target.value; render(); } },
+      options([['', 'All sides'], ...[...new Set(['BUY', 'SELL', ...termsData.map(t => t.side)])].map(s => [s, s])], book.side)),
     searchInput,
-    h('div', { class: 'terms-kpis' }, sumSide('BUY'), sumSide('SELL')),
     h('div', { class: 'right-actions' },
       h('button', {
         class: 'btn primary',
@@ -288,41 +313,17 @@ function statusLeftCell(t) {
         }, `${shortMonthName(endYm)} →`) : null));
   }
 
-  if (mo.monthly_bbl == null) {
-    return h('td', { class: 'num muted', title: `Enter a monthly volume to see what is left for ${monthName(m)}` },
-      mo.liftings ? `${fmtNum(md.nominated_bbl)} nom.` : 'set volume');
-  }
-
-  if (mo.monthly_bbl === 0 && md.is_override) {
-    return h('td', { class: 'num muted' }, 'Skipped (0)');
-  }
-
-  const share = (v) => `${Math.min(100, Math.max(0, mo.monthly_bbl > 0 ? (v / mo.monthly_bbl * 100) : 0))}%`;
-  const rem = mo.remaining_bbl;
-  const zero = Math.abs(rem) <= 0.5;
-  const satisfied = zero || !!md.within_tolerance;
-  const over = !satisfied && rem < -0.5;
-  const allLifted = satisfied && mo.lifted_bbl > 0 && mo.scheduled_bbl === 0;
-  const tolClass = satisfied ? 'done-zero' : over ? 'over' : '';
-
-  const label = allLifted ? '✓ Complete'
-    : satisfied ? '✓ Scheduled'
-    : over ? `${fmtNum(-rem)} over`
-    : `${fmtNum(rem)} left`;
-
+  const c = currentCoverage(t);
   const tipParts = [
-    `${fmtNum(mo.lifted_bbl)} lifted + ${fmtNum(mo.scheduled_bbl)} scheduled = ${fmtNum(md.nominated_bbl)} nominated, of ${fmtNum(mo.monthly_bbl)} bbl target`,
+    `${fmtNum(c.lifted)} lifted + ${fmtNum(c.scheduled)} scheduled = ${fmtNum(c.nominated)} nominated in ${monthName(m)}`,
     md.tolerance_bbl != null
-      ? `±${t.tolerance_pct}% tolerance (±${fmtNum(md.tolerance_bbl)} bbl)${md.within_tolerance && !zero ? ' — satisfied within tolerance' : ''}`
+      ? `±${t.tolerance_pct}% tolerance (±${fmtNum(md.tolerance_bbl)} bbl)${md.within_tolerance && !c.missing ? ' — within tolerance' : ''}`
       : null,
     md.actual_bbl ? `Shore actuals recorded so far: ${fmtNum(md.actual_bbl)} bbl` : null,
   ].filter(Boolean);
 
-  return h('td', { class: `num left ${tolClass}`, title: tipParts.join('\n') },
-    label,
-    h('div', { class: 'term-bar' },
-      h('i', { class: 'done', style: { width: share(mo.lifted_bbl) } }),
-      h('i', { class: 'plan', style: { width: share(mo.scheduled_bbl) } })));
+  return h('td', { class: `num left ${c.state}`, title: tipParts.join('\n') },
+    statusText(c), meter(c));
 }
 
 async function saveBaseVolume(t, qtyEl, unitEl) {
@@ -410,7 +411,7 @@ async function removeContract(t) {
   }
 }
 
-function volumeCell(t) {
+function volumeEditor(t) {
   const m = shownTermMonth();
   const md = t.month_detail;
   const st = t.period_status;
@@ -432,8 +433,7 @@ function volumeCell(t) {
     });
     qtyEl.addEventListener('change', () => saveOverrideInline(t, m, qtyEl, unitEl));
     unitEl.addEventListener('change', () => saveOverrideInline(t, m, qtyEl, unitEl));
-    return h('td', { onclick: stop },
-      h('div', { class: 'tc-vol-stack' },
+    return h('div', { class: 'tc-vol-stack' },
         h('div', { class: 'tc-vol-box' },
           qtyEl,
           unitEl,
@@ -443,7 +443,7 @@ function volumeCell(t) {
             onclick: () => resetMonthOverride(t, m),
           }, '↺')),
         h('span', { class: 'tc-ovr-hint' },
-          `${shortMonthName(m)} only${t.monthly_qty != null ? ` · base ${fmtQty(t.monthly_qty, t.monthly_unit)}` : ''}`)));
+          `${shortMonthName(m)} only${t.monthly_qty != null ? ` · base ${fmtQty(t.monthly_qty, t.monthly_unit)}` : ''}`));
   }
 
   const baseUnit = h('select', { class: 'term-unit', title: 'Standard monthly volume unit', onclick: stop },
@@ -463,23 +463,20 @@ function volumeCell(t) {
   baseQty.addEventListener('change', () => saveBaseVolume(t, baseQty, baseUnit));
   baseUnit.addEventListener('change', () => saveBaseVolume(t, baseQty, baseUnit));
 
-  return h('td', { onclick: stop },
-    h('div', { class: 'tc-vol-box' },
+  return h('div', { class: 'tc-vol-box' },
       baseQty,
       baseUnit,
       st === 'active' ? h('button', {
         class: 'btn xs tc-adj-btn',
         title: `Adjust ${monthName(m)} target only (e.g. carryover, partial month, or 0 to skip) without changing other months`,
         onclick: () => adjustMonthModal(t, m),
-      }, `${shortMonthName(m).split(' ')[0]} ±`) : h('span', { class: 'muted small' }, '/mo')));
+      }, `${shortMonthName(m).split(' ')[0]} ±`) : h('span', { class: 'muted small' }, '/mo'));
 }
 
 function moreActionsMenu(t) {
   const m = shownTermMonth();
   const nextM = shiftMonthStr(m, 1);
-  const mo = t.month;
-  const md = t.month_detail;
-  const canRoll = t.period_status === 'active' && mo.monthly_bbl != null && !md.within_tolerance && Math.abs(mo.remaining_bbl || 0) > 0.5;
+  const canRoll = ['over', 'short'].includes(bucket(t));
 
   const menu = h('details', { class: 'tc-more' },
     h('summary', { class: 'btn xs', title: 'More contract actions' }, '⋯'),
@@ -513,10 +510,18 @@ function moreActionsMenu(t) {
 
   menu.addEventListener('click', (e) => {
     e.stopPropagation();
+    for (const other of document.querySelectorAll('details.tc-more[open]')) {
+      if (other !== menu) other.removeAttribute('open');
+    }
+  });
+  menu.addEventListener('toggle', () => {
     if (menu.open) {
-      for (const other of document.querySelectorAll('details.tc-more[open]')) {
-        if (other !== menu) other.removeAttribute('open');
-      }
+      const pane = els.panel.querySelector('.scroll').getBoundingClientRect();
+      const rect = menu.getBoundingClientRect();
+      const pop = menu.querySelector('.tc-more-pop');
+      const above = rect.top - pane.top - 42, below = pane.bottom - rect.bottom - 6;
+      menu.classList.toggle('above', below < pop.scrollHeight && above > below);
+      pop.style.maxHeight = `${Math.max(80, above, below)}px`;
     }
   });
   return menu;
@@ -524,6 +529,18 @@ function moreActionsMenu(t) {
 
 function contractRowPair(t) {
   const mo = t.month;
+  const c = currentCoverage(t);
+  const at = shownTermMonth();
+  const lifts = t.liftings.filter(l => l.effective_month === at);
+  const moved = l => ['Gauged', 'Actualized'].includes(l.stage);
+  const next = lifts.filter(l => !moved(l))
+    .sort((a, b) => a.move_date.localeCompare(b.move_date))[0];
+  function volume(value, done) {
+    const missing = lifts.some(l => moved(l) === done && l.bbl_equiv == null);
+    return h('td', { class: 'num', title: missing ? 'Incomplete: one or more nominated quantities are missing' : null },
+      missing ? h('span', { class: 'tc-incomplete' }, value ? `${fmtNum(value)} + ?` : 'Unknown') :
+        mo.liftings ? fmtNum(value) : '—');
+  }
   const open = expanded.has(t.term_stem);
   const st = t.period_status;
   const stop = (e) => e.stopPropagation();
@@ -532,49 +549,66 @@ function contractRowPair(t) {
     t.display_stem ? h('span', { class: 'mono', title: 'Deal / contract stem' }, `#${t.display_stem}`) : null,
     t.tolerance_pct != null ? h('span', { class: 'tc-tol' }, `±${t.tolerance_pct}% tol.`) : null,
     st === 'upcoming' && t.lifting_count > 0 ? h('span', {}, `${t.lifting_count} pre-scheduled`) : null,
-    t.notes ? h('span', { title: t.notes }, `${t.notes.length > 56 ? `${t.notes.slice(0, 56)}…` : t.notes}`) : null,
+    periodBadge(t),
+    t.month_detail.notes ? h('span', { title: t.month_detail.notes }, 'Month note') : null,
   ].filter(Boolean);
 
+  const toggle = () => {
+    open ? expanded.delete(t.term_stem) : expanded.add(t.term_stem);
+    renderTable();
+    const row = els.panel.querySelector(`tr[data-stem="${CSS.escape(t.term_stem)}"]`);
+    if (row && open === false) {
+      const pane = els.panel.querySelector('.scroll');
+      const bottom = row.nextElementSibling.getBoundingClientRect().bottom;
+      const top = row.getBoundingClientRect().top - pane.getBoundingClientRect().top - 40;
+      pane.scrollTop += Math.min(Math.max(0, top), Math.max(0, bottom - pane.getBoundingClientRect().bottom));
+    }
+  };
   const mainRow = h('tr', {
     class: `contract-row ${open ? 'open' : ''} st-${st}`,
     dataset: { stem: t.term_stem },
-    onclick: () => { open ? expanded.delete(t.term_stem) : expanded.add(t.term_stem); renderTable(); },
+    onclick: toggle,
   },
     h('td', {},
       h('div', { class: 'tc-title' },
-        h('span', { class: 'caret' }, open ? '▾' : '▸'),
-        t.counterparty
-          ? h('b', { class: 'tc-cp' }, t.counterparty)
-          : h('button', {
-              class: 'linkbtn small',
-              title: 'Set counterparty and grade for this term contract',
-              onclick: (e) => { e.stopPropagation(); termContractModal(t); },
-            }, `${t.display_stem || 'Unnamed'} — set counterparty`),
+        h('button', { class: 'tc-cp', 'aria-expanded': String(open), title: 'Show contract and liftings' },
+          h('span', { class: 'caret' }, open ? '▾' : '▸'), t.counterparty || t.display_stem || 'Unnamed contract'),
         gradeWord(t.grade),
         h('span', { class: `side side-${t.side}` }, t.side),
         incoBadge(t.incoterm),
-        periodBadge(t),
         t.archived ? h('span', { class: 'pill muted' }, 'archived') : null),
       subBits.length ? h('div', { class: 'tc-sub' }, subBits.flatMap((el, idx) => (idx ? [h('span', { class: 'dot' }, '·'), el] : [el]))) : null),
-    volumeCell(t),
-    h('td', { class: 'num' }, st === 'upcoming' && !mo.liftings ? '—' : String(mo.liftings || 0)),
-    h('td', { class: 'num' }, mo.liftings ? fmtNum(mo.lifted_bbl) : ''),
-    h('td', { class: 'num' }, mo.liftings ? fmtNum(mo.scheduled_bbl) : ''),
+    h('td', { class: 'num tc-target', onclick: stop },
+      h('button', { class: 'linkbtn', title: st === 'active' ? `Adjust ${monthName(at)} only` : 'Edit contract',
+        onclick: () => st === 'active' ? adjustMonthModal(t, at) : termContractModal(t) },
+        mo.monthly_bbl == null ? (st === 'active' ? 'Set target' : fmtQty(t.monthly_qty, t.monthly_unit) || '—') : fmtNum(mo.monthly_bbl)),
+      h('small', {}, t.month_detail.is_override ? 'Override' : st !== 'active' ? 'Base / mo' :
+        t.monthly_unit !== 'BBL' ? fmtQty(t.monthly_qty, t.monthly_unit) : '')),
+    volume(mo.lifted_bbl, true), volume(mo.scheduled_bbl, false),
     statusLeftCell(t),
+    h('td', { class: 'tc-next' }, next ? h('button', {
+      class: `linkbtn ${next.move_date < today() ? 'late' : ''}`, title: `Open ${next.trade_number || next.move_code} · ${next.stage}`,
+      onclick: e => { stop(e); openMovement(next.movement_id, next.deal_id); },
+    }, `${fmtDate(next.move_date)}${next.move_date < today() ? ' · past due' : ''}`) : '—',
+    mo.liftings ? h('small', {}, `${mo.liftings} ${mo.liftings === 1 ? 'lifting' : 'liftings'}`) : null),
     h('td', { class: 'num', onclick: stop },
       h('div', { class: 'tc-actions' },
+        bucket(t) === 'short' && ['BUY', 'SELL'].includes(t.side) && at >= today().slice(0, 7)
+          ? h('button', { class: 'btn xs tc-check', title: 'Test the remaining nomination against tank limits for 30 days. Does not book a movement.',
+            onclick: () => {
+              const date = at === today().slice(0, 7) ? today() : `${at}-01`;
+              document.dispatchEvent(new CustomEvent('check-term-parcel', { detail: {
+                direction: t.side === 'BUY' ? 'in' : 'out', parcel: Math.round(c.remaining * 100) / 100,
+                grade: t.grade === 'HSFO' ? 'HSFO' : t.grade === 'LSFO' ? 'LSFO' : '', date, end: addDays(date, 29),
+              } }));
+            } }, 'Check tanks') : null,
         h('button', {
-          class: 'btn xs primary',
+          class: `btn xs ${c.state === 'short' ? 'primary' : ''}`,
           title: st === 'upcoming'
             ? `Pre-schedule a lifting for ${termTitle(t)} (defaults to ${t.start_month ? monthName(t.start_month) : 'start month'})`
             : `Schedule a new lifting on ${termTitle(t)}`,
           onclick: () => scheduleLiftingModal(t),
         }, st === 'upcoming' ? '+ Pre-schedule' : '+ Schedule'),
-        t.lifting_count > 0 ? h('button', {
-          class: 'btn xs',
-          title: 'Shift volume between two deals in this term (or onto a new lifting)',
-          onclick: () => shiftVolumeModal(t, null),
-        }, '⇄ Shift') : null,
         moreActionsMenu(t))));
 
   if (!open) return [mainRow];
@@ -582,7 +616,7 @@ function contractRowPair(t) {
 }
 
 function monthTimelineStrip(t, curM) {
-  const items = t.months_overview || [];
+  const items = (t.months_overview || []).filter(x => x.in_period || x.is_override || x.liftings || x.month === curM);
   if (items.length <= 1) return null;
   const unit = t.monthly_unit || 'KB';
   return h('div', { class: 'tc-timeline' },
@@ -601,7 +635,9 @@ function monthTimelineStrip(t, curM) {
       }
       const nomShort = unit === 'KB' ? `${Math.round(nom / 100) / 10}` : fmtNum(nom);
       const tgtShort = tgt != null ? (unit === 'KB' ? `${Math.round(tgt / 100) / 10}k` : fmtNum(tgt)) : '—';
-      const valTxt = tgt === 0 && x.is_override ? 'skip'
+      if (x.missing_qty) stCls = 'partial';
+      if (tgt === 0 && nom > 0) stCls = 'over';
+      const valTxt = x.missing_qty ? 'Missing qty' : tgt === 0 && x.is_override && !nom ? 'skip'
         : tgt != null ? `${nomShort}/${tgtShort}`
         : x.liftings ? `${nomShort}${unit === 'KB' ? 'k' : ''}` : '—';
       return h('button', {
@@ -622,17 +658,22 @@ function monthTimelineStrip(t, curM) {
 function expandedRow(t) {
   const m = shownTermMonth();
   const nextM = shiftMonthStr(m, 1);
-  const scope = liftScope.get(t.term_stem) || 'all';
+  const scope = liftScope.get(t.term_stem) || (t.period_status === 'active' && !query ? 'month' : 'all');
   const shownLifts = scope === 'month' ? t.liftings.filter((l) => l.effective_month === m) : t.liftings;
   const inMonthCount = t.liftings.filter((l) => l.effective_month === m).length;
   const mo = t.month;
   const md = t.month_detail;
-  const canRoll = t.period_status === 'active' && mo.monthly_bbl != null && !md.within_tolerance && Math.abs(mo.remaining_bbl || 0) > 0.5;
+  const canRoll = ['over', 'short'].includes(bucket(t));
 
   const setScope = (s) => { liftScope.set(t.term_stem, s); renderTable(); };
 
   return h('tr', { class: 'tc-expand-row' },
     h('td', { colspan: 7 },
+      h('div', { class: 'tc-rate' },
+        h('b', {}, md.is_override ? `${monthName(m)} override` : 'Base per month'), volumeEditor(t),
+        h('button', { class: 'linkbtn', onclick: () => termContractModal(t) }, 'Edit contract'),
+        md.tolerance_bbl != null ? h('span', {}, `Acceptable ${fmtNum(mo.monthly_bbl - md.tolerance_bbl)}–${fmtNum(mo.monthly_bbl + md.tolerance_bbl)} bbl`) : null,
+        h('span', {}, t.notes || '')),
       monthTimelineStrip(t, m),
       h('div', { class: 'tc-detail-head' },
         h('div', { class: 'tc-detail-meta' },
@@ -648,17 +689,14 @@ function expandedRow(t) {
             title: `Carry ${monthName(m)}'s ${mo.remaining_bbl > 0 ? 'unlifted remainder' : 'overlift'} forward into ${monthName(nextM)}`,
             onclick: () => rollBalanceModal(t, m, nextM),
           }, `↪ Roll ${mo.remaining_bbl > 0 ? fmtNum(mo.remaining_bbl) : fmtNum(-mo.remaining_bbl)} bbl to ${shortMonthName(nextM).split(' ')[0]}`) : null,
-          t.period_status !== 'upcoming' ? h('button', { class: 'btn xs', onclick: () => adjustMonthModal(t, m) },
-            md.notes || md.is_override ? `Edit ${shortMonthName(m)} target/note` : `Adjust ${shortMonthName(m)}…`) : null,
           h('button', { class: 'btn xs', onclick: () => attachMovementModal(t) }, '+ Link movement'),
-          t.lifting_count > 0 ? h('button', { class: 'btn xs', onclick: () => shiftVolumeModal(t, null) }, '⇄ Shift volume…') : null,
-          h('button', { class: 'btn xs primary', onclick: () => scheduleLiftingModal(t) }, '+ Schedule lifting'))),
+          t.lifting_count > 0 ? h('button', { class: 'btn xs', onclick: () => shiftVolumeModal(t, null) }, 'Shift volume…') : null)),
       md.notes ? h('div', { class: 'tc-notes-bar' },
         h('b', {}, `${monthName(m)} note:`),
         h('span', {}, md.notes),
         h('button', { class: 'btn xs', style: { marginLeft: 'auto' }, onclick: () => adjustMonthModal(t, m) }, 'Edit')) : null,
       shownLifts.length
-        ? h('table', { class: 'term-lifts-grid' },
+        ? h('div', { class: 'tc-lift-scroll' }, h('table', { class: 'term-lifts-grid' },
             h('thead', {}, h('tr', {},
               h('th', { title: 'Lifting number in the term sequence' }, '#'),
               h('th', {}, 'Trade #'),
@@ -671,11 +709,11 @@ function expandedRow(t) {
               h('th', { class: 'num', title: 'Shore gauged barrels on the movement\'s tank legs (for reference)' }, 'Actual bbl'),
               h('th', {}, 'Notes'),
               h('th', { class: 'num' }, 'Actions'))),
-            h('tbody', {}, shownLifts.map((l) => liftingRow(t, l, m))))
+            h('tbody', {}, shownLifts.map((l) => liftingRow(t, l, m)))))
         : h('div', { class: 'empty', style: { padding: '14px' } },
             t.lifting_count
-              ? `No liftings counted toward ${monthName(m)}. Switch to "All liftings" to see other months, or click "+ Schedule lifting".`
-              : `No liftings on ${termTitle(t)} yet — click "+ Schedule lifting" to add the first one or "+ Link movement" to attach one already on the schedule.`)));
+              ? `No liftings counted toward ${monthName(m)}. Switch to “All liftings” for other months.`
+              : `No liftings yet. Schedule one above or link an existing movement.`)));
 }
 
 async function saveDealPatch(t, dealId, body, msg) {
@@ -801,8 +839,8 @@ function liftingRow(t, l, shownM) {
   // Quick 1-click "Match month" helper on scheduled liftings when the month has an out-of-tolerance gap/overage
   let matchMonthBtn = null;
   const remBbl = t.month?.remaining_bbl;
-  if (inMonth && isScheduledStage && !t.month_detail?.within_tolerance && remBbl != null && Math.abs(remBbl) > 0.5) {
-    const factor = l.est_bbl_per_unit || 1000;
+  if (inMonth && isScheduledStage && ['short', 'over'].includes(bucket(t))) {
+    const factor = l.est_bbl_per_unit || t.parcel_factors?.[l.contract_unit] || 1;
     const rawTargetQty = (l.contract_qty || 0) + (remBbl / factor);
     const roundedTarget = l.contract_unit === 'BBL' ? Math.round(rawTargetQty) : Math.round(rawTargetQty * 100) / 100;
     if (roundedTarget > 0 && Math.abs(roundedTarget - (l.contract_qty || 0)) > 0.005) {
@@ -884,11 +922,39 @@ function sectionDividerRow(label, sub = null) {
 }
 
 function renderTable() {
-  const list = visibleTerms();
+  const all = visibleTerms();
   const m = shownTermMonth();
+  const scroll = els.panel.querySelector('.scroll');
+  const list = all.filter(t => !book.status || bucket(t) === book.status);
+  if (book.sort === 'gap') {
+    const gap = t => ['short', 'over'].includes(bucket(t)) ? Math.abs(t.month.remaining_bbl) : 0;
+    list.sort((a, b) => gap(b) - gap(a));
+  } else if (book.sort === 'target') list.sort((a, b) => b.month.monthly_bbl - a.month.monthly_bbl);
+  const reset = () => {
+    query = ''; filter = 'current';
+    Object.assign(book, { side: '', status: '', sort: 'name' }); render();
+  };
+  const matrix = book.mode === 'matrix';
+  const monthKeys = [-2, -1, 0, 1, 2, 3].map(n => shiftMonthStr(m, n));
+  setChildren(els.tools,
+    h('div', { class: 'tc-filters' }, [['', 'All'], ['short', 'Short'], ['over', 'Over'], ['covered', 'Covered'], ['review', 'Review'], ['skip', 'Zero target']]
+      .map(([key, label]) => {
+        const count = key ? all.filter(t => bucket(t) === key).length : all.length;
+        if (key === 'skip' && !count && book.status !== key) return null;
+        return h('button', { class: key, 'aria-pressed': String(book.status === key),
+          disabled: !count && key !== '', title: key === 'review' ? 'Missing target or nominated quantity' :
+            `Active ${monthName(m)} contracts · ${label}`,
+          onclick: () => { book.status = key; render(); } }, label, ' ', h('b', {}, String(count)));
+      })),
+    h('span', { class: 'tc-key' }, matrix ? 'Nominated / target · * override · select a month' :
+      [h('i', { class: 'done' }), 'Lifted', h('i', { class: 'plan' }), 'Scheduled', ' · nominated bbl']),
+    (query || book.status || book.side || filter !== 'current') ? h('button', { class: 'linkbtn', onclick: reset }, 'Clear filters') : null,
+    !matrix && expanded.size ? h('button', { class: 'linkbtn', onclick: () => { expanded.clear(); renderTable(); } }, 'Collapse all') : null,
+    h('select', { 'aria-label': 'Contract order', onchange: e => { book.sort = e.target.value; renderTable(); } },
+      options([['name', 'Counterparty A–Z'], ['gap', 'Largest gap first'], ['target', 'Largest target first']], book.sort)));
 
   let tbodyRows = [];
-  if (filter === 'current') {
+  if (!matrix && filter === 'current') {
     const act = list.filter((t) => t.period_status === 'active');
     const upc = list.filter((t) => t.period_status === 'upcoming');
     tbodyRows.push(...act.flatMap(contractRowPair));
@@ -899,26 +965,30 @@ function renderTable() {
       ));
       tbodyRows.push(...upc.flatMap(contractRowPair));
     }
-  } else {
+  } else if (!matrix) {
     tbodyRows = list.flatMap(contractRowPair);
   }
 
   setChildren(els.panel,
     h('div', { class: 'scroll' }, list.length
-      ? h('table', { class: 'grid terms-main' },
+      ? matrix ? monthGrid(list, monthKeys, monthName, jumpToMonth) : h('table', { class: 'grid terms-main' },
           h('thead', {}, h('tr', {},
-            h('th', {}, 'Counterparty & Grade'),
-            h('th', { title: `Monthly commitment (click "${shortMonthName(m).split(' ')[0]} ±" to override ${monthName(m)} only)` }, 'Monthly Volume'),
-            h('th', { class: 'num', title: `Liftings counting toward ${monthName(m)}` }, 'Lifts'),
-            h('th', { class: 'num', title: `Nominated barrels on liftings in ${monthName(m)} that are In Progress or Actualized` }, 'Lifted bbl'),
-            h('th', { class: 'num', title: `Nominated barrels on liftings in ${monthName(m)} still to move` }, 'Scheduled'),
-            h('th', { class: 'num', title: `${monthName(m)} target less lifted and scheduled nominated barrels` }, 'Status / Left'),
+            h('th', {}, 'Counterparty & grade'),
+            h('th', { class: 'num', title: 'Select the target to adjust this month only' }, 'Target · bbl'),
+            h('th', { class: 'num', title: 'Nominations on gauged and actualized liftings, not shore actuals' }, 'Lifted'),
+            h('th', { class: 'num', title: `Nominated barrels in ${monthName(m)} still to move` }, 'Scheduled'),
+            h('th', { class: 'num', title: 'Distance to target, evaluated per contract against tolerance' }, 'Coverage'),
+            h('th', { title: 'First outstanding physical date against this quota month' }, 'Next move'),
             h('th', { class: 'num' }, 'Actions'))),
           h('tbody', {}, tbodyRows))
       : h('div', { class: 'empty' },
-          query ? 'No term contracts match your search.'
-            : filter === 'past' ? 'No past or archived term contracts.'
-            : 'No active or upcoming term contracts. Click "+ New Term Contract" to add one by Counterparty & Grade.')));
+          termsData.length ? ['No contracts match this view. ', h('button', { class: 'linkbtn', onclick: reset }, 'Clear filters')]
+            : 'No term contracts yet. Select “+ New Term Contract” to start.')));
+  if (scroll) {
+    const pane = els.panel.querySelector('.scroll');
+    pane.scrollTop = scroll.scrollTop;
+    pane.scrollLeft = scroll.scrollLeft;
+  }
 }
 
 // ---------------------------------------------------------------- modals
@@ -1007,8 +1077,9 @@ export function termContractModal(existing = null) {
           } else {
             if (stemRaw) payload.term_stem = stemRaw;
             const created = await post('/terms', { ...payload, month: shownTermMonth() });
-            if (created.period_status === 'past') filter = 'past';
-            else if (filter === 'past') filter = 'current';
+            filter = created.period_status === 'past' ? 'past' : 'current';
+            query = '';
+            Object.assign(book, { side: '', status: '', mode: 'contracts' });
             expanded.add(created.term_stem);
             toast(`Added ${termTitle(created)}`);
           }
@@ -1116,7 +1187,7 @@ function rollBalanceModal(t, fromM, toM) {
   const nomBbl = t.month_detail.nominated_bbl || 0;
 
   const toEntry = (t.months_overview || []).find((x) => x.month === toM);
-  const toCurrentBbl = toEntry?.monthly_bbl ?? (t.monthly_qty != null ? (t.month.monthly_bbl || 0) : 0);
+  const toCurrentBbl = toEntry?.monthly_bbl ?? 0;
   const newFromQty = bblToUnitQty(nomBbl, unit, t.grade);
   const newToQty = Math.max(0, bblToUnitQty(toCurrentBbl + remBbl, unit, t.grade));
   const deltaQty = bblToUnitQty(Math.abs(remBbl), unit, t.grade);
@@ -1447,17 +1518,16 @@ function splitDealModal(t, l) {
 /** Schedule a brand-new movement pre-populated from the term contract. */
 function scheduleLiftingModal(t) {
   const targetM = (t.period_status === 'upcoming' && t.start_month) ? t.start_month : shownTermMonth();
-  const unit = t.month_detail.effective_unit || t.monthly_unit || 'KB';
   const targetMoEntry = (t.months_overview || []).find((x) => x.month === targetM);
-  const remBbl = targetMoEntry ? targetMoEntry.remaining_bbl : t.month.remaining_bbl;
-  const monthTargetBbl = targetMoEntry ? targetMoEntry.monthly_bbl : t.month.monthly_bbl;
+  const unit = targetMoEntry?.effective_unit || t.month_detail.effective_unit || t.monthly_unit || 'KB';
+  const remBbl = targetMoEntry?.missing_qty ? null : targetMoEntry?.remaining_bbl;
 
   let defaultQty = '';
-  if (t.last_lifting_qty != null && t.last_lifting_unit === unit && remBbl != null && remBbl > t.last_lifting_qty * (unit === 'KB' ? 1000 : 1)) {
+  if (t.last_lifting_qty > 0 && t.last_lifting_unit === unit && remBbl > t.last_lifting_qty * t.parcel_factors?.[unit]) {
     defaultQty = String(t.last_lifting_qty);
   } else if (remBbl != null && remBbl > 0.5) {
     defaultQty = String(bblToUnitQty(remBbl, unit, t.grade));
-  } else if (t.monthly_qty != null && t.period_status === 'upcoming') {
+  } else if (!targetMoEntry && t.monthly_qty != null && t.period_status === 'upcoming') {
     defaultQty = String(t.monthly_qty);
   }
 
@@ -1478,30 +1548,44 @@ function scheduleLiftingModal(t) {
     description: h('input', { type: 'text', placeholder: 'Auto-filled if left blank' }),
   };
 
-  // Parcel quick-chips (Remaining, ½ Month, ⅓ Month, Last parcel)
-  const parcelChips = [];
-  const setParcel = (q, u) => { f.contract_qty.value = String(q); f.contract_unit.value = u; };
-  if (remBbl != null && remBbl > 0.5) {
-    const remQ = bblToUnitQty(remBbl, unit, t.grade);
-    parcelChips.push(h('button', { type: 'button', class: 'btn xs', onclick: () => setParcel(remQ, unit) }, `Remaining (${fmtQty(remQ, unit)})`));
+  const parcelChips = h('div', { class: 'term-quick-chips' });
+  const balance = h('div', { class: 'tc-modal-balance', role: 'status' });
+  function previewParcel() {
+    const quota = f.term_month.value;
+    const x = t.months_overview.find(entry => entry.month === quota);
+    const u = f.contract_unit.value, n = parseNumber(f.contract_qty.value);
+    const factor = t.parcel_factors?.[u];
+    const chip = (label, qty, kind = u) => h('button', { type: 'button', class: 'btn xs',
+      onclick: () => { f.contract_qty.value = String(qty); f.contract_unit.value = kind; previewParcel(); } },
+      `${label} (${fmtQty(qty, kind)})`);
+    const convert = bbl => bblToUnitQty(bbl, u, t.grade?.split(', ')[0]);
+    setChildren(parcelChips,
+      x?.remaining_bbl > .5 && !x.missing_qty ? chip('Remaining', convert(x.remaining_bbl)) : null,
+      x?.monthly_bbl > 0 ? [chip('½ month', convert(x.monthly_bbl / 2)), chip('⅓ month', convert(x.monthly_bbl / 3))] : null,
+      t.last_lifting_qty > 0 && t.last_lifting_unit ? chip('Last lifting', t.last_lifting_qty, t.last_lifting_unit) : null);
+    const after = n > 0 && factor && x ? coverage(x, n * factor, t.tolerance_pct) : null;
+    setChildren(balance, h('b', {}, monthName(quota)),
+      !x ? 'Open this quota month to see its balance.' :
+        x.monthly_bbl == null ? 'No monthly target.' :
+        [`${fmtNum(x.nominated_bbl)} nominated / ${fmtNum(x.monthly_bbl)} target · `,
+          after ? h('strong', { class: after.state === 'over' ? 'neg' : '' },
+            `After lifting: ${fmtNum(after.nominated)} bbl · ${statusText(after)}`) : statusText(coverage(x))],
+      ['MT', 'CARS'].includes(u) && factor ? ` · est. ${factor} bbl/${u}` : null);
   }
-  if (monthTargetBbl != null && monthTargetBbl > 0) {
-    const halfQ = bblToUnitQty(monthTargetBbl / 2, unit, t.grade);
-    const thirdQ = bblToUnitQty(monthTargetBbl / 3, unit, t.grade);
-    parcelChips.push(h('button', { type: 'button', class: 'btn xs', onclick: () => setParcel(halfQ, unit) }, `½ Month (${fmtQty(halfQ, unit)})`));
-    parcelChips.push(h('button', { type: 'button', class: 'btn xs', onclick: () => setParcel(thirdQ, unit) }, `⅓ Month (${fmtQty(thirdQ, unit)})`));
-  }
-  if (t.last_lifting_qty > 0 && t.last_lifting_unit) {
-    parcelChips.push(h('button', {
-      type: 'button',
-      class: 'btn xs',
-      onclick: () => setParcel(t.last_lifting_qty, t.last_lifting_unit),
-    }, `Last lifting (${fmtQty(t.last_lifting_qty, t.last_lifting_unit)})`));
-  }
+  f.contract_qty.addEventListener('input', previewParcel);
+  f.contract_unit.addEventListener('change', previewParcel);
+  let manualQuota = false;
+  f.term_month.addEventListener('change', () => { manualQuota = true; previewParcel(); });
+  previewParcel();
 
   f.move_date.addEventListener('change', () => {
     const ym = f.move_date.value?.slice(0, 7);
-    if (ym && [...f.term_month.options].some((o) => o.value === ym)) f.term_month.value = ym;
+    if (ym && !manualQuota) {
+      if (![...f.term_month.options].some(o => o.value === ym))
+        f.term_month.append(h('option', { value: ym }, monthName(ym)));
+      f.term_month.value = ym;
+    }
+    previewParcel();
   });
 
   f.lifting_no.addEventListener('change', () => {
@@ -1571,13 +1655,13 @@ function scheduleLiftingModal(t) {
   const close = openModal({
     title: `Schedule Lifting — ${termTitle(t)}`,
     body: h('div', {},
-      matches,
+      balance, matches,
       h('div', { class: 'form-grid' },
         h('div', { class: 'f' }, h('label', {}, 'Move date'), f.move_date),
         h('div', { class: 'f' }, h('label', {}, 'Quota month'), f.term_month),
         h('div', { class: 'f' }, h('label', {}, 'Lifting #'), f.lifting_no),
         h('div', { class: 'f' }, h('label', {}, 'Trade #'), f.trade_number),
-        h('div', { class: 'f span2' }, h('label', {}, 'Nominated qty'), f.contract_qty, parcelChips.length ? h('div', { class: 'term-quick-chips' }, parcelChips) : null),
+        h('div', { class: 'f span2' }, h('label', {}, 'Nominated qty'), f.contract_qty, parcelChips),
         h('div', { class: 'f' }, h('label', {}, 'Unit'), f.contract_unit),
         h('div', { class: 'f' }, h('label', {}, 'Incoterm'), f.incoterm),
         h('div', { class: 'f' }, h('label', {}, 'Type'), f.movement_type),

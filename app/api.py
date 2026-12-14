@@ -1498,6 +1498,8 @@ def projection(start: str | None = None, end: str | None = None, include_potenti
         if ds.legs.get(m["id"]):
             moves_by_day.setdefault(m["move_date"], []).append(
                 {"id": m["id"], "code": m["move_code"], "potential": bool(m["is_potential"]),
+                 "after_bbl": {leg["tank_id"]: proj.after[(m["id"], leg["tank_id"])]
+                               for leg in ds.legs[m["id"]] if (m["id"], leg["tank_id"]) in proj.after},
                  "description": m.get("description")})
     gauges: dict[str, dict] = {}
     for g in ds.gauges:

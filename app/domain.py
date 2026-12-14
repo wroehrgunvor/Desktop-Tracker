@@ -1413,8 +1413,13 @@ def term_summary(ds: Dataset, month: str | None = None, include_archived: bool =
         if month:
             timeline_months.add(month)
 
+        # Keep the desk's comparison window even for long or open-ended terms.
+        # A missing month isn't interchangeable with a zero nomination.
+        visible_months = set(sorted(timeline_months)[-18:])
+        if month:
+            visible_months.update(_shift_ym(month, i) for i in range(-2, 4))
         months_overview = []
-        for ym in sorted(timeline_months)[-18:]:
+        for ym in sorted(visible_months):
             ym_mo, ym_md = calc_for_month(ym)
             months_overview.append({
                 "month": ym,
@@ -1429,6 +1434,7 @@ def term_summary(ds: Dataset, month: str | None = None, include_archived: bool =
                 "remaining_bbl": ym_mo["remaining_bbl"],
                 "within_tolerance": ym_md["within_tolerance"],
                 "liftings": ym_mo["liftings"],
+                "missing_qty": sum(x["bbl_equiv"] is None for x in lifts if x["effective_month"] == ym),
                 "notes": ym_md["notes"],
             })
 
@@ -1461,6 +1467,8 @@ def term_summary(ds: Dataset, month: str | None = None, include_archived: bool =
             "month": mo_summary,
             "month_detail": mo_detail,
             "months_overview": months_overview,
+            "parcel_factors": {u: default_bbl_per_unit(u, grade.split(", ")[0] if grade else None)
+                               for u in ("BBL", "KB", "MT", "CARS")},
             "lifting_count": len(lifts),
             "latest_lifting_no": max(numbers) if numbers else None,
             "next_lifting_no": next_no,

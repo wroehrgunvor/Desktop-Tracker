@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isolatedSmoke } from './ops_edge_driver.mjs';
 
-await isolatedSmoke(async ({ base, api, main, errors }) => {
+await isolatedSmoke(async ({ base, api, main, pop, close, errors }) => {
   const date = '2026-11-25';
   const tanks = ['30-1', '30-2', '100-14', '100-16', '200-3', '200-7'];
   const resize = width => main.send('Emulation.setDeviceMetricsOverride', {
@@ -30,7 +30,7 @@ await isolatedSmoke(async ({ base, api, main, errors }) => {
         { key: 'flash', value: String(161 + i), unit: '°F' },
         { key: 'alsi', value: String(16 + i * 5), unit: 'ppm' },
         { key: 'visc50', value: ['95', '190', '415', '337', '238'][i], unit: 'cSt' },
-        { key: 'sulfur', value: ['0.22', '0.38', '2.65', '0.49', '0.58'][i], unit: 'wt%' }] });
+        { key: 'sulfur', value: ['0.22', '0.38', '2.65', '0.42', '0.64'][i], unit: 'wt%' }] });
   }
   for (const [index, name] of ['Harbor delivery', 'December parcel'].entries()) {
     await api('/blends', 'POST', { name, blend_mode: 'inline_out', target_date: date,
@@ -54,7 +54,49 @@ await isolatedSmoke(async ({ base, api, main, errors }) => {
   assert.equal(await main.evaluate(`$$('.chy-qmap-svg polygon').length`), 2);
   assert.ok(await main.evaluate(`$$('.chy-track-card').some(row =>
     row.querySelector('.chy-track-target .ok') && row.querySelector('.chy-track-profile .unverified'))`));
+  await main.expect(`$('.pair-notice')?.textContent !== 'Calculating split…'`, 'split evaluated');
   await preview('overview');
+  await main.expect(`$$('.pair-step').length === 21`, 'all discrete sensitivity points');
+  for (const width of [1280, 1024, 800, 1440]) await checkWidth(width);
+  await main.click(`containing('button','Nearest S + V50')`);
+  assert.ok(await main.evaluate(`Number($('.pair-body input[type=range]').value) > 50 &&
+    $('.pair-readings b:nth-of-type(2)').classList.contains('clear')`));
+  await main.click(`$('button[aria-label="Use 30-1 as source A"]')`);
+  await main.expect(`visible(containing('button','Fit inventory')) && $('.pair-actions .primary').disabled`, 'overdraw prevented');
+  await main.click(`containing('button','Fit inventory')`);
+  await main.expect(`!$('.pair-actions .primary').disabled && $('.pair-source input').value === '20,000'`, 'limited by stock');
+  const changePair = (selector, value, event) => main.evaluate(`(() => {
+    const el = $(${JSON.stringify(selector)});
+    el.value = ${JSON.stringify(value)};
+    el.dispatchEvent(new Event('${event}'));
+  })()`);
+  await changePair('.pair-setup select', 'min_circ', 'change');
+  await main.expect(`$('.pair-actions .primary').disabled && visible(containing('button','Fit inventory'))`, 'circulation enforced');
+  assert.equal(await main.evaluate(`$('.chy-inventory tbody strong').textContent`), '15,000');
+  await changePair('.pair-source input', '50000', 'input');
+  assert.ok(await main.evaluate(`$('.pair-results').inert && $('.pair-actions .primary').disabled`));
+  await changePair('.pair-source input', '12256.25', 'input');
+  await main.expect(`!$('.pair-actions .primary').disabled && $$('.pair-source input')[1].value === '32,743.75'`, 'exact draw modeled');
+  const selectedSulfur = await main.evaluate(`$('.pair-readings b:nth-of-type(2)').textContent`);
+  await main.click(`$('.pair-actions .primary')`);
+  const studio = await pop('charybdis');
+  await studio.expect(`visible($('.chy-qtable')) && $('.chy-qty-inp').value === '12256.25'`, 'exact draft opened');
+  assert.deepEqual(await studio.evaluate(`$$('.chy-qty-inp').map(el => Number(el.value))`), [12256.25, 32743.75]);
+  assert.equal(await studio.evaluate(`parseFloat($$('.chy-reading b')[1].textContent)`), parseFloat(selectedSulfur));
+  assert.equal(await studio.evaluate(`$('[aria-label="Specification standard"]').value`), 'USGC_MF_05');
+  await studio.click(`containing('button','Edit limits')`);
+  await studio.expect(`Number($('.chy-tspec-cell input').value) === 0.5`, 'native sulfur limit displayed');
+  await studio.evaluate(`(() => {
+    const sulfur = $('.chy-tspec-cell input');
+    sulfur.value = '0.6';
+    sulfur.dispatchEvent(new Event('input'));
+  })()`);
+  await studio.expect(`$('[aria-label="Specification standard"]').value === 'CUSTOM'
+    && $$('.chy-tspec-cell input').some(e => Number(e.value) === 380)`, 'inline edit retains remaining profile limits');
+  await close(studio);
+  await main.send('Page.bringToFront');
+  await main.click(`byText('button','Quality map')`);
+  await main.expect(`visible($('.chy-qmap-svg'))`, 'quality map');
   await main.evaluate(`$('.chy-inventory button').focus()`);
   await main.expect(`!!$('.chy-qmap-svg [data-source="tank-30-1"].chy-highlight')`, 'focus links tank to map');
   for (const width of [1280, 1024, 800, 1440]) await checkWidth(width);
@@ -75,7 +117,16 @@ await isolatedSmoke(async ({ base, api, main, errors }) => {
   await main.send('Page.navigate', { url: `${base}/?popout=charybdis#charybdis` });
   await main.expect(`visible($('.chy-qtable'))`, 'studio results');
   assert.ok(await main.evaluate(`$$('.chy-qty-inp').length === 2 && $$('.chy-qty-inp')[1].getBoundingClientRect().bottom < innerHeight`));
+  await main.click(`byText('button','Set reference')`);
+  await main.click(`byText('button','25% Tgt')`);
+  await main.expect(`$('.chy-reading strong') && $$('.chy-reading strong')[1].innerText.length > 0`, 'reference sulfur changed');
   await preview('studio');
+  await main.click(`byText('button','Restore draws')`);
+  await main.expect(`$('.chy-qty-inp').value === '22500' && !$$('.chy-reading strong')[1].innerText`, 'restored initial split');
+  await main.click(`byText('button','Clear reference')`);
+  await main.click(`$('.chy-review.check')`);
+  assert.ok(await main.evaluate(`$$('.chy-qtable tbody tr').every(e => e.classList.contains('quality-check'))`));
+  await main.click(`$('.chy-review.all')`);
   for (const width of [1280, 1024, 800, 1440]) await checkWidth(width);
   await main.click(`byText('button','Show flow diagram')`);
   await main.expect(`visible($('.chy-flow-svg'))`, 'flow diagram');

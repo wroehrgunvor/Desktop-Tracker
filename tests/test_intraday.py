@@ -75,6 +75,11 @@ class IntradayLimitTest(unittest.TestCase):
             delivery = add(DAY, "delivery", tid, -5000)
             b = board()
             self.assertEqual(b["eod"][DAY][tid], {"bbl": full - 2000, "state": None})
+            def projection_steps():
+                day = c.get(f"/api/projection?start={DAY}&end={DAY}").json()["days"][0]
+                return [(m["id"], m["after_bbl"][tid]) for m in day["moves"]]
+
+            self.assertEqual(projection_steps(), [(receipt, full + 3000), (delivery, full - 2000)])
             self.assertEqual((flags(b)[receipt], flags(b)[delivery]), ([(tid, "danger")], []))
             detail = next(w["detail"] for m in b["movements"] if m["id"] == receipt for w in m["warnings"])
             self.assertEqual(detail, f"{tid} at {full + 3000:,.0f} bbl after this movement on 20-Nov, 3,000 over Gross Safe Fill "
@@ -86,6 +91,7 @@ class IntradayLimitTest(unittest.TestCase):
 
             # The other way round (the delivery first) the tank never goes over: no flag anywhere.
             self.assertEqual(c.post("/api/movements/order", json={"date": DAY, "order": [delivery, receipt]}).status_code, 200)
+            self.assertEqual(projection_steps(), [(delivery, full - 7000), (receipt, full - 2000)])
             b = board()
             self.assertEqual((flags(b)[receipt], flags(b)[delivery], card(b, tid)), ([], [], None))
 

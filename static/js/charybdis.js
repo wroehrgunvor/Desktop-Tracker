@@ -9,12 +9,14 @@ import { confirmDialog } from './modals.js';
 import { wireDrop } from './drawer.js';
 import { postBus, onBus, hasOpenPeer } from './bus.js';
 import { sensitivitySheet } from './charybdis_sensitivity.js';
+import { createPairExplorer, available } from './charybdis_pair.js';
 import { createStagedPlanController } from './charybdis_staged.js';
 import {
   SEDIMENT_ASSAYS, isSedimentAssay, syntheticSource, sedimentInputDisplay, sedimentReadout, sedimentTargets, savedSedimentSummary, blendVerdict, viscosityMethodLabel,
   streamColor,
   summarizeEnvelopeLimits,
   renderRecipeStack,
+  renderBulletGauge,
   renderKeyBulletStrip,
   renderTankRow,
   renderQualityMapSvg,
@@ -45,9 +47,11 @@ let blendsList = [];
 let evalSeq = 0;
 let pendingHandoffDetail = null;
 
+const explorer = createPairExplorer();
 const hubState = {
   lensProfile: 'USGC_MF_05',
   snapshotDate: '',
+  map: false,
 };
 
 const chartState = { compA: 0, compB: 1 }; // pair used by Hit Target
@@ -61,6 +65,8 @@ const studioUi = {
   flowCollapsed: true,
   limitsOpen: false,
 };
+const references = new WeakMap();
+const qualityFilters = new WeakMap();
 
 const optUi = {
   objective: 'min_change', // 'min_change' | 'min_cost' | 'max_margin' | 'stream_priority' | 'max_volume' | 'min_volume' | 'min_giveaway' | 'custom_weights'
@@ -402,8 +408,8 @@ function resolveEffectiveClientLimits(specProfile, customLimits) {
       }
       if (!cl.visc40 && (env.visc40_min != null || env.visc40_max != null)) {
         cl.visc40 = {};
-        if (env.visc40_min != null) cl.visc40_min = env.visc40_min;
-        if (env.visc40_max != null) cl.visc40_max = env.visc40_max;
+        if (env.visc40_min != null) cl.visc40.min = env.visc40_min;
+        if (env.visc40_max != null) cl.visc40.max = env.visc40_max;
       }
       if (!cl.density && !cl.api && env.density_max != null) cl.density = { max: env.density_max };
       else if (!cl.api && (env.api_min != null || env.api_max != null)) {
@@ -874,6 +880,10 @@ function parseEntry(text) {
 function freshDraft(todayIso = '') {
   optUi.lastResult = null;
   optUi.undoStack = [];
+  return emptyStudy(todayIso);
+}
+
+function emptyStudy(todayIso) {
   return {
     id: null,
     blend_code: null,
@@ -1023,7 +1033,7 @@ export function initCharybdis() {
       wbGrid: h('div', { class: 'chy-workbench-grid' }),
       leftCol: h('div', { class: 'chy-col' }),
       rightCol: h('div', { class: 'chy-col' }),
-      streamsPanel: h('div', { class: 'panel' }),
+      streamsPanel: h('div', { class: 'panel chy-mixer' }),
       compatSlot: h('div', { class: 'chy-slot' }),
       qualitySlot: h('div', { class: 'chy-slot' }),
       assumptionsPanel: h('div', { class: 'panel chy-assump-panel' }),
@@ -1158,12 +1168,16 @@ function normalizeTankCoaToLastLab(tk) {
   }
 }
 
+let contextSeq = 0;
 async function fetchContext(dateIso, excludeMoveId = null) {
+  const request = ++contextSeq;
   const q = new URLSearchParams();
   if (dateIso) q.set('on', dateIso);
   if (excludeMoveId != null && excludeMoveId !== '') q.set('exclude_movement_id', String(excludeMoveId));
   const qs = q.toString();
-  ctx = await get(`/charybdis/context${qs ? `?${qs}` : ''}`);
+  const next = await get(`/charybdis/context${qs ? `?${qs}` : ''}`);
+  if (request !== contextSeq) return ctx;
+  ctx = next;
   for (const prof of (ctx?.profiles || [])) {
     if (prof.envelope?.api_min === 11.3) prof.envelope.api_min = 11.2;
   }
@@ -1384,50 +1398,71 @@ function highlightSource(event) {
   }
 }
 
+function pairDraft(tanks, volumes, floor, profile, onDate) {
+  const total = Math.round(volumes[0] + volumes[1]);
+  const sulfur = profile.envelope?.sulfur_max;
+  return {
+    ...emptyStudy(onDate),
+    name: `${tanks.map(t => t.id).join(' + ')} · ${profile.short_name}`,
+    spec_profile: profile.code,
+    // Send the real standard. Overriding every bound with its display value
+    // would remove guard bands and replace combined density/API rules.
+    custom_limits: {},
+    target_grade: sulfur != null && sulfur > 0.55 ? 'HSFO' : 'LSFO',
+    model_config: { ...DEFAULT_ASSUMPTIONS, drain_floor_mode: floor },
+    target_total_bbl: total, _target_qty: total,
+    components: tanks.map((t, i) => ({ ...makeTankComponent(t, volumes[i]), max_bbl: available(t, floor) })),
+  };
+}
+
 function renderScyllaHub() {
   if (!els?.hubWrap) return;
   const tanks = ctx?.tanks || [];
-  const profiles = ctx?.profiles || [];
+  const profiles = (ctx?.profiles || []).filter(p => p.code !== 'CUSTOM');
   const lensObj = profiles.find((p) => p.code === hubState.lensProfile) || profiles[0] || null;
   const env = lensObj?.envelope || {};
   const peerOpen = hasOpenPeer('charybdis');
 
-  // 1. Top Launch & Filter Header
   const lensSel = h('select', {
+    'aria-label': 'Target profile',
     onchange: (e) => { hubState.lensProfile = e.target.value; renderScyllaHub(); },
-  }, options(profiles.map((p) => [p.code, `${p.short_name} (${p.symbols})`]), hubState.lensProfile));
+  }, options(profiles.map((p) => [p.code, p.short_name || p.name]), lensObj?.code));
 
   const todayIso = ctx?.today || state.meta?.today || '';
+  const setDate = async date => {
+    hubState.snapshotDate = date || todayIso;
+    els.hubWrap.inert = true;
+    try {
+      await fetchContext(hubState.snapshotDate, null);
+    } catch (err) {
+      hubState.snapshotDate = ctx.target_date;
+      toast(err.message, { kind: 'error' });
+    } finally {
+      els.hubWrap.inert = false;
+      renderScyllaHub();
+    }
+  };
   const dateInp = h('input', {
     type: 'date',
     value: hubState.snapshotDate || ctx?.target_date || '',
-    onchange: async (e) => {
-      hubState.snapshotDate = e.target.value;
-      try {
-        await fetchContext(hubState.snapshotDate, null);
-        renderScyllaHub();
-      } catch (err) {
-        toast(err.message, { kind: 'error' });
-      }
-    },
+    onchange: e => setDate(e.target.value),
   });
   const hubTodayBtn = todayIso && hubState.snapshotDate && hubState.snapshotDate !== todayIso
     ? h('button', {
         class: 'btn xs',
         title: `Reset shore tank balances & specs snapshot to Today (${fmtDate(todayIso, true)})`,
-        onclick: async () => {
-          hubState.snapshotDate = todayIso;
-          await fetchContext(todayIso, null);
-          renderScyllaHub();
-        },
+        onclick: () => setDate(todayIso),
       }, 'Today')
     : null;
 
   const header = h('div', { class: 'chy-scylla-header' },
-    h('h2', {}, 'Blending'),
-    h('label', {}, 'Inventory as of ', dateInp), hubTodayBtn,
+    h('h2', {}, 'Blend planner'),
+    h('label', {}, 'As of ', dateInp), hubTodayBtn,
+    h('label', {}, 'Target ', lensSel),
+    h('span', { class: 'chy-header-limits', title: summarizeEnvelopeLimits(env) },
+      summarizeEnvelopeLimits(env).split(' · ').slice(0, 3).join('   /   ')),
     h('div', { class: 'spacer' }),
-    h('button', { class: 'btn primary', onclick: () => popoutCharybdis() },
+    h('button', { class: 'btn', onclick: () => popoutCharybdis() },
       peerOpen ? 'Return to Studio ↗' : 'Open Blending Studio ↗'));
 
   const activeBlends = blendsList.filter(b => b.status !== 'archived');
@@ -1464,17 +1499,45 @@ function renderScyllaHub() {
   const openTank = tk => popoutCharybdis({
     handoffDetail: { kind: 'tank', tankId: tk.id, onDate: hubState.snapshotDate },
   });
+  const rows = tanks.map(t => renderTankRow(t, openTank, index => {
+    explorer.select(t.id, index);
+    showMap(false);
+    drawPair();
+  }));
+  const pairSlot = h('div', { class: 'pair-slot' });
+  const floorLabel = h('small', {}, 'To heel');
+  const poolTotal = h('span', { class: 'chy-pool-total' }, `${fmtNum(totPump)} bbl drainable`);
+  function drawPair() {
+    const preview = explorer.mount({
+      tanks, profile: lensObj,
+      makeDraft: (pair, volumes, floor) => pairDraft(pair, volumes, floor, lensObj, ctx.target_date),
+      open: async handoffDraft => {
+        if (hasOpenPeer('charybdis') && !await confirmDialog(
+          'Replace the study in the open Studio? Unsaved changes there will be lost.', { okLabel: 'Replace study' })) return;
+        popoutCharybdis({ handoffDraft });
+      },
+      onDraw: draws => {
+        const { ids, floor } = explorer.state;
+        const caps = tanks.map(t => available(t, floor));
+        floorLabel.textContent = floor === 'min_circ' ? 'Above circ' : 'To heel';
+        poolTotal.textContent = `${fmtNum(caps.reduce((sum, cap) => sum + cap, 0))} bbl available`;
+        tanks.forEach((t, i) => rows[i].update(ids.indexOf(t.id), draws.find(d => d.id === t.id), caps[i]));
+      },
+    });
+    setChildren(pairSlot, preview);
+  }
   const inventory = h('section', { class: 'panel chy-pool' },
-    h('h3', {}, 'Shore tanks',
-      h('span', { class: 'chy-pool-total' }, `${fmtNum(totPump)} bbl drainable`)),
+    h('h3', {}, 'Shore inventory',
+      h('span', { class: 'small muted' }, 'Choose A and B to test a split'),
+      poolTotal),
     h('div', { class: 'chy-scroll' },
       h('table', { class: 'chy-inventory', 'aria-label': 'Shore tank availability and latest COA' },
         h('thead', {}, h('tr', {}, [
-          ['Tank', 'Grade'], ['Fill', 'Book'], ['Drainable', 'bbl'], ['Ullage', 'bbl'],
-          ['Sulfur', 'wt%'], ['Visc 50°C', 'cSt'], ['API', '°API'], ['Flash', '°F'],
-          ['Al + Si', 'ppm'], ['COA', 'Sample'], ['',''],
-        ].map(([key, unit]) => h('th', { scope: 'col' }, key, h('small', {}, unit))))),
-        h('tbody', {}, tanks.map(t => renderTankRow(t, openTank))))),
+          ['Tank', 'Grade'], ['Fill', 'Book bbl'], ['Available', floorLabel], ['Ullage', 'bbl'],
+          ['Sulfur', 'wt%'], ['V50', 'cSt'], ['API', '°API'], ['Flash', '°F'],
+          ['Al + Si', 'ppm'], ['COA', 'Sample'], ['Source', 'A / B'],
+        ].map(([key, unit]) => h('th', { scope: 'col' }, key, typeof unit === 'string' ? h('small', {}, unit) : unit)))),
+        h('tbody', {}, rows.map(item => item.row)))),
     h('div', { class: 'chy-pool-notes' },
       h('span', {}, `Above min circ ${fmtNum(totAboveCirc)} bbl`),
       h('span', {}, `Strip zone ${fmtNum(totStripZone)} bbl`),
@@ -1487,15 +1550,26 @@ function renderScyllaHub() {
     onSelectTank: openTank,
     onSelectBlend: b => popoutCharybdis({ handoffDraft: savedBlendToDraft(b) }),
   });
-  const chart = h('section', { class: 'panel chy-screen' },
-    h('h3', {}, 'Quality screen', h('label', {}, 'Profile ', lensSel)),
-    h('div', { class: 'chy-qmap-wrap' },
+  const plotWrap = h('div', { class: 'chy-qmap-wrap' },
       chartPlot,
       chartPlot.classList.contains('chy-qmap-svg') && h('div', { class: 'chy-qmap-legend' },
         h('span', {}, '● Tank size = drainable bbl'), h('span', {}, '◆ Saved blend'),
         h('span', {}, 'Shaded area = target range')),
       h('div', { class: 'chy-screen-limits' }, summarizeEnvelopeLimits(env)),
-      screen.length ? h('div', { class: 'chy-screen-counts' }, 'Against this profile:', counts) : null));
+      screen.length ? h('div', { class: 'chy-screen-counts' }, 'Against this profile:', counts) : null);
+  const tabs = ['Test a split', 'Quality map'].map((text, i) => h('button', {
+    onclick: () => showMap(!!i),
+  }, text));
+  function showMap(map) {
+    hubState.map = map;
+    tabs.forEach((tab, i) => tab.setAttribute('aria-pressed', String(map === !!i)));
+    pairSlot.classList.toggle('hidden', map);
+    plotWrap.classList.toggle('hidden', !map);
+  }
+  const chart = h('section', { class: 'panel chy-screen' },
+    h('div', { class: 'chy-test-tabs' }, tabs, h('span', {}, lensObj?.short_name)), pairSlot, plotWrap);
+  showMap(hubState.map);
+  drawPair();
 
   const labSummary = bcBlends.length ? h('div', { class: 'chy-lab-summary' },
     h('strong', {}, `Mean absolute error · ${bcBlends.length} lab backcasts`),
@@ -1751,10 +1825,7 @@ function renderBlendCardsBoard({ inStudio = false, profile = null } = {}) {
 function tankDrainCap(tk) {
   if (!tk) return 0;
   if (draft.blend_mode === 'what_if') return Math.max(0, Math.round(tk.gross_safe_fill || 0));
-  if (draft.model_config?.drain_floor_mode === 'min_circ') {
-    return Math.max(0, Math.round(tk.above_min_circ_bbl ?? Math.max(0, (tk.projected_bbl || 0) - (tk.min_circ || 0))));
-  }
-  return Math.max(0, Math.round(tk.pumpable_bbl || 0));
+  return available(tk, draft.model_config?.drain_floor_mode);
 }
 
 function seedStarterStreams(preferredTank = null) {
@@ -3346,7 +3417,7 @@ async function runOptimize() {
     // Check targeted spec coverage warnings on solved evaluation
     const covWarns = [];
     const covObj = evalRes?.coverage || {};
-    for (const [k, b] of Object.entries(draft.custom_limits || {})) {
+    for (const [k, b] of Object.entries(limits)) {
       if (!isSedimentAssay(k) && b && (b.min != null || b.max != null) && covObj[k] != null && covObj[k] < 99.5) {
         covWarns.push(`${k.toUpperCase()} (${Math.round(covObj[k])}% vol reported)`);
       }
@@ -3483,8 +3554,9 @@ function renderOptimizerBlock() {
       ['alsi', 'Al + Si'],
     ];
     const gKey = optUi.giveawaySpec || 'sulfur';
-    const gHard = draft.custom_limits?.[gKey];
-    const gEffAims = computeHeadroomAimsJs(draft.custom_limits || {}, optUi.headroomPct, optUi.specAims);
+    const limits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
+    const gHard = limits[gKey];
+    const gEffAims = computeHeadroomAimsJs(limits, optUi.headroomPct, optUi.specAims);
     const gAim = gEffAims?.[gKey];
     const curBufP = clampHeadroomPct(optUi.headroomPct);
     let gTargetHint = null;
@@ -3575,7 +3647,8 @@ function renderOptimizerBlock() {
     : null;
 
   // Expandable Rules & Cushions Drawer
-  const targetedKeys = Object.entries(draft.custom_limits || {}).filter(([, b]) => b && (b.min != null || b.max != null));
+  const currentLimits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
+  const targetedKeys = Object.entries(currentLimits).filter(([, b]) => b && (b.min != null || b.max != null));
   const rulesDrawer = optUi.rulesOpen
     ? h('div', { class: 'chy-opt-rules' },
         h('div', { class: 'chy-opt-rules-col' },
@@ -3969,7 +4042,7 @@ function renderOptimizerBlock() {
                       labTargets: altCheck.keys,
                       objective: alt.objective,
                       coverage_warnings: Object.entries(evalRes?.coverage || {}).filter(([k, v]) =>
-                        !isSedimentAssay(k) && draft.custom_limits?.[k] && v < 99.5).map(([k, v]) => `${k.toUpperCase()} (${v}% vol reported)`),
+                        !isSedimentAssay(k) && currentLimits[k] && v < 99.5).map(([k, v]) => `${k.toUpperCase()} (${v}% vol reported)`),
                       deltas,
                       bottlenecks: alt.bottlenecks || [],
                       added_tanks: alt.added_tanks || [],
@@ -4054,7 +4127,7 @@ function renderOptimizerBlock() {
                 els.streamsPanel.querySelectorAll('input[data-aim-key]').forEach((inp) => {
                   const ak = inp.dataset.aimKey;
                   const ad = inp.dataset.aimDir;
-                  const kl = draft.custom_limits?.[ak];
+                  const kl = currentLimits[ak];
                   const ab = kl ? computeBufferedSpecBoundsJs(ak, kl, nextPct) : {};
                   inp.placeholder = ab[ad] != null ? `buf ${ad === 'min' ? '≥' : '≤'} ${ab[ad]}` : `aim ${ad === 'min' ? '≥' : '≤'}`;
                 });
@@ -4424,7 +4497,7 @@ function updateLiveAllocBadge(totBbl) {
 
 function updateInlineStreamShares(res) {
   if (!res?.components || !els?.streamsPanel) return;
-  const tgt = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
+  const reference = references.get(draft);
   res.components.forEach((c, idx) => {
     const card = els.streamsPanel.querySelector(`.chy-stream-card[data-idx="${idx}"]`);
     if (!card) return;
@@ -4433,10 +4506,14 @@ function updateInlineStreamShares(res) {
     const inputsEl = card.querySelector('[data-role="sediment-inputs"]');
     if (inputsEl && draft.components[idx]) setChildren(inputsEl, inputAssayChips(draft.components[idx]));
     if (bblEl) bblEl.textContent = `${fmtNum(c.volume_bbl)} bbl`;
-    if (pctEl) {
-      const tgtShare = tgt ? `${((100 * (c.volume_bbl || 0)) / tgt).toFixed(1)}% tgt · ` : '';
-      pctEl.textContent = `${tgtShare}${c.vol_pct.toFixed(1)}% vol · ${c.mass_pct.toFixed(1)}% wt`;
-    }
+    if (pctEl) pctEl.textContent = `${c.vol_pct.toFixed(1)}% vol · ${c.mass_pct.toFixed(1)}% wt`;
+    const delta = card.querySelector('[data-role="reference-delta"]');
+    const previous = reference?.sources[idx];
+    if (delta) delta.textContent = previous && previous.key === recipeStreamKey(draft.components[idx], idx)
+      ? deltaText(c.volume_bbl, previous.bbl, 2, ' bbl') : '';
+    const note = card.querySelector('[data-role="draw-note"]');
+    const tank = ctx?.tanks?.find(t => t.id === draft.components[idx]?.tank_id);
+    if (note && tank) describeDraw(note, tank);
   });
   const foot = els.streamsPanel.querySelector('[data-role="recipe-footer"]');
   if (foot) {
@@ -4611,7 +4688,8 @@ const CORE_TARGET_SPEC_FIELDS = [
 ];
 
 function setTargetSpecBound(key, bound, rawStr, tempScale = null) {
-  if (!draft.custom_limits) draft.custom_limits = {};
+  if (draft.spec_profile !== 'CUSTOM' || !draft.custom_limits)
+    draft.custom_limits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
   draft.spec_profile = 'CUSTOM';
   const standard = els.configPanel.querySelector('[aria-label="Specification standard"]');
   if (standard) standard.value = 'CUSTOM';
@@ -4899,14 +4977,15 @@ function renderStudioSetup() {
       })));
 
   // Inline Editable Target Specs Bar
+  const displayLimits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
   const coreKeys = new Set(CORE_TARGET_SPEC_FIELDS.map((f) => f.key));
-  const extraKeys = Object.keys(draft.custom_limits || {}).filter((k) => !coreKeys.has(k));
+  const extraKeys = Object.keys(displayLimits).filter((k) => !coreKeys.has(k));
   const catalog = ctx?.custom_catalog || {};
   const allSpecFields = [
     ...CORE_TARGET_SPEC_FIELDS,
     ...extraKeys.map((k) => {
       const meta = catalog[k] || { label: k, unit: '' };
-      const curScale = draft.custom_limits?.[k]?.scale || (meta.kind === 'temp' ? 'F' : null);
+      const curScale = displayLimits[k]?.scale || (meta.kind === 'temp' ? 'F' : null);
       return {
         key: k,
         label: SEDIMENT_ASSAYS[k] || meta.label || k,
@@ -4920,7 +4999,7 @@ function renderStudioSetup() {
   ];
 
   const specCells = allSpecFields.map((f) => {
-    const lim = draft.custom_limits?.[f.key] || {};
+    const lim = displayLimits[f.key] || {};
     const dispScale = (f.key === 'flash' || f.key === 'pour') && lim.scale ? `°${lim.scale}` : f.unit;
     const effScale = (f.key === 'flash' || f.key === 'pour') ? (lim.scale || f.scale || 'F') : f.scale;
     const hasVal = lim.min != null || lim.max != null;
@@ -4958,6 +5037,7 @@ function renderStudioSetup() {
 
   const overlaysList = ctx?.counterparty_overlays?.length ? ctx.counterparty_overlays : COUNTERPARTY_OVERLAYS_FALLBACK;
   const applyOverlay = (ov) => {
+    draft.custom_limits = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
     draft.spec_profile = 'CUSTOM';
     if (ov.base_preset && TARGET_SPEC_PRESETS[ov.base_preset]) {
       const bp = TARGET_SPEC_PRESETS[ov.base_preset];
@@ -5013,10 +5093,9 @@ function renderStudioSetup() {
             'aria-label': 'Specification standard',
             onchange: (e) => {
               const selCode = e.target.value || 'CUSTOM';
+              draft.custom_limits = selCode === 'CUSTOM'
+                ? resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits) : {};
               draft.spec_profile = selCode;
-              if (selCode !== 'CUSTOM') {
-                draft.custom_limits = resolveEffectiveClientLimits(selCode, {});
-              }
               renderStudioSetup();
               if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
               runEvaluate();
@@ -5030,18 +5109,20 @@ function renderStudioSetup() {
       h('button', {
         type: 'button',
         class: 'btn xs',
-        onclick: () => openCustomLimitsDialog({
-          ctx,
-          draft,
-          onLimitsUpdated: () => {
-            draft.spec_profile = 'CUSTOM';
-            renderStudioSetup();
-            if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
-            runEvaluate();
-          },
-        }),
+        onclick: () => {
+          const edit = { custom_limits: resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits) };
+          openCustomLimitsDialog({ ctx, draft: edit,
+            onLimitsUpdated: () => {
+              draft.custom_limits = edit.custom_limits;
+              draft.spec_profile = 'CUSTOM';
+              renderStudioSetup();
+              if (optUi.rulesOpen || optUi.objective === 'min_giveaway') renderStudioStreams();
+              runEvaluate();
+            },
+          });
+        },
       }, 'Add specification…'),
-      studioUi.limitsOpen && Object.keys(draft.custom_limits || {}).length
+      studioUi.limitsOpen && Object.keys(displayLimits).length
         ? h('button', {
             type: 'button',
             class: 'linkbtn small',
@@ -5058,28 +5139,94 @@ function renderStudioSetup() {
       h('div', { class: 'spacer' }),
       h('button', { class: 'btn xs', 'aria-expanded': String(studioUi.limitsOpen),
         onclick: () => { studioUi.limitsOpen = !studioUi.limitsOpen; renderStudioSetup(); },
-      }, studioUi.limitsOpen ? 'Hide limits' : `Edit limits (${Object.keys(draft.custom_limits || {}).length})`)),
+      }, studioUi.limitsOpen ? 'Hide limits' : `Edit limits (${Object.keys(displayLimits).length})`)),
     studioUi.limitsOpen ? h('div', { class: 'chy-tspec-grid' }, specCells) : null);
 
   setChildren(els.configPanel, targetRow, metaRow, targetSpecsBar);
 }
 
+function describeDraw(note, tank) {
+  const amount = draft.components.reduce((sum, c) =>
+    sum + (c.source_kind === 'TANK' && c.tank_id === tank.id ? physicalBbl(c) : 0), 0);
+  const remaining = tank.projected_bbl - amount;
+  const over = amount - tankDrainCap(tank);
+  const strip = amount > 0 && remaining < tank.min_circ;
+  note.className = over > 0 ? 'neg' : strip ? 'chy-caution' : '';
+  note.textContent = over > 0 ? `${fmtNum(over, 3)} bbl over drainable`
+    : `${fmtNum(remaining, 3)} bbl left${strip ? ' · below min circ' : ''}`;
+}
+
+function deltaText(now, old, digits, suffix = '') {
+  if (!Number.isFinite(now) || !Number.isFinite(old)) return '';
+  const delta = Number((now - old).toFixed(digits));
+  return delta ? `${delta > 0 ? '+' : '−'}${Math.abs(delta)}${suffix}` : '';
+}
+
+// References belong to one study. Restore quantities only, never old prices,
+// assays or constraints, and only while the same physical sources are editable.
+function referenceContext() {
+  return JSON.stringify([draft.target_date, draft.blend_mode, draft.receiving_tank_id, draft.model_config,
+    draft.target_total_bbl, draft.components.map((c, i) => [
+      recipeStreamKey(c, i), c.min_bbl, c.max_bbl, c.is_fixed, c.bbl_per_unit, c.specs,
+      c.is_fixed ? physicalBbl(c) : null,
+    ])]);
+}
+
 function renderFlowPanel() {
   if (!els?.flowPanel) return;
   els.flowPanel.classList.toggle('is-collapsed', !!studioUi.flowCollapsed);
-  const hl = evalRes?.headline || {};
-  const totBbl = evalRes?.total_bbl ?? 0;
+  const current = () => evaluatedRecipe === draft && evalRes && evaluatedSeq === evalSeq;
+  const result = current() ? evalRes : null;
+  const hl = result?.headline || {};
+  const ref = references.get(draft);
+  const econ = result?.economics;
+  const readings = [
+    ['Volume', result?.total_bbl, ' bbl', 0], ['Sulfur', hl.sulfur, '%', 3],
+    ['Visc 50°C', hl.visc50, ' cSt', 1], ['API', hl.api, '°', 2],
+    ['Cost / bbl', econ?.all_costed ? econ.avg_cost_per_bbl : null, '', 2],
+    ['Margin / bbl', econ?.all_costed ? econ.margin_per_bbl : null, '', 2],
+  ];
+  function refreshReference() {
+    renderFlowPanel();
+    if (current()) updateInlineStreamShares(evalRes);
+  }
+  const referenceControls = ref ? [
+    h('button', { class: 'btn sm', disabled: !result || ref.context !== referenceContext(),
+      title: 'Restore quantities only. Requires the same sources, stock limits, locks and volume basis.',
+      onclick: () => {
+        if (!current() || ref.context !== referenceContext()) return;
+        rememberRecipe('Restore reference draws');
+        optUi.lastResult = null;
+        draft.components.forEach((c, i) => Object.assign(c, ref.sources[i].entry));
+        renderStudioStreams();
+        runEvaluate();
+      },
+    }, 'Restore draws'),
+    h('button', { class: 'btn sm', onclick: () => { references.delete(draft); refreshReference(); } }, 'Clear reference'),
+  ] : h('button', { class: 'btn sm', disabled: !result || !draft.components.length,
+    title: 'Capture draws, quality and economics for comparison during this study',
+    onclick: () => {
+      if (!current()) return;
+      references.set(draft, { context: referenceContext(), readings: readings.map(r => r[1]),
+        sources: draft.components.map((c, i) => ({
+          key: recipeStreamKey(c, i), bbl: physicalBbl(c),
+          entry: { input_qty: c.input_qty, input_unit: c.input_unit, volume_bbl: c.volume_bbl, _heelBasis: c._heelBasis },
+        })) });
+      refreshReference();
+    },
+  }, 'Set reference');
   const headBar = h('div', { class: 'chy-flow-head' },
-    h('div', { class: 'chy-readout' },
-      h('strong', {}, 'Blend'),
-      ...[['Volume', `${fmtNum(totBbl)} bbl`], ['Sulfur', hl.sulfur != null ? `${hl.sulfur.toFixed(3)}%` : '—'],
-        ['Visc 50°C', hl.visc50 != null ? `${fmtNum(hl.visc50, 1)} cSt` : '—'],
-        ['API', hl.api != null ? `${hl.api.toFixed(2)}°` : '—']].map(([key, value]) =>
-          h('span', {}, `${key} `, h('b', {}, value)))),
+    h('div', { class: 'chy-readout' }, readings.map(([label, n, unit, dp], i) => {
+      const display = val => val == null ? '—' : `${i >= 4 ? '$' : ''}${fmtNum(val, dp)}${unit}`;
+      return h('div', { class: 'chy-reading' }, h('span', {}, label), h('b', {}, display(n)),
+        ref ? h('small', {}, `Ref ${display(ref.readings[i])} `,
+          h('strong', {}, deltaText(n, ref.readings[i], dp))) : null);
+    })),
+    h('div', { class: 'chy-reference' }, referenceControls),
+    h('div', { class: 'chy-jumps' },
     h('button', { class: 'linkbtn small', 'aria-expanded': String(!studioUi.flowCollapsed),
       onclick: () => { studioUi.flowCollapsed = !studioUi.flowCollapsed; renderFlowPanel(); },
     }, studioUi.flowCollapsed ? 'Show flow diagram' : 'Hide flow diagram'),
-    h('div', { class: 'chy-jumps' },
       [['Setup', els.modeBar], ['Streams', els.streamsPanel], ['Quality', els.qualitySlot], ['Assumptions', els.assumptionsPanel],
        ['Compatibility', els.compatSlot], ['Sensitivity', els.sensitivityRow]].map(([name, panel]) =>
         h('button', { class: 'linkbtn small', onclick: () => panel.scrollIntoView({ block: 'start' }) }, name))));
@@ -5170,8 +5317,8 @@ function renderStudioStreams() {
     const curBbl = c.volume_bbl;
     const tkOnDate = (c.source_kind === 'TANK' || isHeel) && c.tank_id ? tanks.find((t) => t.id === c.tank_id) : null;
     const activeFloorCap = tkOnDate ? tankDrainCap(tkOnDate) : null;
-    const overPumpOnDate = !isHeel && draft.blend_mode !== 'what_if' && tkOnDate && curBbl > (activeFloorCap || 0) + 1;
-    const inStripZone = !isHeel && draft.blend_mode !== 'what_if' && tkOnDate && !overPumpOnDate && curBbl > (tkOnDate.above_min_circ_bbl || 0) + 1;
+    const drawNote = h('span', { dataset: { role: 'draw-note' } });
+    if (tkOnDate && !isHeel && draft.blend_mode !== 'what_if') describeDraw(drawNote, tkOnDate);
     const capRef = isHeel
       ? Math.max(curBbl, Math.round(tkOnDate?.projected_bbl || 0), Math.round(tkOnDate?.min_circ || 0), 5000)
       : (c.max_bbl != null
@@ -5222,6 +5369,7 @@ function renderStudioStreams() {
     const sliderInp = h('input', {
       type: 'range',
       class: 'chy-vol-slider',
+      'aria-label': `${c.label || 'Stream'} draw in barrels`,
       min: 0,
       max: sliderMax,
       step: sliderStep,
@@ -5280,7 +5428,7 @@ function renderStudioStreams() {
       : null;
     const srcBlendDrifted = !!(srcBlend && Array.isArray(srcBlend.predicted_specs) && srcBlend.predicted_specs.length
       && specsFingerprintDiffers(srcBlend.predicted_specs, c.specs));
-    const tgtShareStr = tgtVol ? `${((100 * curBbl) / tgtVol).toFixed(1)}% tgt · ` : '';
+    const previous = references.get(draft)?.sources[idx];
 
     return h('div', {
       class: `chy-stream-card ${isHeel ? 'is-heel' : ''}`,
@@ -5288,7 +5436,6 @@ function renderStudioStreams() {
       dataset: { idx },
     },
       h('div', { class: 'chy-sc-top' },
-        h('span', { class: 'chy-swatch', style: { background: color } }),
         h('span', {
           class: `chy-src-badge chy-src-${c.source_kind}`,
           title: [srcBlend ? `Saved blend ${srcBlend.blend_code} (${srcBlend.name})` : '',
@@ -5359,6 +5506,9 @@ function renderStudioStreams() {
                 },
               }))
           : null,
+        h('details', { class: 'chy-constraints' },
+          h('summary', {}, 'Limits'),
+          h('div', { class: 'chy-limits-row' },
         !isHeel
           ? h('label', { class: 'chy-inline-pair', title: 'Minimum barrels required from this stream (default 0)' },
               'Min',
@@ -5386,7 +5536,7 @@ function renderStudioStreams() {
               c.max_bbl = Number.isFinite(n) && n >= 0 ? n : null;
               scheduleEvaluate();
             },
-          })),
+          })))),
         h('label', { class: 'chy-inline-pair', title: 'Optional $/bbl stream cost for blend economics' },
           '$/bbl',
           h('input', {
@@ -5413,7 +5563,7 @@ function renderStudioStreams() {
                 renderStudioStreams();
                 runEvaluate();
               },
-            }, c.h2s_scavenger_treated ? '⚠ Scav' : 'Scav')
+            }, c.h2s_scavenger_treated ? 'H₂S treated' : 'H₂S treatment')
           : null,
         h('button', {
           type: 'button',
@@ -5448,20 +5598,16 @@ function renderStudioStreams() {
             presetBtns,
             isHeel
               ? h('span', {}, tkOnDate ? `Crit Heel ${fmtNum(tkOnDate.critical_heel)} · Circ ${fmtNum(tkOnDate.min_circ)} · Book ${fmtNum(tkOnDate.projected_bbl)} bbl` : `${fmtNum(curBbl)} bbl`)
-              : (overPumpOnDate
-                  ? h('span', { class: 'neg' },
-                      `⚠ Over drainable (${fmtNum(activeFloorCap)} bbl cap)`)
-                  : (inStripZone
-                      ? h('span', { style: { color: '#0369a1' } },
-                          `Strips < ${fmtNum(tkOnDate.min_circ)} circ → ${fmtNum(Math.max(0, (tkOnDate.projected_bbl || 0) - curBbl))} bbl left`)
-                      : h('span', {}, c.max_bbl != null
-                          ? `Drainable ${fmtNum(c.max_bbl)} bbl${tkOnDate ? ` (to ${fmtNum(draft.model_config?.drain_floor_mode === 'min_circ' ? tkOnDate.min_circ : tkOnDate.critical_heel)} floor)` : ''}`
-                          : `0–${fmtNum(sliderMax)} bbl`))))),
+              : (tkOnDate && draft.blend_mode !== 'what_if'
+                ? h('span', {}, `${fmtNum(activeFloorCap)} available · `, drawNote)
+                : h('span', {}, `0–${fmtNum(c.max_bbl ?? sliderMax)} bbl`)))),
         h('label', { class: 'chy-qty-group' }, qtyInp, unitLabel),
         h('div', { class: 'chy-share-readout' },
           h('b', { dataset: { role: 'bbl' } }, `${fmtNum(curBbl)} bbl`),
           h('span', { dataset: { role: 'pct' } },
-            `${tgtShareStr}${(evalComp?.vol_pct ?? 0).toFixed(1)}% vol · ${(evalComp?.mass_pct ?? 0).toFixed(1)}% wt`))),
+            `${(evalComp?.vol_pct ?? 0).toFixed(1)}% vol · ${(evalComp?.mass_pct ?? 0).toFixed(1)}% wt`),
+          h('small', { dataset: { role: 'reference-delta' } },
+            previous?.key === recipeStreamKey(c, idx) ? deltaText(curBbl, previous.bbl, 2, ' bbl') : ''))),
 
       h('div', { class: 'chy-sc-foot' },
         h('button', {
@@ -5541,10 +5687,10 @@ function renderStudioStreams() {
       entryUnit === 'PCT' ? h('span', { class: 'small muted' },
         tgtVol ? `% of ${fmtNum(tgtVol)} bbl target` : '% of 50,000 bbl (no target)') : null),
     palette,
-    renderOptimizerBlock(),
     draft.components.length
       ? h('div', { class: 'chy-stream-list' }, cards)
       : h('div', { class: 'empty' }, 'Choose a tank above, add a saved blend or import a COA.'),
+    renderOptimizerBlock(),
     h('div', { class: 'chy-recipe-footer', dataset: { role: 'recipe-footer' } },
       renderRecipeStack(evalRes?.components || draft.components, evalRes?.total_bbl || 0, { showMassBar: true })));
 }
@@ -6031,7 +6177,7 @@ export function computeTargetVariance(key, numVal, rawLim, dp = 2, unit = '') {
 }
 
 function buildEffectiveChartProfile() {
-  const cl = draft.custom_limits || {};
+  const cl = resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits);
   const flashLim = normalizeTargetLim('flash', cl.flash);
   const pourLim = normalizeTargetLim('pour', cl.pour);
   return {
@@ -6065,7 +6211,8 @@ function renderStudioRight() {
   const econ = evalRes.economics;
   const hyd = evalRes.hydraulics;
   const cfg = { ...DEFAULT_ASSUMPTIONS, ...(evalRes.model_config || draft.model_config || {}) };
-  const cl = { ...draft.custom_limits, ...sedimentTargets(draft.custom_limits, evalRes.profile, evalRes.evaluation) };
+  const cl = { ...resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits),
+    ...sedimentTargets(draft.custom_limits, evalRes.profile, evalRes.evaluation) };
   const tgtBbl = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
   const canHitSolve = draft.components.filter((c) => c.source_kind !== 'HEEL' && !c.is_fixed).length >= 2 || draft.components.length >= 2;
   const blendBblPerMt = hl.api != null ? jsBblPerMt(hl.api) : null;
@@ -6156,9 +6303,51 @@ function renderStudioRight() {
   const targetedRows = rowDefs.filter(hasTarget);
   const monitoredRows = rowDefs.filter((r) => !hasTarget(r));
 
+  const currentPoint = evalRes.sensitivity?.current;
+  const checks = new Map(rowDefs.map(r => {
+    const variance = computeTargetVariance(r.key, r.num, cl[r.key], r.dp, r.unit);
+    const chartKey = { flash: 'flash_f', pour: 'pour_f' }[r.key] || r.key;
+    const model = currentPoint?.by_key?.[chartKey];
+    const status = model?.status || evalRes.evaluation?.by_key?.[r.key]?.status;
+    const unknown = r.num == null || isSedimentAssay(r.key) || status === 'unverified' ||
+      currentPoint?.other_unverified_targets?.includes(r.key) ||
+      (model?.coverage_pct ?? cov[r.key] ?? 100) < 100;
+    const near = ['warn', 'slider'].includes(status) ||
+      (variance.solveGoal != null && !variance.over &&
+        (variance.boundDir === 'min' ? r.num < variance.solveGoal : r.num > variance.solveGoal));
+    const flag = !hasTarget(r) ? 'monitor' : unknown ? 'check' : variance.over ? 'outside' : near ? 'near' : 'inside';
+    return [r.key, { variance, flag }];
+  }));
+  const filters = [
+    ['all', 'All', rowDefs],
+    ['outside', 'Outside', targetedRows.filter(r => checks.get(r.key).flag === 'outside')],
+    ['near', 'Near aim', targetedRows.filter(r => checks.get(r.key).flag === 'near')],
+    ['check', 'Verify', targetedRows.filter(r => checks.get(r.key).flag === 'check')],
+  ];
+  const active = filters.find(([id, , rows]) => id === qualityFilters.get(draft) && rows.length) || filters[0];
+  qualityFilters.set(draft, active[0]);
+  const reviewBar = h('div', { class: 'chy-review-bar' },
+    filters.map(([id, label, rows]) => h('button', {
+      class: `chy-review ${id}`, 'aria-pressed': String(active[0] === id), disabled: !rows.length,
+      onclick: () => { qualityFilters.set(draft, id); renderStudioRight(); },
+    }, label, h('b', {}, String(rows.length)))),
+    h('button', { class: 'linkbtn small', onclick: () => {
+      studioUi.limitsOpen = true;
+      renderStudioSetup();
+      els.configPanel.scrollIntoView({ block: 'start' });
+    } }, 'Adjust targets'));
+
   const buildRowEl = (r) => {
     const lim = cl[r.key] || null;
-    const vInfo = computeTargetVariance(r.key, r.num, lim, r.dp, r.unit);
+    const { variance: vInfo, flag } = checks.get(r.key);
+    const bounds = normalizeTargetLim(r.key, lim);
+    const gauge = bounds && ['near', 'inside', 'outside'].includes(flag) ? renderBulletGauge({
+      key: r.key, label: r.label, reading: r.disp, limit: formatTargetBound(r.key, lim, r.unit),
+      num: r.num, lo: bounds.min, hi: bounds.max,
+      guard_lo: vInfo.boundDir === 'min' ? vInfo.solveGoal : null,
+      guard_hi: vInfo.boundDir === 'max' ? vInfo.solveGoal : null,
+      status: flag === 'outside' ? 'fail' : flag === 'near' ? 'warn' : 'ok',
+    }) : null;
     const covPct = isSedimentAssay(r.key) ? null : cov[r.key];
     const partialCov = covPct != null && covPct < 99.5;
 
@@ -6172,7 +6361,7 @@ function renderStudioRight() {
           ? `Hits custom aim ${vInfo.solveGoal}${r.unit ? ` ${r.unit}` : ''} (inside ${boundSym} ${hardDisp} limit)${tgtBbl ? ` at ${fmtNum(tgtBbl)} bbl` : ''}`
           : `Solve 2-stream split to hit ${r.label} = ${vInfo.solveGoal}${r.unit ? ` ${r.unit}` : ''}${tgtBbl ? ` at ${fmtNum(tgtBbl)} bbl` : ''}`);
 
-    const hitBtn = canHitSolve && r.solvable && vInfo.solveGoal != null
+    const hitBtn = canHitSolve && r.solvable && flag !== 'check' && vInfo.solveGoal != null
       ? h('button', {
           type: 'button',
           class: `chy-hit-btn ${vInfo.over ? 'urgent' : ''}`,
@@ -6181,13 +6370,16 @@ function renderStudioRight() {
         }, `Hit ${vInfo.solveGoal}`)
       : null;
 
-    return h('tr', { class: vInfo.over ? 'is-over' : '' },
+    return h('tr', { class: `quality-${flag}${flag === 'outside' ? ' is-over' : ''}` },
       h('td', { style: { fontWeight: '700' } }, r.label),
       h('td', { class: 'num mono', style: { fontWeight: '700' } }, r.disp),
       h('td', { class: 'num mono muted' },
         formatTargetBound(r.key, lim, r.unit),
         hitBtn),
-      h('td', { class: `num mono ${vInfo.cls}` }, vInfo.text),
+      h('td', { class: `num ${flag === 'check' || flag === 'near' ? 'chy-caution' : vInfo.cls}` },
+        flag === 'check' && !isSedimentAssay(r.key)
+          ? (r.num == null ? 'No reading' : vInfo.over ? 'Verify · modeled outside' : 'Verify inputs') : vInfo.text,
+        gauge),
       h('td', { class: 'basis-col' },
         r.basis,
         partialCov
@@ -6198,7 +6390,7 @@ function renderStudioRight() {
           : null));
   };
 
-  const tbodyRows = [
+  const tbodyRows = active[0] !== 'all' ? active[2].map(buildRowEl) : [
     ...targetedRows.map(buildRowEl),
     ...(targetedRows.length && monitoredRows.length
       ? [h('tr', { class: 'q-divider' }, h('td', { colspan: 5 }, 'Monitored Readouts (No Target Set)'))]
@@ -6209,9 +6401,9 @@ function renderStudioRight() {
   const secondarySpecs = (evalRes.predicted_specs || []).filter((s) => !shownKeys.has(s.key) && !isSedimentAssay(s.key));
   const physAlerts = (evalRes.evaluation?.alerts || []).filter((a) => a.code !== 'hand_blend');
 
-  const qualityTablePanel = h('div', { class: 'panel' },
+  const qualityTablePanel = h('div', { class: 'panel chy-quality' },
     h('h3', {},
-      'Blended Quality vs. Target',
+      'Quality review',
       h('span', { class: 'small muted', style: { marginLeft: 'auto' } },
         `${tgtBbl != null ? `${fmtNum(evalRes.total_bbl)} / ${fmtNum(tgtBbl)} bbl` : `${fmtNum(evalRes.total_bbl)} bbl`} · ${fmtNum(evalRes.total_mt, 1)} mt${blendBblPerMt ? ` (${blendBblPerMt.toFixed(3)} bbl/mt)` : ''}`)),
     econ?.avg_cost_per_bbl != null || hl.shrinkage_pct || evalRes.delivery_temp_check || (econ?.slider_adj_per_bbl && Math.abs(econ.slider_adj_per_bbl) > 1e-4)
@@ -6252,6 +6444,7 @@ function renderStudioRight() {
       ? h('div', { class: 'platts-alerts', style: { padding: '6px 10px 0' } },
           physAlerts.map((a) => h('div', { class: `platts-alert ${a.severity}` }, a.text)))
       : null,
+    reviewBar,
     h('table', { class: 'chy-qtable' },
       h('thead', {},
         h('tr', {},
@@ -6688,7 +6881,8 @@ function buildStudioWorkbook({ draft, evalRes, blendsList, ctx, hubOnly = false 
   const viscLabel = viscosityMethodLabel(cfg.visc_basis);
   const hl = evalRes?.headline || {};
   const econ = evalRes?.economics || {};
-  const cl = { ...draft.custom_limits, ...sedimentTargets(draft.custom_limits, evalRes?.profile, evalRes?.evaluation) };
+  const cl = { ...resolveEffectiveClientLimits(draft.spec_profile, draft.custom_limits),
+    ...sedimentTargets(draft.custom_limits, evalRes?.profile, evalRes?.evaluation) };
   const tgtBbl = draft.target_total_bbl && draft.target_total_bbl > 0 ? Number(draft.target_total_bbl) : null;
   const totBbl = Number(evalRes?.total_bbl || 0);
   const totMt = Number(evalRes?.total_mt || 0);

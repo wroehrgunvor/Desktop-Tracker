@@ -5,9 +5,9 @@ import { h, svg, fmtNum, fmtDate } from './util.js';
 import { sensitivityDashboard } from './charybdis_sensitivity.js';
 
 export const STREAM_COLORS = [
-  '#2563eb', // royal blue
-  '#0d9488', // teal
-  '#d97706', // amber
+  '#106279', // source A
+  '#cc7b1d', // source B
+  '#278579', // teal
   '#7c3aed', // violet
   '#db2777', // pink-rose
   '#4f46e5', // indigo
@@ -495,7 +495,7 @@ export function renderKeyBulletStrip(blend, fallbackEnv = null) {
 
 // ---------------------------------------------------------------- Surface 1: Shore tank inventory
 
-export function renderTankRow(t, onBlendTank) {
+export function renderTankRow(t, onBlendTank, onSelect) {
   const gross = t.gross_safe_fill;
   const bal = Math.max(0, t.projected_bbl || 0);
   const critHeel = Math.max(0, t.critical_heel ?? 0);
@@ -531,23 +531,38 @@ export function renderTankRow(t, onBlendTank) {
 Heel ${fmtNum(critHeel)} · Minimum circulation ${fmtNum(t.min_circ)} · Net / gross safe fill ${fmtNum(t.net_safe_fill)} / ${fmtNum(t.gross_safe_fill)} bbl`
     + (t.same_day_net_bbl ? `\nOpening ${fmtNum(t.opening_bbl)} · Change ${fmtNum(t.same_day_net_bbl)} bbl` : '');
   const property = (v, decimals) => h('td', {}, v == null ? '—' : fmtNum(v, decimals));
-  return h('tr', { dataset: { source: `tank-${t.id}` } },
-    h('th', { scope: 'row' }, t.id, h('small', {}, t.grade)),
+  const capLabel = h('strong', {}, fmtNum(t.pumpable_bbl));
+  const drawLabel = h('small');
+  const drawBar = h('span', { class: 'chy-level-draw' });
+  const selectors = ['A', 'B'].map((side, i) => h('button', { class: `side-${side}`,
+    'aria-label': `Use ${t.id} as source ${side}`, title: `Use ${t.id} as source ${side}`,
+    onclick: () => onSelect(i) }, side));
+  const row = h('tr', { dataset: { source: `tank-${t.id}` } },
+    h('th', { scope: 'row' },
+      h('button', { class: 'linkbtn', title: `Blend tank ${t.id} in Studio`,
+        onclick: () => onBlendTank(t) }, t.id), h('small', {}, t.grade)),
     h('td', { title: levelTitle },
       fillPct != null ? h('div', { class: 'chy-level' },
         h('div', { class: 'chy-level-track' },
-          h('div', { class: `chy-level-fill ${t.limit_state}`, style: { width: `${Math.min(100, fillPct)}%` } }),
+          h('div', { class: `chy-level-fill ${t.limit_state}`, style: { width: `${Math.min(100, fillPct)}%` } }, drawBar),
           [critPct, minPct, netPct].map(p => p > 0 && p < 100
             ? h('i', { style: { left: `${p}%` } }) : null)),
         `${Math.round(fillPct)}%`) : '—',
       h('small', {}, `${fmtNum(t.projected_bbl)} bbl`),
       alert && h('small', { class: t.limit_state === 'danger' ? 'neg' : 'chy-caution' }, alert)),
-    h('td', {}, h('strong', {}, fmtNum(t.pumpable_bbl))),
+    h('td', {}, capLabel, drawLabel),
     property(t.ullage_bbl, 0), property(c?.sulfur, 3), property(c?.visc50, 1),
     property(c?.api, 1), property(c?.flash_f, 0), property(c?.alsi, 0),
     h('td', {}, coaBadge),
-    h('td', {}, h('button', { class: 'btn xs', title: `Blend tank ${t.id} in Studio`,
-      onclick: () => onBlendTank(t) }, 'Blend')));
+    h('td', {}, h('div', { class: 'pair-pick' }, selectors)));
+  return { row, update(index, draw, cap) {
+    capLabel.textContent = fmtNum(cap);
+    row.dataset.side = ['A', 'B'][index] || '';
+    selectors.forEach((b, i) => b.setAttribute('aria-pressed', String(index === i)));
+    drawBar.style.width = draw && bal > 0 ? `${Math.min(100, 100 * draw.volume / bal)}%` : '0';
+    drawLabel.className = draw && draw.volume > draw.cap ? 'neg' : '';
+    drawLabel.textContent = draw ? `−${fmtNum(draw.volume, 3)} draw` : '';
+  } };
 }
 
 // ---------------------------------------------------------------- Surface 1: Interactive SVG Sulfur-vs-Viscosity Quality Map

@@ -58,9 +58,12 @@ export function buildUsage(projection, movements, gauges) {
     for (const row of rows) {
       const id = row.tank.id;
       const close = day.balances[id];
+      const steps = (day.moves || []).filter(m => Number.isFinite(m.after_bbl?.[id]))
+        .map(m => ({ id: m.id, level: m.after_bbl[id] }));
+      const breach = steps.find(s => s.level > row.tank.gross_safe_fill + 1e-6 || s.level < row.tank.min_circ - 1e-6);
       row.points.push({
         date: day.date, close, state: day.states[id], gauge: !!day.gauges?.[id],
-        invalid: close < 0, flow: row.flows.get(day.date),
+        invalid: close < 0, flow: row.flows.get(day.date), steps, breach,
       });
       if (activeIds.has(id)) {
         balance += close;

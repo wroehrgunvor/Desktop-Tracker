@@ -403,5 +403,23 @@ class TermContractsTest(unittest.TestCase):
                 c.delete(f"/api/movements/{mid}")
 
 
+    def test_4_comparison_window_on_long_terms_and_unquantified_quota(self):
+        with self.TestClient(self.app) as c:
+            stem = "ZS260888888"
+            c.post("/api/terms", json={
+                "term_stem": stem, "counterparty": "Window", "side": "BUY", "grade": "HSFO",
+                "start_month": "2022-01", "end_month": "2030-12", "monthly_qty": 55, "monthly_unit": "KB",
+            }).raise_for_status()
+            move = c.post(f"/api/terms/{stem}/schedule", json={
+                "move_date": "2026-12-02", "term_month": "2026-11", "contract_unit": "MT",
+            }).json()
+            term = next(t for t in c.get("/api/terms?month=2026-11").json() if t["term_stem"] == stem)
+            months = {m["month"]: m for m in term["months_overview"]}
+            for key in ("2026-09", "2026-10", "2026-11", "2026-12", "2027-01", "2027-02"):
+                self.assertEqual(months[key]["monthly_bbl"], 55000)
+                self.assertEqual(months[key]["missing_qty"], int(key == "2026-11"))
+            self.assertEqual(term["parcel_factors"]["MT"], move["deals"][0]["est_bbl_per_unit"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

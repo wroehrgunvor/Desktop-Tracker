@@ -7,7 +7,7 @@ import { clearSelection, selection } from './cells.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, drawerContext, summarizeUpload } from './drawer.js';
 import { initMonthEnd, openMonthEndDrawer, monthEndDraft } from './monthend.js';
 import { readUploaded, readDocument, wireAreaDrop } from './intake.js';
-import { initProjection, showProjection, projectionKey } from './projection.js';
+import { initProjection, showProjection, projectionKey, checkTermParcel } from './projection.js';
 import { closeTank, openTank, openTankId, openTankContext } from './tankdetail.js';
 import { initTerms, showTerms, focusTerm, termsContext, restoreTerms } from './terms.js';
 import { initCoas, showCoas, focusCoaTracker, coaContext, restoreCoas } from './coas.js';
@@ -358,6 +358,7 @@ async function boot() {
     openTank(detail.tankId, detail);
   });
   document.addEventListener('open-term', (e) => { handoff('terms', true); focusTerm(e.detail); });
+  document.addEventListener('check-term-parcel', (e) => { handoff('tanks', true); checkTermParcel(e.detail); });
   document.addEventListener('open-adjust', (e) => openAdjustModal(e.detail));
   document.addEventListener('open-coa-tracker', (e) => { handoff('coas', true); focusCoaTracker(e.detail); });
   document.addEventListener('open-charybdis', (e) => openOrRouteCharybdis(e.detail, handoff));

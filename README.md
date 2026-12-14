@@ -49,6 +49,16 @@ moving average; forecast dates are shaded. Changes compare two complete, consecu
 - **Active leases** uses the currently active tanks and their combined capacity. It nets internal transfers within each movement. At tank level, a transfer counts as an outflow at the source and an inflow at the destination. This is not Terminal's monthly prepaid inbound allowance.
 - History begins with each tank's first gauge or nonzero movement. The fleet starts when all active tanks have history. Short windows show their coverage; the ledger's **Movement days only** filter never removes quiet days from the averages.
 
+**Will another parcel fit?** In **Tank Projection → Parcel check**, choose receive or withdraw, barrels, date and grade. The parcel is placed **after the last movement on the start date**. The parcel range keeps the new balance and every subsequent movement and close between minimum circulation and gross safe fill through the end of the plot. **First fit** is the earliest start date that works for the rest of this period. A recorded gauge supersedes that day's book close, so start after the latest gauge.
+
+When no single active tank of a grade can take the parcel, **Two-tank alternatives** shows same-grade pairs whose whole-barrel ranges can accommodate the split. Preview the quantities and daily checks for both tanks. This is a volume screen only: it doesn't establish quality, compatibility, routing or pumping feasibility, or book a movement.
+
+Select a conflict or a day in the strip to inspect the underlying **Daily book**. This ledger always shows the original schedule, without the hypothetical parcel. Select a tank value for receipts, withdrawals, remaining room and stock above minimum; **Show all tanks** restores the comparison.
+
+**Planning a two-tank blend.** In Charybdis, select a date and target, then choose **A** and **B** in Shore inventory. Set parcel barrels and how much stock to keep (critical heel or minimum circulation). Pick a column to try one of 21 splits, or type a draw in either tank to model that quantity directly. **Fit inventory** adjusts the split to stay within available stock. **Nearest S + V50 fit** looks for a sampled split with full sulfur and viscosity coverage, outside their guard bands and with no known failures. It does not clear missing checks or certify a blend.
+
+**Use split in Studio** opens an unsaved study without scheduling a movement. Choose **Set reference** to compare quality, cost and margin as you edit. **Restore draws** restores quantities only, while the sources, assays, locks, stock limits and volume basis still match. References last only for the current open draft.
+
 **Checking blend quality.** Charybdis keeps potential (TSP), accelerated (TSA), existent (TSE), and unspecified sediment separate. A calculated sediment value covers only the indicated fraction of blend mass; even 100% input coverage is not a tested blend. In a saved blend's lab comparison, record the sample type, actual recipe and COA revision against the frozen forecast. A saved blend used as a new input carries its prediction and coverage, not a new lab measurement. See the [offline 200-7 × 100-16 TSP trial](docs/tsp-pilot/README.md) for what to collect and how to score a nonlinear curve without changing live predictions.
 
 **Exploring a recipe.** In Studio’s **Blend sensitivity** panel, choose a stream and move the preview slider. **One vs. rest** redistributes barrels across the other active, adjustable streams in their current proportions; **Pair exchange** changes only two streams. The horizontal axis is the selected stream’s share of the adjustable barrels, not its percentage of the entire cargo. Read the whole-recipe shares beside the barrels and compare quality and cost at the same split. For a split between sampled points, enter the percentage and choose **Model exact %**. Only **Apply preview** changes the draft; **Undo** restores it. The Excel blend sheet includes the modeled scenarios.
@@ -235,13 +245,12 @@ movement each belongs to.
 
 ### Term Contracts
 
-The **Term Contracts** tab (`4`) manages term purchases and sales by **Counterparty · Grade** (with optional stem/reference codes):
+The **Term Contracts** tab (`3`) manages term purchases and sales by **Counterparty · Grade** (with optional stem/reference codes):
 
-- **Views** — defaults to **Active & Upcoming** contracts (currently running plus future-dated terms), with switches for
-  **Past / Completed** and **All**.
+- **Active book** covers all active contracts for the quota month, even when the list is filtered. Lifted and scheduled use known nominations, not actual shore quantities. Short and over show the distance to target only on contracts outside tolerance; they never offset one another. **Review** isolates contracts missing a target or nominated quantity. Select a total to see the relevant contracts.
+- **6 months** compares nominated barrels with each month's target. Select a cell for the liftings counted in that quota month. Physical movement dates can differ. **Check tanks** takes an open purchase or sale to a 30-day receipt or withdrawal check, starting today or the first of a future month.
 - **Commitments & tolerance** — set a baseline monthly volume (in `KB`, `MT`, `BBL` or `CARS`), optional contractual
-  tolerance (`± %`), start/end months, and per-month target overrides (`term_months`). Status pills reflect contractual
-  tolerance (`Met (in tol.)`, `Open`, `Over`).
+  tolerance (`± %`), start/end months, and per-month target overrides. Click a target to change only that month; expand the contract for the base rate and lifting actions. The scheduling dialog previews the effect of the nominated quantity on the chosen quota month.
 - **Liftings & allocation tools** — inspect every linked movement for the selected month, override which quota month a
   late or early lifting counts toward, schedule a new lifting directly from the contract, split a single movement across
   two deals, shift volume between deals, or export the view to `.xlsx`.

@@ -5,6 +5,7 @@ import { openModal, confirmDialog } from './modals.js';
 import { initTankDetail, openTank, closeTank, reloadTank, openTankId, redrawTankChart } from './tankdetail.js';
 import { buildUsage, WINDOWS } from './tank_usage.js';
 import { utilizationPanel } from './utilization.js';
+import { capacityPanel } from './tank_capacity.js';
 
 const root = () => document.getElementById('view-tanks');
 const TANK_COLORS = ['#d48a00', '#9b6a00', '#0a8fc4', '#e2b33c', '#b4441f', '#13527a'];
@@ -14,9 +15,12 @@ const RANGES = [
   { label: '90d back · 45d ahead', back: 90, fwd: 45 },
   { label: 'Last 30 days', back: 29, fwd: 0 },
   { label: 'Last 90 days', back: 89, fwd: 0 },
+  { label: 'Next 30 days', back: 0, fwd: 29 },
+  { label: 'Next 90 days', back: 0, fwd: 89 },
 ];
 const opts = { start: null, end: null, potential: true, mode: 'usage', movesOnly: false, chartsOpen: true, gaugesOpen: false,
-  window: 30, asOf: null, showMath: false };
+  window: 30, asOf: null, showMath: false, order: 'tank', parcel: 45000, direction: 'in', grade: '',
+  focus: '', ledgerDate: null, measure: 'balance', limitsOnly: false };
 let els = null;
 let data = null;
 let lastGauges = [];
@@ -47,7 +51,7 @@ export function initProjection() {
   });
   window.addEventListener('resize', () => {
     if (state.view !== 'tanks') return;
-    if (openTankId()) redrawTankChart(); else if (data && opts.mode !== 'usage') renderChart();
+    if (openTankId()) redrawTankChart(); else if (data && !['usage', 'capacity'].includes(opts.mode)) renderChart();
   });
 }
 
@@ -65,6 +69,14 @@ function t4Of(move) {
 }
 
 const moveLine = (m) => `${t4Of(m) ? `${t4Of(m)} · ` : ''}${(m.description || m.code).split('\n')[0]}`;
+const touches = (m, id) => m.after_bbl ? id in m.after_bbl : movementById(m.id)?.tank_legs?.some(l => l.tank_id === id);
+
+export function checkTermParcel({ direction, parcel, grade, date, end }) {
+  Object.assign(opts, { direction, parcel, grade, start: date, end, asOf: date, mode: 'capacity',
+    chartsOpen: true, focus: '', ledgerDate: date, limitsOnly: false, gaugesOpen: false });
+  if (openTankId()) closeTank();
+  else showProjection();
+}
 
 export async function showProjection() {
   if (openTankId()) { await reloadTank(); return; }
@@ -79,7 +91,10 @@ export async function showProjection() {
 async function load() {
   const mine = ++requestId;
   const { start, end, potential } = opts;
+  els.chart.inert = els.split.inert = true;
+  els.main.setAttribute('aria-busy', 'true');
   const error = message => {
+    els.main.removeAttribute('aria-busy');
     els.error.textContent = message;
     els.error.classList.remove('hidden');
     els.chart.classList.add('hidden');
@@ -97,6 +112,10 @@ async function load() {
     const offset = proj.days.findIndex(d => d.date === start);
     if (offset < 0) return error('No projection available for these dates.');
     data = { ...proj, start, days: proj.days.slice(offset), usage, offset };
+    if (!proj.tanks.some(t => t.id === opts.focus)) opts.focus = '';
+    if (!proj.tanks.some(t => t.grade === opts.grade)) opts.grade = '';
+    els.chart.inert = els.split.inert = false;
+    els.main.removeAttribute('aria-busy');
     lastGauges = gauges;
     els.error.classList.add('hidden');
     els.split.classList.remove('hidden');
@@ -111,13 +130,13 @@ async function load() {
 function buildToolbar() {
   const today = state.meta.today;
   const changeRange = (start, end) => {
-    Object.assign(opts, { start, end, asOf: null });
+    Object.assign(opts, { start, end, asOf: null, ledgerDate: null });
     buildToolbar(); load();
   };
   const start = h('input', { type: 'date', value: opts.start, onchange: e => changeRange(e.target.value, opts.end) });
   const end = h('input', { type: 'date', value: opts.end, onchange: e => changeRange(opts.start, e.target.value) });
   const pot = h('input', { type: 'checkbox', checked: opts.potential, onchange: (e) => { opts.potential = e.target.checked; load(); } });
-  const modes = [['usage', 'Utilization'], ['each', 'Limits'], ['grade', 'By grade'], ['tank', '% full']];
+  const modes = [['usage', 'Utilization'], ['capacity', 'Parcel check'], ['each', 'Limits'], ['grade', 'By grade'], ['tank', '% full']];
   const range = RANGES.findIndex(r => opts.start === addDays(today, -r.back) && opts.end === addDays(today, r.fwd));
   const quick = h('select', { 'aria-label': 'Projection date range', onchange: e => {
     const r = RANGES[e.target.value];
@@ -148,22 +167,37 @@ function buildToolbar() {
     h('button', {
       class: 'btn',
       title: 'Export an Excel snapshot (.xlsx) of each tank\'s volume and all specs from its most recent COA on a chosen date',
-      onclick: () => snapshotModal(),
+      onclick: () => snapshotModal(opts.ledgerDate || opts.asOf || undefined),
     }, 'Snapshot .xlsx'),
     h('button', { class: 'btn primary', title: 'Enter the physical month-end gauge for each tank', onclick: () => gaugeModal() }, 'Enter gauge…'));
 }
 
 // ---------------------------------------------------------------- charts
 
+function inspect(date, tank, moveId = null) {
+  Object.assign(opts, { ledgerDate: date, focus: tank, limitsOnly: false, moveId });
+  renderGrid(lastGauges);
+  els.split.scrollIntoView({ block: 'nearest' });
+}
+
+function updateChart(patch) {
+  Object.assign(opts, patch);
+  renderChart();
+  if ('asOf' in patch) {
+    opts.ledgerDate = opts.asOf;
+    opts.moveId = null;
+    renderGrid(lastGauges);
+  }
+}
+
 function renderChart() {
   els.chart.classList.toggle('hidden', !data || !opts.chartsOpen);
-  els.chart.classList.toggle('usage-panel', opts.mode === 'usage');
+  els.chart.classList.toggle('usage-panel', ['usage', 'capacity'].includes(opts.mode));
   if (!data || !opts.chartsOpen) return;
   if (opts.mode === 'usage') {
-    setChildren(els.chart, utilizationPanel(data, opts, patch => {
-      Object.assign(opts, patch);
-      renderChart();
-    }, openTank));
+    setChildren(els.chart, utilizationPanel(data, opts, updateChart, openTank, inspect));
+  } else if (opts.mode === 'capacity') {
+    setChildren(els.chart, capacityPanel(data, opts, updateChart, inspect, openTank));
   } else if (opts.mode === 'each') renderTankCharts();
   else renderCombinedChart();
 }
@@ -241,7 +275,7 @@ function renderTankCharts() {
         h('div', { class: 'r' },
           h('span', {}, st === 'danger' ? 'Over safe fill by' : st === 'warning' ? 'Under min circ by' : 'Room to safe fill'),
           h('b', { class: st || '' }, fmtNum(st === 'danger' ? v - t.gross_safe_fill : st === 'warning' ? t.min_circ - v : t.gross_safe_fill - v))),
-        d.moves.length ? h('div', { class: 'tip-moves' }, d.moves.slice(0, 4).map((m) => h('div', {}, moveLine(m).slice(0, 64)))) : null);
+        d.moves.length ? h('div', { class: 'tip-moves' }, d.moves.filter(m => touches(m, t.id)).slice(0, 4).map((m) => h('div', {}, moveLine(m).slice(0, 64)))) : null);
       tip.classList.remove('hidden');
       const host = els.chart.getBoundingClientRect();
       tip.style.left = `${Math.max(4, Math.min(e.clientX - host.left + 14, host.width - 260))}px`;
@@ -380,23 +414,63 @@ function renderCombinedChart() {
 // ---------------------------------------------------------------- grid & gauges
 
 function renderGrid(gauges) {
-  const tanks = data.tanks;
+  const tanks = data.tanks.filter(t => !opts.focus || t.id === opts.focus);
+  const focus = opts.focus && tanks[0];
+  const pinned = opts.ledgerDate || opts.asOf || data.today;
+  const labels = { balance: 'Closing bbl', room: 'Ullage', draw: 'Above min circ', fill: '% full' };
+  const byId = new Map(data.usage.rows.map(r => [r.tank.id, r]));
+  const focusedHead = ['In', 'Out', 'Closing bbl', 'Ullage', 'Above min circ', 'Fill'];
   const edge = (i) => `${i === 0 ? 'tank-first' : ''} ${i === tanks.length - 1 ? 'tank-last' : ''}`.trim();
   const head = h('thead', {}, h('tr', {},
     h('th', {}, 'Date'), h('th', {}, 'Movements'),
-    tanks.map((t, i) => h('th', {
+    focus ? focusedHead.map(label => h('th', { class: 'num' }, label)) : [tanks.map((t, i) => h('th', {
       class: `num tank clickable ${edge(i)} tank-grade-${t.grade}`,
       title: `Gross safe fill ${fmtNum(t.gross_safe_fill)} · min circulation ${fmtNum(t.min_circ)}\nClick for ${t.id}'s specs, volume and full history`,
       onclick: () => openTank(t.id),
     }, t.id, ' ›', h('div', { class: `th-grade grade-text-${t.grade}` }, t.grade))),
-    h('th', { class: 'num total' }, 'LSFO', h('div', { class: 'th-grade' }, 'total')),
-    h('th', { class: 'num total' }, 'HSFO', h('div', { class: 'th-grade' }, 'total'))));
+    opts.measure === 'balance' ? ['LSFO', 'HSFO'].map(g =>
+      h('th', { class: 'num total' }, g, h('div', { class: 'th-grade' }, 'total'))) : null]));
 
-  const entries = data.days.map((d, idx) => ({ d, prev: data.days[idx - 1], idx }))
-    .filter(({ d, idx }) => !opts.movesOnly || d.moves.length || d.gauges || d.date === data.today || idx === 0 || idx === data.days.length - 1);
-  const hiddenQuiet = data.days.length - entries.length;
+  const entries = data.days.map((day, idx) => ({
+    d: focus ? { ...day, moves: day.moves.filter(m => touches(m, focus.id)),
+      gauges: day.gauges?.[focus.id] ? day.gauges : null } : day,
+    prev: data.days[idx - 1], idx,
+  })).filter(({ d, idx }) => {
+    if (opts.limitsOnly && !tanks.some(t => {
+      const row = byId.get(t.id);
+      return row.first && d.date >= row.first && (d.states[t.id] || row.points[data.offset + idx].breach);
+    })) return false;
+    return !opts.movesOnly || d.moves.length || d.gauges || d.date === pinned || d.date === data.today || idx === 0 || idx === data.days.length - 1;
+  });
 
-  const body = h('tbody', {}, entries.map(({ d, prev }) => {
+  function balances(d, prev, t, k, idx) {
+    const row = byId.get(t.id);
+    if (!row.first || d.date < row.first) return h('td', { class: 'num muted', colspan: focus ? 6 : 1 }, '—');
+    const flow = row.flows.get(d.date);
+    const gg = d.gauges?.[t.id], close = d.balances[t.id], st = d.states[t.id];
+    const change = prev && !gg && prev.date >= row.first ? close - prev.balances[t.id] : 0;
+    const room = t.gross_safe_fill - close, draw = close - t.min_circ;
+    const values = { balance: fmtNum(close), room: fmtNum(room), draw: fmtNum(draw),
+      fill: t.gross_safe_fill > 0 ? `${fmtNum(close * 100 / t.gross_safe_fill, 1)}%` : '—' };
+    const breach = row.points[data.offset + idx].breach;
+    const tip = `${t.id} · ${fmtDay(d.date)}\nClose ${values.balance} · Ullage ${values.room} · Above min ${values.draw}` +
+      (breach ? `\nFirst movement outside limits: ${fmtNum(breach.level)} bbl` : '') +
+      (gg ? `\nGauged ${fmtNum(gg.gauged_bbl, 2)} · Book ${fmtNum(gg.prior_book_bbl, 2) || '—'} · Variance ${fmtSigned(gg.variance_bbl, 2) || '—'}` : '');
+    if (focus) return [
+      ...['incoming', 'outgoing'].map((key, i) => h('td', { class: 'num' },
+        flow?.[key] ? fmtNum(flow[key]) : '—',
+        flow?.[i ? 'plannedOut' : 'plannedIn'] ? h('small', { class: 'muted' }, ` (${fmtNum(flow[i ? 'plannedOut' : 'plannedIn'])} plan)`) : null)),
+      ...Object.values(values).map(v => h('td', { class: `num bal ${st || ''}`, title: tip }, v)),
+    ];
+    return h('td', { class: `num tank bal ${edge(k)} ${st || ''}`, title: `${tip}\nInspect tank movements`,
+      onclick: e => { e.stopPropagation(); inspect(d.date, t.id, breach?.id); } },
+      h('div', { class: 'bal-wrap' },
+        breach && !st ? h('small', { class: 'intraday-flag' }, 'Intraday') : null,
+        opts.measure === 'balance' && Math.abs(change) >= 0.5 ? h('span', { class: `delta ${change > 0 ? 'pos' : 'neg'}` }, fmtSigned(change)) : null,
+        h('span', { class: 'bal-num' }, values[opts.measure])));
+  }
+
+  const body = h('tbody', {}, entries.map(({ d, prev, idx }) => {
     const dt = parseISO(d.date);
     const weekend = dt.getDay() === 0 || dt.getDay() === 6;
     const cls = [
@@ -406,7 +480,7 @@ function renderGrid(gauges) {
     ].join(' ');
     const showDay = () => document.dispatchEvent(new CustomEvent('show-date', { detail: d.date }));
     return h('tr', {
-      class: cls,
+      class: `${cls} ${pinned === d.date ? 'pinned' : ''}`, dataset: { day: d.date },
       title: d.moves.length ? `${d.moves.map((m) => `${movementById(m.id)?.t4_number || m.code}${m.potential ? ' (potential)' : ''}: ${(m.description || '').split('\n')[0]}`).join('\n')}\n\nClick to see these on the Operations Board` : '',
       onclick: () => { if (d.moves.length) showDay(); },
     },
@@ -421,29 +495,21 @@ function renderGrid(gauges) {
       h('td', { class: 'moves-cell', style: { whiteSpace: 'normal' } }, d.moves.map((m, i) => [
         i ? h('span', { class: 'sep' }, '·') : null,
         h('button', {
-          class: 'btn xs', style: { whiteSpace: 'normal', textAlign: 'left' }, title: `Open ${m.code}`,
+          class: `btn xs ${focus && opts.moveId === m.id && d.date === pinned ? 'inspected' : ''}`,
+          style: { whiteSpace: 'normal', textAlign: 'left' }, title: `Open ${m.code}`,
           onclick: (e) => {
             e.stopPropagation();
             document.dispatchEvent(new CustomEvent('open-movement', { detail: { movementId: m.id } }));
           },
         }, t4Of(m) ? h('span', { class: 't4-tag' }, t4Of(m)) : null,
-        h('span', { class: m.potential ? 'tentative' : '' }, (m.description || m.code).split('\n')[0])),
+        h('span', { class: m.potential ? 'tentative' : '' }, (m.description || m.code).split('\n')[0]),
+        focus && m.after_bbl?.[focus.id] != null ? h('b', {
+          class: m.after_bbl[focus.id] < focus.min_circ || m.after_bbl[focus.id] > focus.gross_safe_fill ? 'neg' : 'muted',
+        }, ` → ${fmtNum(m.after_bbl[focus.id])} bbl`) : null),
       ])),
-      tanks.map((t, k) => {
-        const gg = d.gauges?.[t.id];
-        const delta = prev && !gg ? d.balances[t.id] - prev.balances[t.id] : 0;
-        const st = d.states[t.id];
-        return h('td', {
-          class: `num tank bal ${edge(k)} ${st || ''}`,
-          title: gg ? `Gauged ${fmtNum(gg.gauged_bbl, 2)}\nBook ${fmtNum(gg.prior_book_bbl, 2)}\nVariance ${fmtSigned(gg.variance_bbl, 2)}`
-            : st === 'danger' ? `${fmtNum(d.balances[t.id] - t.gross_safe_fill)} over gross safe fill`
-            : st === 'warning' ? `${fmtNum(t.min_circ - d.balances[t.id])} under min circulation` : '',
-        },
-          h('div', { class: 'bal-wrap' },
-            Math.abs(delta) >= 0.5 ? h('span', { class: `delta ${delta > 0 ? 'pos' : 'neg'}` }, fmtSigned(delta)) : null,
-            h('span', { class: 'bal-num' }, fmtNum(d.balances[t.id]))));
-      }),
-      h('td', { class: 'num total' }, fmtNum(d.lsfo)), h('td', { class: 'num total' }, fmtNum(d.hsfo)));
+      tanks.map((t, k) => balances(d, prev, t, k, idx)),
+      !focus && opts.measure === 'balance' ? ['LSFO', 'HSFO'].map(g => h('td', { class: 'num total' },
+        tanks.some(t => t.grade === g && (!byId.get(t.id).first || byId.get(t.id).first > d.date)) ? '—' : fmtNum(d[g.toLowerCase()]))) : null);
   }));
 
   const byDate = {};
@@ -478,17 +544,26 @@ function renderGrid(gauges) {
   els.split.classList.toggle('with-gauges', opts.gaugesOpen);
   setChildren(els.split,
     h('div', { class: 'panel' },
-      h('h3', {}, 'Daily end-of-day balances',
+      h('h3', { class: 'projection-ledger' }, 'Daily book',
+        h('select', { 'aria-label': 'Ledger tank', value: opts.focus,
+          onchange: e => { opts.focus = e.target.value; opts.moveId = null; renderGrid(lastGauges); } },
+          h('option', { value: '' }, 'All tanks'), data.tanks.map(t => h('option', { value: t.id }, t.id))),
+        focus ? h('button', { class: 'linkbtn', onclick: () => inspect(pinned, '') }, 'Show all tanks')
+          : h('select', { 'aria-label': 'Ledger measure', value: opts.measure,
+            onchange: e => { opts.measure = e.target.value; renderGrid(lastGauges); } },
+            Object.entries(labels).map(([key, text]) => h('option', { value: key }, text))),
         h('label', { class: 'ledger-days', title: 'Only filters this ledger. Averages always include quiet days.' },
           h('input', { type: 'checkbox', checked: opts.movesOnly, onchange: e => {
             opts.movesOnly = e.target.checked; renderGrid(lastGauges);
           } }), 'Movement days only'),
-        h('span', { class: 'small muted' },
-          hiddenQuiet ? `${entries.length} days shown (${hiddenQuiet} quiet days hidden)` : 'Daily change · closing balance in bbl'),
+        h('label', { class: 'ledger-days' }, h('input', { type: 'checkbox', checked: opts.limitsOnly,
+          onchange: e => { opts.limitsOnly = e.target.checked; renderGrid(lastGauges); } }), 'Outside limits'),
+        h('span', { class: 'small muted' }, `${entries.length} / ${data.days.length} days · ${focus ? 'book bbl' : 'Click a value to isolate a tank'}`),
         h('span', { class: 'legend' },
           h('span', {}, h('span', { class: 'sw over' }), 'over safe fill'),
           h('span', {}, h('span', { class: 'sw under' }), 'under min circ'))),
-      h('div', { class: 'scroll' }, h('table', { class: 'grid ledger' }, head, body))),
+      h('div', { class: 'scroll' }, h('table', { class: 'grid ledger' }, head, body),
+        entries.length ? null : h('div', { class: 'empty' }, 'No days match these filters.'))),
     opts.gaugesOpen ? h('div', { class: 'panel' },
       h('h3', {}, 'Month-end gauges', h('span', { class: 'small muted' }, 'physical vs book'),
         h('button', {
@@ -497,8 +572,8 @@ function renderGrid(gauges) {
         }, '✕')),
       h('div', { class: 'scroll' }, gaugeList.length ? gaugeList : h('div', { class: 'empty' }, 'No gauges yet. Use "Enter gauge…" above.'))) : null);
   const scroller = els.split.querySelector('.scroll');
-  const todayRow = scroller?.querySelector('tbody tr.today-day');
-  if (todayRow) scroller.scrollTop = Math.max(0, todayRow.offsetTop - 110);
+  const row = scroller?.querySelector('.pinned') || scroller?.querySelector('tbody tr.today-day');
+  if (row) scroller.scrollTop = Math.max(0, row.offsetTop - 78);
 }
 
 function lastDayOfPrevMonth(today) {
