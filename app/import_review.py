@@ -6,6 +6,8 @@ source, movement, field and pair of values. No migration infers provenance for h
 import hashlib
 import json
 
+from .constants import inspector_list
+
 
 LABELS = {
     "nominated_at": "Nomination", "tendered_at": "Ready / NOR", "berthed_at": "Berthed",
@@ -93,6 +95,8 @@ def reconcile(conn, ref, movement, proposals, *, write=True):
             continue
         current = movement[field]
         if current == incoming or (field.endswith("_at") and str(current) == f"{incoming}:00"):
+            continue
+        if field == "inspector" and str(incoming).strip().upper() in inspector_list(current):
             continue
         entry = item(ref, field, LABELS[field], current, incoming)
         if kept(conn, entry):

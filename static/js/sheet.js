@@ -2,8 +2,8 @@
 // and each day's closing balances on the day's heading row. cells.js makes the cells editable in place.
 import { post, put, upload } from './api.js';
 import { state, movementById, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, t4List, toast, stageName, linkageList, shortTrade, parseNumber } from './util.js';
-import { slug, openFields, typeClass, isAdded, incotermTip } from './colorkey.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, relDay, fmtWindow, fmtQty, sentenceCase, shortT4, t4List, toast, stageName, linkageList, locationList, inspectorList, shortTrade, parseNumber } from './util.js';
+import { slug, openFields, typeClass, locClass, inspClass, isAdded, incotermTip } from './colorkey.js';
 import { initCells, paint, selection, select, isEditing, toggleActual, undo, undoLabel, pushUndo } from './cells.js';
 import { wireReorder } from './reorder.js';
 import { fmtMonthShort, reloadMonthEndIfOpen } from './monthend.js';
@@ -30,10 +30,10 @@ function buildCols() {
     { key: 'description', label: 'Movement', kind: 'text', cls: 'c-desc', multiline: true },
     { key: 'deal', label: 'Deal', kind: 'open', cls: 'c-deal' },
     { key: 'transport', label: 'Transport', kind: 'text', cls: 'c-transport' },
-    { key: 'location', label: 'Location', kind: 'select', cls: 'c-loc', options: () => meta.locations },
+    { key: 'location', label: 'Location', kind: 'multiselect', cls: 'c-loc', classFor: locClass, list: locationList, options: () => meta.locations },
     { key: 't4_number', label: 'T4 #', kind: 'text', cls: 'c-t4', list: t4List }, // as many T4 numbers as needed, one per line
     { key: 'linkage', label: 'Linkage', kind: 'text', cls: 'c-linkage', list: linkageList }, // as many numbers as needed, one per line
-    { key: 'inspector', label: 'Inspector', kind: 'select', cls: 'c-insp', blank: true, options: () => meta.inspectors },
+    { key: 'inspector', label: 'Inspector', kind: 'multiselect', cls: 'c-insp', classFor: inspClass, blank: true, list: inspectorList, options: () => meta.inspectors },
     ...meta.tanks.map((t) => ({ key: `tank:${t.id}`, label: t.id, kind: 'tank', cls: 'c-tank', tank: t.id })),
     { key: 'flags', label: 'To do', kind: 'open', cls: 'c-flags' },
   ];
@@ -275,6 +275,15 @@ function tankCell(col, m, i, n) {
     h('span', { class: v >= 0 ? 'pos' : 'neg' }, fmtSigned(v)));
 }
 
+/** Single filled cell for one value, or stacked colour bands when a movement has several locations / inspectors. */
+function fillStackCell(col, items, classFor) {
+  if (!items.length) return cell(col, '', '');
+  if (items.length === 1) return cell(col, `fill ${classFor(items[0])}`, items[0], items[0]);
+  return cell(col, 'fill-stack',
+    items.map((v) => h('div', { class: `t fill-item ${classFor(v)}` }, v)),
+    items.join('\n'));
+}
+
 function moveRow(m, today) {
   const open = openFields(m, today);
   const lines = (m.description || '').split('\n').map((s) => s.trim()).filter(Boolean);
@@ -312,7 +321,7 @@ function moveRow(m, today) {
       case 'deal': return dealCell(col, m);
       // the sheet colours the transport cell by movement type; yellow still wins while it is to be filled in
       case 'transport': return cell(col, open.transport ? 'todo' : type, m.transport || ph('TBN'), m.transport);
-      case 'location': return cell(col, `fill loc-${slug(m.location)}`, m.location, m.location); // a long name of your own is cut short: hover shows it
+      case 'location': return fillStackCell(col, locationList(m.location), locClass);
       case 't4_number': { // several T4 numbers (one per tank, barge or grade) show one above the other
         const numbers = t4List(m.t4_number);
         return cell(col, `mono ${open.t4 ? 'todo' : ''} ${numbers.length > 1 ? 'stack' : ''}`,
@@ -326,7 +335,7 @@ function moveRow(m, today) {
         return cell(col, `mono ${open.linkage ? 'todo' : numbers.length ? 'lk-done' : ''} ${numbers.length > 1 ? 'stack' : ''}`,
           numbers.length > 1 ? numbers.map((n) => h('div', { class: 't' }, n)) : numbers[0] || ph('linkage'), numbers.join('\n'));
       }
-      case 'inspector': return cell(col, m.inspector ? `fill insp-${slug(m.inspector)}` : '', m.inspector || '', m.inspector);
+      case 'inspector': return fillStackCell(col, inspectorList(m.inspector), inspClass);
       case 'flags': return flagsCell(col, m);
       default: return tankCell(col, m, tankNo++, nTanks);
     }
@@ -911,6 +920,10 @@ function barValue(m, col) {
  *  cell that is the number on the line that was clicked (or a trade number in full, while there is no linkage yet),
  *  or every number in the cell, one per line, when no one line was clicked. */
 function copyValue(m, col, td, line) {
+  if (col.key === 'location' || col.key === 'inspector') {
+    const items = col.list(m[col.key]);
+    return items[line] || items.join(' / ');
+  }
   if (col.key === 't4_number') {
     const numbers = t4List(m.t4_number);
     return numbers[line] || numbers.join('\n');

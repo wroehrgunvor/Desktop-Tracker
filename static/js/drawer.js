@@ -1,6 +1,6 @@
 import { api, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList, t4List } from './util.js';
+import { h, fmtNum, fmtSigned, fmtDate, fmtDateTime, fmtDay, fmtWindow, fmtQty, sentenceCase, options, toast, debounce, parseNumber, stageName, linkageList, t4List, locationList, inspectorList, hasLocation } from './util.js';
 import { confirmDialog, openModal } from './modals.js';
 import { readUploaded, readDocument, canRead } from './intake.js';
 import { typeChip, locClass, incotermTip } from './colorkey.js';
@@ -20,6 +20,8 @@ let execOpen = null;        // null = auto-open when alerts/delays/timestamps ex
 let delayFormOpen = false;
 const termOpen = new Set(); // deal legs whose term-contract fields were opened by hand
 const expandedLegs = new Map();
+let locBlank = false;       // "+ Add location" was clicked: an extra select is showing
+let inspBlank = false;      // "+ Add inspector" was clicked: an extra select is showing
 let t4Blank = false;        // "+ Add T4 #" was clicked: an empty box for the next number is showing
 let linkageBlank = false;   // "+ Add linkage" was clicked: an empty box for the next number is showing
 const refreshBoardSoon = debounce(() => refreshBoard().catch((e) => toast(e.message, { kind: 'error' })), 200);
@@ -90,7 +92,7 @@ export function drawerContext() {
 }
 export async function openDrawer(id, target = null, previous = null) {
   if (state.drawerId !== id) {
-    t4Blank = false; linkageBlank = false; execOpen = null; delayFormOpen = false; milestonesOpen = false;
+    locBlank = false; inspBlank = false; t4Blank = false; linkageBlank = false; execOpen = null; delayFormOpen = false; milestonesOpen = false;
     checklistOpen = false; termOpen.clear(); expandedLegs.clear(); current = null;
     drawerEl().replaceChildren(h('div', { class: 'empty' }, 'Loading movement…'));
   }
@@ -123,6 +125,8 @@ export async function openDrawer(id, target = null, previous = null) {
 
 export function closeDrawer() {
   loadSeq += 1;
+  locBlank = false;
+  inspBlank = false;
   t4Blank = false;
   linkageBlank = false;
   state.drawerId = null;
@@ -339,7 +343,7 @@ function renderHead() {
       h('span', {}, `${fmtDay(m.move_date)} ${year}`),
       m.window_start ? h('span', {}, `window ${fmtWindow(m.window_start, m.window_end)}`) : null,
       typeChip(m.movement_type),
-      h('span', { class: `tag ${locClass(m.location)}` }, m.location),
+      ...locationList(m.location).map((loc) => h('span', { class: `tag ${locClass(loc)}` }, loc)),
       m.is_potential ? h('span', { class: 'pill potential' }, 'potential — not yet firm') : null,
       m.updated_by
         ? h('span', { class: 'changed-by', title: 'Who last changed this movement, its deal legs or its tank legs' }, `changed ${fmtDateTime(m.updated_at)} by ${m.updated_by}`)
@@ -454,6 +458,74 @@ function linkageField(m) {
       }, '+ Add linkage')));
 }
 
+/** Multi-value select field (Locations or Inspectors), one drop-down per item, saved together as "A / B". */
+function multiSelectField(m, {
+  field: fieldName, label, items, values, blankFlag, setBlank, wrapCls, rowCls, addLabel, addTitle, allowEmpty,
+}) {
+  const rows = items.length ? [...items] : [''];
+  if (blankFlag && items.length && items.length < values.length) rows.push('');
+  const keyOf = (i) => (i === 0 ? `m.${fieldName}` : `m.${fieldName}.${i}`);
+  const picked = () => [...drawerEl().querySelectorAll(`.${rowCls} select`)].map((x) => x.value).filter(Boolean);
+  const saveAll = (list) => {
+    setBlank(false);
+    const dedup = [];
+    for (const v of list) if (v && !dedup.includes(v)) dedup.push(v);
+    if (!allowEmpty && !dedup.length) { render(); return; }
+    const text = dedup.join(' / ');
+    if (text === items.join(' / ')) { render(); return; }
+    save(`/movements/${m.id}`, { [fieldName]: text });
+  };
+  const addRow = () => {
+    setBlank(true);
+    render();
+    drawerEl().querySelector(`[data-key="${keyOf(items.length)}"]`)?.focus();
+  };
+  const canAdd = items.length > 0 && items.length < values.length && !blankFlag;
+  return h('div', { class: 'f' },
+    h('label', {}, items.length > 1 ? `${label} (${items.length})` : label),
+    h('div', { class: wrapCls },
+      rows.map((v, i) => {
+        const unused = values.filter((opt) => opt === v || !items.includes(opt));
+        const opts = v ? unused : values.filter((opt) => !items.includes(opt));
+        const sel = h('select', { dataset: { key: keyOf(i) } },
+          options(opts, v, { blank: allowEmpty || !v, blankLabel: !v && items.length ? `Add ${label.toLowerCase()}…` : '—' }));
+        sel.addEventListener('change', () => saveAll(picked()));
+        const canRemove = rows.length > 1;
+        return h('div', { class: rowCls },
+          sel,
+          canRemove ? h('button', {
+            class: 'btn xs', tabindex: -1,
+            title: v ? `Remove ${v} from this movement` : 'Take this empty selector away',
+            onclick: () => {
+              if (!v) { setBlank(false); render(); return; }
+              saveAll(items.filter((x) => x !== v));
+            },
+          }, '✕') : null);
+      }),
+      canAdd ? h('button', {
+        class: 'linkbtn small', dataset: { key: `m.${fieldName}.add` },
+        title: addTitle, onclick: addRow,
+      }, addLabel) : null));
+}
+
+function locationField(m) {
+  return multiSelectField(m, {
+    field: 'location', label: 'Location', items: locationList(m.location), values: state.meta.locations,
+    blankFlag: locBlank, setBlank: (b) => { locBlank = b; },
+    wrapCls: 'locs', rowCls: 'loc-row', addLabel: '+ Add location',
+    addTitle: 'Add another location to this movement', allowEmpty: false,
+  });
+}
+
+function inspectorField(m) {
+  return multiSelectField(m, {
+    field: 'inspector', label: 'Inspector', items: inspectorList(m.inspector), values: state.meta.inspectors,
+    blankFlag: inspBlank, setBlank: (b) => { inspBlank = b; },
+    wrapCls: 'insps', rowCls: 'insp-row', addLabel: '+ Add inspector',
+    addTitle: 'Add another inspection company to this movement', allowEmpty: true,
+  });
+}
+
 function renderFields() {
   const m = current;
   const meta = state.meta;
@@ -469,9 +541,9 @@ function renderFields() {
         h('input', { type: 'checkbox', checked: m.is_potential, dataset: { key: 'm.is_potential' }, onchange: (e) => save(`/movements/${m.id}`, { is_potential: e.target.checked }) }),
         'Not yet firm')),
       field('Type', selectInput('m.movement_type', meta.movement_types, m.movement_type, saveField('movement_type'))),
-      field('Location', selectInput('m.location', meta.locations, m.location, saveField('location'))),
+      locationField(m),
       field('Transport (vessel / barge / cars)', textInput('m.transport', m.transport, saveField('transport'), { placeholder: 'TBN' }), 'span2'),
-      field('Inspector', selectInput('m.inspector', meta.inspectors, m.inspector, saveField('inspector'), { blank: true })),
+      inspectorField(m),
       t4Field(m),
       linkageField(m),
       field('Description', areaInput('m.description', m.description, saveField('description'), rowsFor(m.description)), 'span2'),
@@ -1114,7 +1186,7 @@ function renderTankLegs() {
               h('th', { class: 'num', title: 'Intraday balance in schedule order, before and after this movement' }, 'Before → after'),
               h('th', {}))),
             h('tbody', {}, rows))
-        : h('div', { class: 'muted' }, m.location !== 'BOSTCO' ? 'No tank impact — this movement is not at BOSTCO.'
+        : h('div', { class: 'muted' }, !hasLocation(m, 'BOSTCO') ? 'No tank impact — this movement is not at BOSTCO.'
           : m.position.has_buy && m.position.has_sell ? 'No tank assigned — none is needed: this movement has a buy and a sell.'
           : 'No tank assigned yet.'),
       m.tank_legs.length ? h('div', { class: 'position-line' },
@@ -1147,7 +1219,7 @@ async function runSubMovementAction(promise) {
 function renderExecutionAndDelays() {
   const m = current;
   if (!m || m.movement_type === 'BOOKOUT') return null;
-  const isBostco = m.location === 'BOSTCO';
+  const isBostco = hasLocation(m, 'BOSTCO');
   const bc = m.bostco_check || {};
   const ex = bc.execution || {};
   const lockouts = bc.lockouts || [];
@@ -1269,11 +1341,12 @@ function renderExecutionAndDelays() {
         ? [...new Set(m.tank_legs.filter((l) => l.effective_bbl < 0).map((l) => l.tank_id))].map((tid) => shoreEvidence(tid, m.tank_context[tid]?.shore_coa))
         : h('div', { class: 'small' }, 'No outbound shore tank assigned.')) : null) : null;
 
-  // Predecessor candidates: nearby movements within +/-28 days at same location
+  // Predecessor candidates: nearby movements within +/-28 days sharing a location
   const mDay = m.move_date;
+  const mLocs = locationList(m.location);
   const predChoices = [['', 'None (independent)']];
   const nearMoves = [...(state.board?.movements || [])]
-    .filter((x) => x.id !== m.id && x.movement_type !== 'BOOKOUT' && x.location === m.location
+    .filter((x) => x.id !== m.id && x.movement_type !== 'BOOKOUT' && locationList(x.location).some((loc) => mLocs.includes(loc))
       && Math.abs((new Date(x.move_date) - new Date(mDay)) / 86400000) <= 28)
     .sort((a, b) => a.move_date.localeCompare(b.move_date));
   for (const x of nearMoves) {
@@ -1459,7 +1532,7 @@ function renderExecutionAndDelays() {
     isBostco ? h('button', {
       class: 'btn xs',
       title: 'Show this movement on the BOSTCO site map and dock schedule (Terminal tab)',
-      onclick: () => document.dispatchEvent(new CustomEvent('open-terminal', { detail: { movementId: m.id, location: m.location } })),
+      onclick: () => document.dispatchEvent(new CustomEvent('open-terminal', { detail: { movementId: m.id, location: locationList(m.location)[0] || m.location } })),
     }, 'On map →') : null,
     h('button', {
       class: `btn xs ${delayFormOpen ? '' : 'primary'}`,

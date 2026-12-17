@@ -22,7 +22,7 @@ from datetime import date, datetime, time, timedelta
 from . import domain, vault
 from .constants import (
     FINAL_REPORT, INCOTERMS, INSPECTOR_UPDATE, PRE_GAUGE_STAGES, T4_RE, TRADE_RE, contract_bbl,
-    t4_list, trade_core,
+    has_location, inspector_list, location_list, t4_list, trade_core,
 )
 from .mailread import Message
 
@@ -671,7 +671,7 @@ def _recap_changes_existing(ds, m: dict, r: Recap, p: Proposal) -> None:
                                     fmt_window(m.get("window_start"), m.get("window_end")) or "not set",
                                     fmt_window(*new),
                                     ops=[("movement", {"window_start": new[0], "window_end": new[1]})]))
-    if r.location and m["location"] != r.location:
+    if r.location and r.location not in location_list(m["location"]):
         p.changes.append(Change("move.location", "Location", m["location"], r.location, checked=False,
                                 ops=[("movement", {"location": r.location})]))
     if not p.changes:
@@ -914,7 +914,7 @@ def parse_t4(msg: Message, tank_ids, inspectors=()) -> T4Nom:
 def _t4_candidates(ds, t: T4Nom, reference: date) -> list[dict]:
     out = []
     for m in ds.movements.values():
-        if m["location"] != "BOSTCO" or m["movement_type"] == "BOOKOUT" or m["stage"] not in PRE_GAUGE_STAGES:
+        if not has_location(m, "BOSTCO") or m["movement_type"] == "BOOKOUT" or m["stage"] not in PRE_GAUGE_STAGES:
             continue
         legs = ds.legs.get(m["id"], [])
         score, why = 0, []
@@ -967,9 +967,11 @@ def _t4_changes(ds, m: dict, t: T4Nom, p: Proposal) -> None:
                 p.changes.append(Change(f"t4.drop.{leg['id']}", f"Tank {leg['tank_id']} (not in this nomination)",
                                         f"planned {fmt_bbl(leg['planned_bbl'], True) or '—'}", "remove", checked=False,
                                         ops=[("leg_delete", leg["id"])]))
-    if t.inspector and m.get("inspector") != t.inspector:
-        p.changes.append(Change("t4.inspector", "Inspector", m.get("inspector") or "blank", t.inspector,
-                                checked=not m.get("inspector"), ops=[("movement", {"inspector": t.inspector})]))
+    existing_insp = inspector_list(m.get("inspector"))
+    if t.inspector and t.inspector not in existing_insp:
+        next_insp = " / ".join([*existing_insp, t.inspector])
+        p.changes.append(Change("t4.inspector", "Inspector", " / ".join(existing_insp) or "blank", next_insp,
+                                checked=not existing_insp, ops=[("movement", {"inspector": next_insp})]))
     if t.vac_truck and m.get("corridor_id") != "NO_LINE":
         p.changes.append(Change("t4.vac_truck", "BOSTCO line", m.get("corridor_id") or "auto", "No pipe (vac truck)",
                                 checked=True, ops=[("movement", {"corridor_id": "NO_LINE"})]))
@@ -1516,10 +1518,10 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         elif m["movement_type"] == "VESSEL" and len(name) >= 5 and name != "TBN" and name in head:
             rank += 3
             why.append(f"vessel is named in the {_noun(msg)}")
-        if company and m.get("inspector") == company[0]:
+        if company and company[0] in inspector_list(m.get("inspector")):
             rank += 2
             why.append(f"{company[1]} job")
-        if place and m["location"] == place:
+        if place and place in location_list(m["location"]):
             rank += 1
             why.append(f"at {place}")
         if rank >= 2:
@@ -1551,10 +1553,12 @@ def _propose_inspector(msg, ds, choice, linked_id, today) -> Proposal:
         m = ds.movements[p.movement_id]
         if volumes:
             _volume_changes(ds, m, volumes, final, p)
-        if company and m.get("inspector") != company[0]:
-            p.changes.append(Change("report.inspector", "Inspector", m.get("inspector") or "blank", company[0],
-                                    checked=not m.get("inspector"),
-                                    ops=[("movement", {"inspector": company[0]})]))
+        existing_insp = inspector_list(m.get("inspector"))
+        if company and company[0] not in existing_insp:
+            next_insp = " / ".join([*existing_insp, company[0]])
+            p.changes.append(Change("report.inspector", "Inspector", " / ".join(existing_insp) or "blank", next_insp,
+                                    checked=not existing_insp,
+                                    ops=[("movement", {"inspector": next_insp})]))
         if ops_ctx["rate_cap"] and m.get("vessel_rate_cap_bph") != ops_ctx["rate_cap"]:
             p.changes.append(Change(
                 "report.rate_cap", "Vessel / shore rate cap", str(m.get("vessel_rate_cap_bph") or "blank"), f"{ops_ctx['rate_cap']:,.0f} bbl/hr",

@@ -229,7 +229,75 @@ def _multi_sulfur_campaign_plan():
     }
 
 
+def _shore_loop_plan():
+    plan = _two_tank_plan()
+    plan.pop("flows")
+    plan["pools"] = []
+    for f in plan["feeds"]:
+        f.pop("allow_bypass")
+    template = plan.pop("parcel")
+    plan["parcels"] = [dict(template, name=name, target_total_bbl=10000) for name in ("A", "B")]
+    return plan
+
+
 class StagedPoolingUnitTests(unittest.TestCase):
+    def test_shared_shore_loops_still_fit_after_rounding_to_sheet_precision(self):
+        plan = _shore_loop_plan()
+        plan["parcels"].append(dict(plan["parcels"][0], name="C"))
+        for parcel, qty in zip(plan["parcels"], [10000.06, 10000.06, 10000.08]):
+            parcel["target_total_bbl"] = qty
+        plan["feeds"][0]["avail_bbl"] = 3000.02
+        plan["feeds"][1]["avail_bbl"] = 27000.18
+        result = pooling.optimize_staged_plan(plan, objective="min_giveaway")["optimized"]
+        self.assertTrue(result["feasible"], result["ledger_issues"])
+        replay = pooling.evaluate_staged_plan({**plan, "flows": result["flows"]})
+        self.assertEqual(replay["ledger_issues"], [])
+        for feed, routes in zip(plan["feeds"], result["flows"]["bypass"]):
+            self.assertAlmostEqual(sum(routes), feed["avail_bbl"])
+
+    def test_shore_loop_opt_out_and_minimum_use_with_shared_supply(self):
+        plan = _shore_loop_plan()
+        plan["feeds"][0]["min_use_bbl"] = 3500
+        result = pooling.optimize_staged_plan(plan, objective="min_giveaway")["optimized"]
+        self.assertTrue(result["feasible"])
+        self.assertEqual(result["flows"]["draws"], [])
+        self.assertEqual(sum(result["flows"]["bypass"][0]), 3500)
+        self.assertEqual(result["summary"]["total_transfer_cost"], 0)
+        plan["feeds"][0]["allow_bypass"] = False
+        self.assertFalse(pooling.optimize_staged_plan(plan)["optimized"]["feasible"])
+        plan["feeds"][1]["allow_bypass"] = False
+        with self.assertRaisesRegex(ValueError, "shore looping"):
+            pooling.optimize_staged_plan(plan)
+
+    def test_unpriced_selection_optimizes_mixed_routes_from_scratch(self):
+        plan = _multi_sulfur_campaign_plan()
+        plan.pop("flows")
+        for feed in plan["feeds"]:
+            feed.pop("allow_bypass")
+            feed.pop("cost_per_bbl")
+        for pool in plan["pools"]:
+            pool.pop("opening_cost_per_bbl")
+        for pr in plan["parcels"]:
+            pr.pop("sell_price_per_bbl")
+        result = pooling.optimize_staged_plan(plan, objective="min_giveaway")["optimized"]
+        flows = result["flows"]
+        self.assertGreater(sum(map(sum, flows["bypass"])), 0)
+        self.assertGreater(sum(map(sum, flows["draws"])), 0)
+        replay = pooling.evaluate_staged_plan({**plan, "flows": flows})
+        self.assertTrue(replay["feasible"], replay["ledger_issues"])
+        self.assertEqual(replay["summary"]["feasible_parcel_count"], 3)
+        for i, feed in enumerate(plan["feeds"]):
+            self.assertLessEqual(sum(flows["receipts"][i]) + sum(flows["bypass"][i]), feed["avail_bbl"])
+
+    def test_existing_tank_stock_can_be_optimized_without_incoming_parcels(self):
+        plan = _two_tank_plan(max_s=0.65)
+        plan.pop("flows")
+        plan["feeds"] = []
+        plan["parcel"]["target_total_bbl"] = 6000
+        result = pooling.optimize_staged_plan(plan, objective="min_giveaway")["optimized"]
+        self.assertTrue(result["feasible"])
+        self.assertEqual(result["flows"]["draws"], [[3000], [3000]])
+
     def test_equal_proportion_mixing_matches_exact_sulfur_and_inventory(self):
         # All 4,000 bbl cutter into Tank A (25% drawn) -> only 1,000 bbl reaches ship => S = 0.575% (FAILS <= 0.55%)
         ev_a = pooling.evaluate_staged_plan(_two_tank_plan(4000, 0, max_s=0.55))
@@ -362,6 +430,13 @@ class StagedPoolingUnitTests(unittest.TestCase):
         # Direct benchmark should also cover all 4 parcels
         self.assertIsNotNone(res["direct_benchmark"])
         self.assertEqual(len(res["direct_benchmark"]["parcels"]), 4)
+        for route in (res["desk"], opt, res["direct_benchmark"]):
+            totals = route.get("summary", route)
+            self.assertIsNotNone(totals["total_margin"])
+            self.assertAlmostEqual(totals["total_margin"], sum(p["total_margin"] for p in route["parcels"]), places=2)
+            self.assertAlmostEqual(totals["margin_per_bbl"], totals["total_margin"] / totals["parcel_net_bbl"], places=4)
+        self.assertAlmostEqual(res["deltas"]["total_margin"],
+                               opt["summary"]["total_margin"] - res["desk"]["summary"]["total_margin"], places=2)
 
 
 class StagedPoolingApiTests(unittest.TestCase):
@@ -387,6 +462,28 @@ class StagedPoolingApiTests(unittest.TestCase):
         client_cm = TestClient(api.app)
         self.client = client_cm.__enter__()
         self.addCleanup(client_cm.__exit__, None, None, None)
+
+    def test_shore_loop_saves_only_outgoings_and_reserves_sister_parcel_volumes(self):
+        plan = _shore_loop_plan()
+        result = self.client.post("/api/charybdis/staged/optimize", json=plan).json()["optimized"]
+        self.assertTrue(result["feasible"])
+        plan["flows"] = result["flows"]
+        plan["pools"] = _two_tank_plan()["pools"]  # selected but untouched
+        save = "/api/charybdis/staged/materialize"
+        plan["feeds"][0]["allow_bypass"] = False
+        self.assertEqual(self.client.post(save, json=plan).status_code, 422)
+        del plan["feeds"][0]["allow_bypass"]
+        res = self.client.post(save, json=plan)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["intermediates"], [])
+        saved = res.json()["parcel_blends"]
+        self.assertEqual(len(saved), 2)
+        for j, parcel in enumerate(saved):
+            components = parcel["raw_components"]
+            self.assertEqual(len(components), 2)
+            for i, feed in enumerate(plan["feeds"]):
+                c = next(c for c in components if c["label"] == feed["label"] + " (Shore loop)")
+                self.assertEqual(c["max_bbl"], feed["avail_bbl"] - plan["flows"]["bypass"][i][1-j])
 
     def test_staged_evaluate_optimize_and_materialize_linked_blends(self):
         plan = _two_tank_plan(4000, 0, max_s=0.54)

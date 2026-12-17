@@ -10,7 +10,10 @@ from __future__ import annotations
 import sqlite3
 
 from . import db
-from .constants import DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES
+from .constants import (
+    DOC_TYPES, GRADES, INCOTERMS, INSPECTORS, LOCATIONS, MOVEMENT_TYPES,
+    inspector_list, location_list,
+)
 
 # name: (what one entry is called, built-in entries, table and column that use it, what a row there is called)
 LISTS = {
@@ -21,6 +24,7 @@ LISTS = {
     "incoterms": ("incoterm", INCOTERMS, "deal_legs", "incoterm", "deal leg"),
     "doc_types": ("document type", DOC_TYPES, "documents", "doc_type", "document"),
 }
+MULTI_LISTS = {"locations": location_list, "inspectors": inspector_list}
 KEEPS_CASE = ("doc_types",)  # every other list is stored in capitals, like its built-in entries
 MAX_LENGTH = 30
 
@@ -82,7 +86,12 @@ def remove(conn, name: str, value) -> None:
         raise ValueError(f"{value} is built in and cannot be removed")
     if value not in added(conn)[name]:
         raise LookupError(f"{value or 'That'} is not in the list")
-    used = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (value,)).fetchone()[0]
+    if name in MULTI_LISTS:
+        splitter = MULTI_LISTS[name]
+        rows = conn.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL").fetchall()
+        used = sum(1 for (cell,) in rows if value in splitter(cell))
+    else:
+        used = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (value,)).fetchone()[0]
     if used:
         raise ValueError(f"{value} is used by {used} {row_word}{'' if used == 1 else 's'} — "
                          f"change {'it' if used == 1 else 'them'} to another {label} first")

@@ -14,7 +14,7 @@ from openpyxl.utils import get_column_letter
 
 from . import coa, config, db, domain
 from .blend_math import SEDIMENT_LABELS
-from .constants import GAL_PER_BBL, LB_PER_MT, STAGE_LABELS, WATER_LB_PER_GAL
+from .constants import GAL_PER_BBL, LB_PER_MT, STAGE_LABELS, WATER_LB_PER_GAL, has_location
 from .platts_specs import _sediment_reading, component_sediment_specs
 from .quality_evidence import predicted as predicted_source
 
@@ -1504,7 +1504,7 @@ def build_delay_workbook_bytes(conn, today: date | None = None, month: str | Non
         chk = ds.bostco_checks.get(m["id"]) or {}
         ex = chk.get("execution") or bostco.movement_execution(ds, m, today=today)
         has_ts = any(m.get(k) for k in ("nominated_at", "tendered_at", "berthed_at", "commenced_at", "completed_at", "line_cleared_at"))
-        if not has_ts and ex.get("logged_delay_hours", 0) <= 0 and m.get("location") != "BOSTCO":
+        if not has_ts and ex.get("logged_delay_hours", 0) <= 0 and not has_location(m, "BOSTCO"):
             continue
         tanks_s = ", ".join(dict.fromkeys(l["tank_id"] for l in ds.legs.get(m["id"], [])))
         ws_m.append([

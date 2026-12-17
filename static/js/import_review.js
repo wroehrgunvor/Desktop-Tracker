@@ -1,7 +1,7 @@
 // One receipt for document, dock and line evidence; decisions are checked against the live source.
 import { get, post } from './api.js';
 import { state, refreshBoard } from './state.js';
-import { h, toast } from './util.js';
+import { h, toast, hasLocation } from './util.js';
 import { openModal } from './modals.js';
 
 const same = (a, b) => a.source === b.source && a.source_id === b.source_id;
@@ -61,7 +61,7 @@ export function showImportResult(title, result, note = '') {
         const sel = h('select', { 'aria-label': `Choose movement for ${r.source_label}` },
           h('option', { value: '' }, 'Choose movement…'),
           candidates.map((c) => h('option', { value: c.movement_id }, `${c.move_code} · ${c.reason}`)),
-          (state.board?.movements || []).filter((m) => m.location === 'BOSTCO' && !ids.has(m.id)).map((m) =>
+          (state.board?.movements || []).filter((m) => hasLocation(m, 'BOSTCO') && !ids.has(m.id)).map((m) =>
             h('option', { value: m.id }, `${m.move_code} · ${m.move_date} · ${m.transport || m.description || ''}`)));
         const link = () => {
           if (!sel.value) { sel.focus(); return; }

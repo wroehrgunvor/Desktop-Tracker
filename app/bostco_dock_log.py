@@ -30,7 +30,7 @@ from typing import Any
 
 from . import bostco_topology as topo
 from . import import_review as ir
-from .constants import BOSTCO_CORRIDOR_IDS, contract_bbl
+from .constants import BOSTCO_CORRIDOR_IDS, contract_bbl, has_location
 
 HSFO_TANKS = frozenset({"200-7", "100-14"})
 LSFO_TANKS = frozenset({"30-1", "30-2", "100-16", "200-3"})
@@ -807,10 +807,13 @@ def score_movement_candidates(
 ) -> list[dict[str, Any]]:
     """Score BOSTCO Scylla movements against a parsed Dock Scheduler entry."""
     moves = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM movements WHERE UPPER(location) = 'BOSTCO' ORDER BY move_date, id"
-        ).fetchall()
+        m for m in (
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM movements WHERE UPPER(location) LIKE '%BOSTCO%' ORDER BY move_date, id"
+            ).fetchall()
+        )
+        if has_location(m, "BOSTCO")
     ]
     if not moves:
         return []

@@ -28,6 +28,8 @@ from .constants import (
     PRE_GAUGE_STAGES,
     TANK_LEASE_SEED,
     default_nominal_shell,
+    has_location,
+    primary_location,
 )
 
 EXCESS_THROUGHPUT_RATE_USD = 0.24
@@ -415,7 +417,7 @@ def infer_corridor(
     explicit = (movement.get("corridor_id") or "").strip().upper()
     if explicit in CORRIDOR_BY_ID:
         return explicit, False
-    if (movement.get("location") or "").upper() != "BOSTCO":
+    if not has_location(movement, "BOSTCO"):
         return None, False
 
     mtype = (movement.get("movement_type") or "").upper()
@@ -658,7 +660,7 @@ def movement_execution(ds, movement: dict[str, Any], today: date | None = None) 
     mid = movement["id"]
     legs = ds.legs.get(mid, [])
     deals = ds.deals.get(mid, [])
-    is_bostco = (movement.get("location") or "").upper() == "BOSTCO"
+    is_bostco = has_location(movement, "BOSTCO")
     dock_entry = _dock_log_entry(ds, mid) if is_bostco else None
     log_dock, log_berth = topo.dock_and_berth(dock_entry.get("section_dock"), dock_entry.get("dock_code")) if dock_entry else (None, None)
     corridor_id, corridor_inferred = infer_corridor(movement, legs, deals, ds.tank_by_id, dock_hint=log_dock)
@@ -927,15 +929,14 @@ def evaluate_schedule(ds, proj, today: date) -> tuple[dict[int, list[dict]], dic
     # Pre-collect BOSTCO corridor windows in horizon
     bostco_active_ids = [
         mid for mid, m in ds.movements.items()
-        if (m.get("location") or "").upper() == "BOSTCO"
+        if has_location(m, "BOSTCO")
         and date.fromisoformat(m["move_date"]) >= horizon_cutoff
     ]
     _apply_stripper_queue(ds, exec_by_id, bostco_active_ids)
 
     for mid, m in ds.movements.items():
         ex = exec_by_id[mid]
-        loc = (m.get("location") or "").upper()
-        is_bostco = loc == "BOSTCO"
+        is_bostco = has_location(m, "BOSTCO")
         move_day = date.fromisoformat(m["move_date"])
         is_open = (m.get("stage") in PRE_GAUGE_STAGES
                    and move_day >= (horizon_cutoff if is_bostco else today)
@@ -1430,7 +1431,7 @@ def pre_arrival_gates(
     `fit_problem` is (title, detail) when a ship's entered dimensions do not fit the dock it is planned on.
     """
     mtype = (movement.get("movement_type") or "").upper()
-    if (movement.get("location") or "").upper() != "BOSTCO" or mtype not in ("BARGE", "VESSEL", "RAIL"):
+    if not has_location(movement, "BOSTCO") or mtype not in ("BARGE", "VESSEL", "RAIL"):
         return [], None
     if not ex.get("corridor_id") or ex.get("corridor_id") == "NO_LINE":
         return [], None
@@ -1571,7 +1572,7 @@ def strip_observations(ds) -> dict[str, dict[str, Any]]:
     """
     samples: dict[str, list[float]] = defaultdict(list)
     for mid, m in ds.movements.items():
-        if (m.get("location") or "").upper() != "BOSTCO":
+        if not has_location(m, "BOSTCO"):
             continue
         done, cleared = parse_dt(m.get("completed_at")), parse_dt(m.get("line_cleared_at"))
         if not done or not cleared or cleared < done:
@@ -1656,7 +1657,7 @@ def suggest_order_matches(order_row: dict[str, Any], ds, limit: int = 3) -> list
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for mid, m in ds.movements.items():
-        if (m.get("location") or "").upper() != "BOSTCO":
+        if not has_location(m, "BOSTCO"):
             continue
         if m.get("bostco_order_nbr") == order_nbr:
             scored.append((1000.0, {
@@ -2072,7 +2073,7 @@ def prepaid_throughput_summary(ds, month: str, today: date | None = None) -> dic
     move_counts: dict[str, int] = defaultdict(int)
 
     for mid, m in ds.movements.items():
-        if (m.get("location") or "").upper() != "BOSTCO":
+        if not has_location(m, "BOSTCO"):
             continue
         if (m.get("move_date") or "")[:7] != target_month:
             continue
@@ -2173,7 +2174,7 @@ def delay_ledger_and_analytics(conn, ds, today: date | None = None) -> dict[str,
         legs = ds.legs.get(mid, []) if mid else []
         ex = movement_execution(ds, m, today=today) if m else {}
 
-        loc = (r.get("location") or (m["location"] if m else "") or "BOSTCO").upper()
+        loc = primary_location(r.get("location") or (m["location"] if m else ""))
         move_code = m["move_code"] if m else None
         move_label = (
             r.get("move_label")
@@ -2294,7 +2295,7 @@ def seed_nov_2026_postmortems(conn, ds, updated_by: str | None = None) -> int:
         matched_mid = None
         key_token = item["move_label"].split("(")[0].strip().split()[0].upper()
         for mid, m in ds.movements.items():
-            if (m.get("location") or "").upper() != "BOSTCO":
+            if not has_location(m, "BOSTCO"):
                 continue
             if not (m.get("move_date") or "").startswith("2026-11"):
                 continue

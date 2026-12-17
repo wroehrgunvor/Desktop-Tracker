@@ -2,7 +2,7 @@
 // The schedule itself is drawn by sheet.js and edited in place through cells.js.
 import { post, del } from './api.js';
 import { state, on, refreshBoard, movementById } from './state.js';
-import { h, svg, setChildren, fmtNum, fmtDate, fmtDay, toast, debounce, options, stageName, addDays, parseISO, iso } from './util.js';
+import { h, svg, setChildren, fmtNum, fmtDate, fmtDay, toast, debounce, options, stageName, addDays, parseISO, iso, hasLocation } from './util.js';
 import { openDrawer, closeDrawer } from './drawer.js';
 import { openMonthEndDrawer } from './monthend.js';
 import { colorKey } from './colorkey.js';
@@ -286,7 +286,7 @@ function filtered() {
   const terms = f.q.toLowerCase().split(/\s+/).filter(Boolean);
   return (state.board?.movements || []).filter((m) => {
     if (f.stages.size && !f.stages.has(m.stage)) return false;
-    if (f.location && m.location !== f.location) return false;
+    if (f.location && !hasLocation(m, f.location)) return false;
     if (f.tank && !m.tank_legs.some((l) => l.tank_id === f.tank)) return false;
     if (!issueMatches(m, f.issue)) return false;
     // Search and issue filters look across all dates.

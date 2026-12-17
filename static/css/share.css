@@ -89,7 +89,7 @@ tr.changed-flash > td { animation: changed-flash 3s ease-out; }
 .list-chip button {
   border: 0; background: none; cursor: pointer; font-size: 11px; line-height: 1; padding: 2px 4px; border-radius: 3px; color: inherit;
 }
-.list-chip button:hover { background: #c2ccda; }
+.list-chip button:hover { background: rgba(0, 0, 0, .12); }
 
 /* ---- Settings: sharing (the tanks box uses the same frame) */
 .share-box { border: 1px solid var(--line); border-radius: 7px; padding: 12px 14px; margin-top: 14px; }

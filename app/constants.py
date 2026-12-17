@@ -245,6 +245,56 @@ def t4_list(text) -> list[str]:
     return out
 
 
+_NA_TOKEN = "\x00NA\x00"
+
+
+def _split_multi_list(text) -> list[str]:
+    """Split a multi-value enum field ("BOSTCO / HOFTI", "AMSPEC / NMK", or a list) in order, each once.
+    Preserves the built-in "N/A" inspector token intact when splitting on slashes."""
+    if isinstance(text, (list, tuple)):
+        raw_items = text
+    else:
+        s = str(text or "").strip().upper()
+        if not s:
+            return []
+        s = re.sub(r"\bN/A\b", _NA_TOKEN, s)
+        raw_items = re.split(r"[/,;\n]+", s)
+    out = []
+    for item in raw_items:
+        val = " ".join(str(item or "").replace(_NA_TOKEN, "N/A").upper().split())
+        if val and val not in out:
+            out.append(val)
+    return out
+
+
+def location_list(text) -> list[str]:
+    """Locations on a movement, in order, each once (stored as "BOSTCO / HOFTI")."""
+    return _split_multi_list(text)
+
+
+def inspector_list(text) -> list[str]:
+    """Inspection companies on a movement, in order, each once (stored as "AMSPEC / NMK")."""
+    return _split_multi_list(text)
+
+
+def has_location(movement_or_text, location: str) -> bool:
+    """True when `location` is among the movement's locations."""
+    raw = movement_or_text.get("location") if isinstance(movement_or_text, dict) else movement_or_text
+    return location.strip().upper() in location_list(raw)
+
+
+def has_inspector(movement_or_text, inspector: str) -> bool:
+    """True when `inspector` is among the movement's inspectors."""
+    raw = movement_or_text.get("inspector") if isinstance(movement_or_text, dict) else movement_or_text
+    return inspector.strip().upper() in inspector_list(raw)
+
+
+def primary_location(text, default: str = "BOSTCO") -> str:
+    """First location on a movement (used where a single terminal code is required)."""
+    items = location_list(text)
+    return items[0] if items else default
+
+
 TRADE_RE = re.compile(r"Z[PS]\d[\d.]*\d|(?<![\dA-Z.])3\d{7}(?!\d)")
 TERM_RE = re.compile(r"^(Z[PS]\d+)\.(\d+)$")
 # Spot deals are booked as an 8-digit deal number (the trader's "B* 33177410") and later show up

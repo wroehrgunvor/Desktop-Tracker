@@ -72,8 +72,22 @@
   --c-insp-sgs: #d9d2e9;          --c-insp-sgs-ink: #3b2a66;
   --c-insp-na: #92d050;           --c-insp-na-ink: #1c3804;
 
-  /* a movement type, location or inspector the desk added in Settings: one neutral slate, Scylla's own */
+  /* other Settings entries (movement type, incoterm): neutral slate */
   --c-added: #dde3ec;            --c-added-ink: #25303f;
+
+  /* auto-assigned palette for locations & inspectors added in Settings (distinct from built-in fills) */
+  --c-custom-0: #c9f0e8;         --c-custom-0-ink: #0d4c43;   /* teal mint */
+  --c-custom-1: #fce8b2;         --c-custom-1-ink: #5c3e00;   /* buttercup */
+  --c-custom-2: #d6ddfc;         --c-custom-2-ink: #223070;   /* periwinkle */
+  --c-custom-3: #e1f2bc;         --c-custom-3-ink: #314d08;   /* pistachio */
+  --c-custom-4: #c8effa;         --c-custom-4-ink: #0c495e;   /* aqua cyan */
+  --c-custom-5: #fdd8be;         --c-custom-5-ink: #6e2c0a;   /* apricot */
+  --c-custom-6: #e6d4fc;         --c-custom-6-ink: #4a227a;   /* orchid */
+  --c-custom-7: #efe2c6;         --c-custom-7-ink: #523d10;   /* warm sand */
+  --c-custom-8: #cdeed8;         --c-custom-8-ink: #124f31;   /* seafoam */
+  --c-custom-9: #fcd1e2;         --c-custom-9-ink: #6e183b;   /* berry rose */
+  --c-custom-10: #cfe1f7;        --c-custom-10-ink: #173a66;  /* steel blue */
+  --c-custom-11: #f0ecb2;        --c-custom-11-ink: #4c4605;  /* olive gold */
 
   /* linkage — sheet: the cell turns orange once the linkage number is in */
   --c-linked: #f9b25b;           --c-linked-ink: #4a2a00;
@@ -114,20 +128,46 @@ table.grid td.ty-TANK-TRANSFER, .ck-fill.ty-TANK-TRANSFER { background: var(--c-
 table.grid td.ty-BOOKOUT, .ck-fill.ty-BOOKOUT { background: var(--c-type-bookout) !important; color: var(--c-type-bookout-ink); }
 table.grid td.ty-added { background: var(--c-added) !important; color: var(--c-added-ink); }
 
-table.grid td.loc-BOSTCO, .ck-fill.loc-BOSTCO { background: var(--c-loc-bostco) !important; color: var(--c-loc-bostco-ink); }
-table.grid td.loc-HOFTI, .ck-fill.loc-HOFTI { background: var(--c-loc-hofti) !important; color: var(--c-loc-hofti-ink); }
-table.grid td.loc-MT-AIRY, .ck-fill.loc-MT-AIRY { background: var(--c-loc-mtairy) !important; color: var(--c-loc-mtairy-ink); }
-table.grid td.loc-ROCKY-POINT, .ck-fill.loc-ROCKY-POINT { background: var(--c-loc-rocky) !important; color: var(--c-loc-rocky-ink); }
-table.grid td.loc-FREEPORT, .ck-fill.loc-FREEPORT { background: var(--c-loc-freeport) !important; color: var(--c-loc-freeport-ink); }
-table.grid td.loc-BOOKOUT, .ck-fill.loc-BOOKOUT { background: var(--c-loc-bookout) !important; color: var(--c-loc-bookout-ink); }
+table.grid td.loc-BOSTCO, .ck-fill.loc-BOSTCO, .fill-item.loc-BOSTCO, .cm-chip.loc-BOSTCO { background: var(--c-loc-bostco) !important; color: var(--c-loc-bostco-ink); }
+table.grid td.loc-HOFTI, .ck-fill.loc-HOFTI, .fill-item.loc-HOFTI, .cm-chip.loc-HOFTI { background: var(--c-loc-hofti) !important; color: var(--c-loc-hofti-ink); }
+table.grid td.loc-MT-AIRY, .ck-fill.loc-MT-AIRY, .fill-item.loc-MT-AIRY, .cm-chip.loc-MT-AIRY { background: var(--c-loc-mtairy) !important; color: var(--c-loc-mtairy-ink); }
+table.grid td.loc-ROCKY-POINT, .ck-fill.loc-ROCKY-POINT, .fill-item.loc-ROCKY-POINT, .cm-chip.loc-ROCKY-POINT { background: var(--c-loc-rocky) !important; color: var(--c-loc-rocky-ink); }
+table.grid td.loc-FREEPORT, .ck-fill.loc-FREEPORT, .fill-item.loc-FREEPORT, .cm-chip.loc-FREEPORT { background: var(--c-loc-freeport) !important; color: var(--c-loc-freeport-ink); }
+table.grid td.loc-BOOKOUT, .ck-fill.loc-BOOKOUT, .fill-item.loc-BOOKOUT, .cm-chip.loc-BOOKOUT { background: var(--c-loc-bookout) !important; color: var(--c-loc-bookout-ink); }
 
-table.grid td.insp-AMSPEC, .ck-fill.insp-AMSPEC { background: var(--c-insp-amspec) !important; color: var(--c-insp-amspec-ink); }
-table.grid td.insp-NMK, .ck-fill.insp-NMK { background: var(--c-insp-nmk) !important; color: var(--c-insp-nmk-ink); }
-table.grid td.insp-CAMIN, .ck-fill.insp-CAMIN { background: var(--c-insp-camin) !important; color: var(--c-insp-camin-ink); }
-table.grid td.insp-INTERTEK, .ck-fill.insp-INTERTEK { background: var(--c-insp-intertek) !important; color: var(--c-insp-intertek-ink); }
-table.grid td.insp-INSPECTORATE, .ck-fill.insp-INSPECTORATE { background: var(--c-insp-inspectorate) !important; color: var(--c-insp-inspectorate-ink); }
-table.grid td.insp-SGS, .ck-fill.insp-SGS { background: var(--c-insp-sgs) !important; color: var(--c-insp-sgs-ink); }
-table.grid td.insp-N-A, .ck-fill.insp-N-A { background: var(--c-insp-na) !important; color: var(--c-insp-na-ink); }
+table.grid td.insp-AMSPEC, .ck-fill.insp-AMSPEC, .fill-item.insp-AMSPEC, .cm-chip.insp-AMSPEC { background: var(--c-insp-amspec) !important; color: var(--c-insp-amspec-ink); }
+table.grid td.insp-NMK, .ck-fill.insp-NMK, .fill-item.insp-NMK, .cm-chip.insp-NMK { background: var(--c-insp-nmk) !important; color: var(--c-insp-nmk-ink); }
+table.grid td.insp-CAMIN, .ck-fill.insp-CAMIN, .fill-item.insp-CAMIN, .cm-chip.insp-CAMIN { background: var(--c-insp-camin) !important; color: var(--c-insp-camin-ink); }
+table.grid td.insp-INTERTEK, .ck-fill.insp-INTERTEK, .fill-item.insp-INTERTEK, .cm-chip.insp-INTERTEK { background: var(--c-insp-intertek) !important; color: var(--c-insp-intertek-ink); }
+table.grid td.insp-INSPECTORATE, .ck-fill.insp-INSPECTORATE, .fill-item.insp-INSPECTORATE, .cm-chip.insp-INSPECTORATE { background: var(--c-insp-inspectorate) !important; color: var(--c-insp-inspectorate-ink); }
+table.grid td.insp-SGS, .ck-fill.insp-SGS, .fill-item.insp-SGS, .cm-chip.insp-SGS { background: var(--c-insp-sgs) !important; color: var(--c-insp-sgs-ink); }
+table.grid td.insp-N-A, .ck-fill.insp-N-A, .fill-item.insp-N-A, .cm-chip.insp-N-A { background: var(--c-insp-na) !important; color: var(--c-insp-na-ink); }
+
+/* Auto-assigned colours for custom locations & inspectors added in Settings */
+table.grid td.loc-custom-0, .ck-fill.loc-custom-0, .fill-item.loc-custom-0, .cm-chip.loc-custom-0, .tag.loc-custom-0, .list-chip.loc-custom-0,
+table.grid td.insp-custom-0, .ck-fill.insp-custom-0, .fill-item.insp-custom-0, .cm-chip.insp-custom-0, .list-chip.insp-custom-0 { background: var(--c-custom-0) !important; color: var(--c-custom-0-ink) !important; border-color: rgba(13, 76, 67, .22) !important; }
+table.grid td.loc-custom-1, .ck-fill.loc-custom-1, .fill-item.loc-custom-1, .cm-chip.loc-custom-1, .tag.loc-custom-1, .list-chip.loc-custom-1,
+table.grid td.insp-custom-10, .ck-fill.insp-custom-10, .fill-item.insp-custom-10, .cm-chip.insp-custom-10, .list-chip.insp-custom-10 { background: var(--c-custom-1) !important; color: var(--c-custom-1-ink) !important; border-color: rgba(92, 62, 0, .22) !important; }
+table.grid td.loc-custom-2, .ck-fill.loc-custom-2, .fill-item.loc-custom-2, .cm-chip.loc-custom-2, .tag.loc-custom-2, .list-chip.loc-custom-2,
+table.grid td.insp-custom-4, .ck-fill.insp-custom-4, .fill-item.insp-custom-4, .cm-chip.insp-custom-4, .list-chip.insp-custom-4 { background: var(--c-custom-2) !important; color: var(--c-custom-2-ink) !important; border-color: rgba(34, 48, 112, .22) !important; }
+table.grid td.loc-custom-3, .ck-fill.loc-custom-3, .fill-item.loc-custom-3, .cm-chip.loc-custom-3, .tag.loc-custom-3, .list-chip.loc-custom-3,
+table.grid td.insp-custom-9, .ck-fill.insp-custom-9, .fill-item.insp-custom-9, .cm-chip.insp-custom-9, .list-chip.insp-custom-9 { background: var(--c-custom-3) !important; color: var(--c-custom-3-ink) !important; border-color: rgba(49, 77, 8, .22) !important; }
+table.grid td.loc-custom-4, .ck-fill.loc-custom-4, .fill-item.loc-custom-4, .cm-chip.loc-custom-4, .tag.loc-custom-4, .list-chip.loc-custom-4,
+table.grid td.insp-custom-2, .ck-fill.insp-custom-2, .fill-item.insp-custom-2, .cm-chip.insp-custom-2, .list-chip.insp-custom-2 { background: var(--c-custom-4) !important; color: var(--c-custom-4-ink) !important; border-color: rgba(12, 73, 94, .22) !important; }
+table.grid td.loc-custom-5, .ck-fill.loc-custom-5, .fill-item.loc-custom-5, .cm-chip.loc-custom-5, .tag.loc-custom-5, .list-chip.loc-custom-5,
+table.grid td.insp-custom-3, .ck-fill.insp-custom-3, .fill-item.insp-custom-3, .cm-chip.insp-custom-3, .list-chip.insp-custom-3 { background: var(--c-custom-5) !important; color: var(--c-custom-5-ink) !important; border-color: rgba(110, 44, 10, .22) !important; }
+table.grid td.loc-custom-6, .ck-fill.loc-custom-6, .fill-item.loc-custom-6, .cm-chip.loc-custom-6, .tag.loc-custom-6, .list-chip.loc-custom-6,
+table.grid td.insp-custom-7, .ck-fill.insp-custom-7, .fill-item.insp-custom-7, .cm-chip.insp-custom-7, .list-chip.insp-custom-7 { background: var(--c-custom-6) !important; color: var(--c-custom-6-ink) !important; border-color: rgba(74, 34, 122, .22) !important; }
+table.grid td.loc-custom-7, .ck-fill.loc-custom-7, .fill-item.loc-custom-7, .cm-chip.loc-custom-7, .tag.loc-custom-7, .list-chip.loc-custom-7,
+table.grid td.insp-custom-6, .ck-fill.insp-custom-6, .fill-item.insp-custom-6, .cm-chip.insp-custom-6, .list-chip.insp-custom-6 { background: var(--c-custom-7) !important; color: var(--c-custom-7-ink) !important; border-color: rgba(82, 61, 16, .22) !important; }
+table.grid td.loc-custom-8, .ck-fill.loc-custom-8, .fill-item.loc-custom-8, .cm-chip.loc-custom-8, .tag.loc-custom-8, .list-chip.loc-custom-8,
+table.grid td.insp-custom-5, .ck-fill.insp-custom-5, .fill-item.insp-custom-5, .cm-chip.insp-custom-5, .list-chip.insp-custom-5 { background: var(--c-custom-8) !important; color: var(--c-custom-8-ink) !important; border-color: rgba(18, 79, 49, .22) !important; }
+table.grid td.loc-custom-9, .ck-fill.loc-custom-9, .fill-item.loc-custom-9, .cm-chip.loc-custom-9, .tag.loc-custom-9, .list-chip.loc-custom-9,
+table.grid td.insp-custom-1, .ck-fill.insp-custom-1, .fill-item.insp-custom-1, .cm-chip.insp-custom-1, .list-chip.insp-custom-1 { background: var(--c-custom-9) !important; color: var(--c-custom-9-ink) !important; border-color: rgba(110, 24, 59, .22) !important; }
+table.grid td.loc-custom-10, .ck-fill.loc-custom-10, .fill-item.loc-custom-10, .cm-chip.loc-custom-10, .tag.loc-custom-10, .list-chip.loc-custom-10,
+table.grid td.insp-custom-8, .ck-fill.insp-custom-8, .fill-item.insp-custom-8, .cm-chip.insp-custom-8, .list-chip.insp-custom-8 { background: var(--c-custom-10) !important; color: var(--c-custom-10-ink) !important; border-color: rgba(23, 58, 102, .22) !important; }
+table.grid td.loc-custom-11, .ck-fill.loc-custom-11, .fill-item.loc-custom-11, .cm-chip.loc-custom-11, .tag.loc-custom-11, .list-chip.loc-custom-11,
+table.grid td.insp-custom-11, .ck-fill.insp-custom-11, .fill-item.insp-custom-11, .cm-chip.insp-custom-11, .list-chip.insp-custom-11 { background: var(--c-custom-11) !important; color: var(--c-custom-11-ink) !important; border-color: rgba(76, 70, 5, .22) !important; }
 
 table.grid td.lk-done { background: var(--c-linked) !important; color: var(--c-linked-ink); font-weight: 600; }
 .ck-sw.linked { background: var(--c-linked); border-color: #d98f2f; }

@@ -3,6 +3,7 @@
 import { post, put, del } from './api.js';
 import { state, refreshBoard, movementById } from './state.js';
 import { h, toast, parseNumber, fmtSigned, fmtDate, options, stageName } from './util.js';
+import { slug } from './colorkey.js';
 import { confirmDialog } from './modals.js';
 import { isConflict, resolveConflict, withWas } from './share.js';
 
@@ -157,7 +158,7 @@ function offerNextStage(detail) {
 }
 
 async function saveField(m, col, raw) {
-  const value = col.list ? col.list(raw).join(' / ') : raw.trim();
+  const value = col.list ? col.list(raw).join(' / ') : String(raw || '').trim();
   const old = m[col.key] ?? '';
   if (value === old || (!value && !col.blank && col.kind !== 'text')) return;
   const detail = await guardedPut(`/movements/${m.id}`, { [col.key]: value }, m);
@@ -233,12 +234,143 @@ async function clearCell() {
 
 // ---------------------------------------------------------------- the editor
 
+/** Open an inline multi-select popover for Location or Inspector (one or more values, kept in chosen order). */
+function openMultiEditor(m, col, cell, typed) {
+  let selected = col.list(m[col.key]);
+  const opts = col.options();
+  const mine = { closed: false, busy: false };
+  editor = mine;
+
+  const preview = h('span', { class: 'cm-preview' });
+  const doneBtn = h('button', { type: 'button', class: 'btn xs primary', onclick: () => finish(true) }, 'Done');
+  const clearBtn = col.blank
+    ? h('button', { type: 'button', class: 'btn xs', onclick: () => { selected = []; finish(true); } }, 'Clear')
+    : null;
+
+  const syncUi = () => {
+    preview.textContent = selected.length ? selected.join(' / ') : (col.blank ? 'None' : 'Pick at least one');
+    preview.classList.toggle('empty', !selected.length);
+    doneBtn.disabled = !col.blank && !selected.length;
+  };
+
+  const boxes = [];
+  const list = h('div', { class: 'cm-list' }, opts.map((opt) => {
+    const cb = h('input', {
+      type: 'checkbox',
+      value: opt,
+      checked: selected.includes(opt),
+      onchange: () => {
+        if (cb.checked) {
+          if (!selected.includes(opt)) selected.push(opt);
+        } else {
+          selected = selected.filter((x) => x !== opt);
+        }
+        syncUi();
+      },
+    });
+    boxes.push(cb);
+    return h('label', { class: 'cm-opt' },
+      cb,
+      h('span', { class: `cm-chip ${col.classFor ? col.classFor(opt) : `${col.prefix}-${slug(opt)}`}` }, opt));
+  }));
+
+  const el = h('div', { class: 'cell-editor cell-multi-editor', role: 'dialog', 'aria-label': `Select ${col.label}` },
+    h('div', { class: 'cm-head' },
+      h('span', { class: 'cm-title' }, col.label),
+      h('span', { class: 'cm-hint' }, 'Check one or more')),
+    list,
+    h('div', { class: 'cm-foot' },
+      preview,
+      h('div', { class: 'cm-actions' }, clearBtn, doneBtn)));
+
+  syncUi();
+  cell.classList.add('cell-editing');
+  document.body.append(el);
+
+  const rect = cell.getBoundingClientRect();
+  const pop = el.getBoundingClientRect();
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - pop.width - 8));
+  const top = rect.bottom + pop.height + 10 <= window.innerHeight
+    ? rect.bottom + 2
+    : Math.max(8, rect.top - pop.height - 2);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+
+  const onDocDown = (e) => {
+    if (!el.contains(e.target)) finish(true, 0, 0, { fromBlur: true });
+  };
+  const close = () => {
+    if (mine.closed) return;
+    mine.closed = true;
+    document.removeEventListener('mousedown', onDocDown, true);
+    el.remove();
+    cell.classList.remove('cell-editing');
+    if (editor === mine) editor = null;
+    ctx.afterEdit();
+  };
+  const finish = async (save, dRow = 0, dCol = 0, { fromBlur = false } = {}) => {
+    if (mine.closed || mine.busy) return;
+    if (save) {
+      if (!col.blank && !selected.length) {
+        if (fromBlur) { close(); return; }
+        toast(`Pick at least one ${col.label.toLowerCase()}`, { kind: 'warn' });
+        return;
+      }
+      mine.busy = true;
+      try {
+        await saveField(m, col, selected);
+      } catch (err) {
+        toast(err.message, { kind: 'error' });
+        mine.busy = false;
+        if (!fromBlur && el.isConnected) return;
+        close();
+        return;
+      }
+      mine.busy = false;
+    }
+    close();
+    if (dRow || dCol) move(dRow, dCol);
+  };
+
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      finish(false);
+    } else if (e.key === 'Tab') {
+      e.preventDefault(); e.stopPropagation();
+      finish(col.blank || selected.length > 0, 0, e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault(); e.stopPropagation();
+      finish(true, e.shiftKey ? -1 : 1, 0);
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); e.stopPropagation();
+      const idx = boxes.indexOf(document.activeElement);
+      const next = idx < 0 ? 0 : (idx + (e.key === 'ArrowDown' ? 1 : -1) + boxes.length) % boxes.length;
+      boxes[next]?.focus();
+    } else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault(); e.stopPropagation();
+      const ch = e.key.toUpperCase();
+      const idx = boxes.indexOf(document.activeElement);
+      const rotated = [...boxes.slice(idx + 1), ...boxes.slice(0, idx + 1)];
+      const match = rotated.find((b) => b.value.startsWith(ch)) || rotated.find((b) => b.value.includes(ch));
+      match?.focus();
+    }
+  });
+
+  setTimeout(() => { if (!mine.closed) document.addEventListener('mousedown', onDocDown, true); }, 0);
+  const initial = (typed && boxes.find((b) => b.value.startsWith(String(typed).toUpperCase())))
+    || boxes.find((b) => b.checked)
+    || boxes[0];
+  initial?.focus();
+}
+
 /** Open the editor in the cell under the cursor. `typed` is the key that started it (it replaces the content). */
 export function edit(typed) {
   const at = current();
   if (editor || !at) return;
   const { m, col, cell } = at;
   if (col.kind === 'open') { ctx.open(m.id); return; }
+  if (col.kind === 'multiselect') { openMultiEditor(m, col, cell, typed); return; }
   let el;
   if (col.kind === 'select') {
     el = h('select', {}, options(col.options(), m[col.key], { blank: !!col.blank }));
@@ -346,6 +478,7 @@ export function gridKey(e) {
     return true; // other letters mean nothing in a volume cell
   }
   if (kind === 'text') { edit(k); return true; }
+  if (kind === 'multiselect') { edit(k); return true; }
   if (kind === 'select' || kind === 'date') { edit(); return true; }
   return false;
 }

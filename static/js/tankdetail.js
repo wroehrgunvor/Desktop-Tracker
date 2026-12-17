@@ -2,8 +2,8 @@
 // and everything that has gone through it — movements, gauges and COA samples on one timeline.
 import { get } from './api.js';
 import { state } from './state.js';
-import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, iso, parseISO, toast, niceTicks, shortT4, sentenceCase, stageName } from './util.js';
-import { slug, typeClass } from './colorkey.js';
+import { h, svg, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, dow, addDays, iso, parseISO, toast, niceTicks, shortT4, sentenceCase, stageName, hasLocation, locationList, inspectorList } from './util.js';
+import { typeClass, locClass, inspClass } from './colorkey.js';
 import { openDoc, copyDoc } from './drawer.js';
 import { coaDialog, ago, freshness, SPEC_PRIORITY, parseTempSpec, isTempSpecLabel } from './coas.js';
 
@@ -278,7 +278,7 @@ function volumeCard(t) {
         let monthIn = 0;
         let xferIn = 0;
         for (const m of state.board.movements || []) {
-          if (m.location !== 'BOSTCO' || (m.move_date || '').slice(0, 7) !== curMonth) continue;
+          if (!hasLocation(m, 'BOSTCO') || (m.move_date || '').slice(0, 7) !== curMonth) continue;
           const isXfer = m.movement_type === 'TANK TRANSFER'
             || (m.tank_legs.some((l) => l.effective_bbl > 0) && m.tank_legs.some((l) => l.effective_bbl < 0));
           for (const l of m.tank_legs) {
@@ -572,7 +572,12 @@ function historyPanel(t, latest) {
         m.is_potential ? h('span', { class: 'tag' }, 'potential') : null,
         afterCoa ? h('span', { class: 'tag after-coa', title: `Came in after the latest certificate's sample (${fmtDate(latest.sample_date, true)})` }, 'after COA') : null),
       h('td', { class: `transport ${typeClass(m.movement_type)}`, title: sentenceCase(m.movement_type) }, m.transport || h('span', { class: 'type-word' }, sentenceCase(m.movement_type))),
-      h('td', { class: `fill loc-${slug(m.location)}` }, m.location),
+      (() => {
+        const locs = locationList(m.location);
+        if (locs.length <= 1) return h('td', { class: `fill ${locClass(locs[0] || m.location)}` }, locs[0] || m.location);
+        return h('td', { class: 'fill-stack', title: locs.join('\n') },
+          h('div', { class: 'c' }, locs.map((loc) => h('div', { class: `t fill-item ${locClass(loc)}` }, loc))));
+      })(),
       h('td', {
         class: `num tank ${r.planned ? 'planned' : 'actual'}`,
         title: r.planned ? 'Planned — not yet actualised' : 'Actual',
@@ -580,7 +585,13 @@ function historyPanel(t, latest) {
       balCell,
       h('td', {}, h('span', { class: `pill stage stage-${m.stage}` }, stageName(m.stage))),
       h('td', { class: `mono ${m.linkage ? 'lk-done' : ''}` }, stack(m.linkage)),
-      h('td', { class: m.inspector ? `fill insp-${slug(m.inspector)}` : '' }, m.inspector || '')));
+      (() => {
+        const insps = inspectorList(m.inspector);
+        if (!insps.length) return h('td', {}, '');
+        if (insps.length === 1) return h('td', { class: `fill ${inspClass(insps[0])}` }, insps[0]);
+        return h('td', { class: 'fill-stack', title: insps.join('\n') },
+          h('div', { class: 'c' }, insps.map((ins) => h('div', { class: `t fill-item ${inspClass(ins)}` }, ins))));
+      })()));
   }
   if (!marked) mark();
   const moves = rows.filter((r) => r.kind === 'move').length;

@@ -4,7 +4,7 @@
 //      filterable by counterparty (e.g. Marathon turnaround), grade, side, type & dates, with 1-click .xlsx export.
 import { get, post, put, del, upload, download } from './api.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, fmtNum, fmtDate, options, toast, parseNumber } from './util.js';
+import { h, fmtNum, fmtDate, options, toast, parseNumber, inspectorList } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { openDoc, copyDoc, wireDrop } from './drawer.js';
 import { apiFromSg, sgFromApi } from './convert.js';
@@ -1285,7 +1285,8 @@ export async function unitCoaDialog({
       ? String(editingUnit.volume_bbl)
       : (readInfo?.volume_bbl != null ? String(readInfo.volume_bbl) : '');
     const initSample = editingUnit?.sample_date || readInfo?.sample_date || movement?.move_date || '';
-    const initLab = editingUnit?.lab || readInfo?.lab || (movement?.inspector && movement.inspector !== 'N/A' ? movement.inspector : '') || '';
+    const firstInsp = inspectorList(movement?.inspector).find((x) => x !== 'N/A') || '';
+    const initLab = editingUnit?.lab || readInfo?.lab || firstInsp || '';
     const initNotes = editingUnit?.notes || '';
 
     const relinkNoteEl = h('div', { class: 'coa-relink-note hidden' });

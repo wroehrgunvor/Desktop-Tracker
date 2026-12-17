@@ -6,7 +6,7 @@ Models and jointly optimizes:
   - `z[i][j]`: optional direct bypass from incoming supply `i` onto outgoing parcel `j`
 on a single unified ledger with full physics parity against `app.blending.predict_blend`.
 
-Supports 1..N incoming supplies, 1..M intermediate tank pools (e.g. Low-S, Intermediate-S,
+Supports incoming supplies and/or intermediate tank pools (e.g. Low-S, Intermediate-S,
 High-S shore tanks), and 1..K outgoing parcels (e.g. 0.50% VLSFO, 1.00% No. 6 / ECA FO,
 1.60% LatAm FO, 3.50% HSFO, or custom contract specs).
 
@@ -150,7 +150,7 @@ def normalize_staged_plan(raw: dict) -> dict:
             "avail_bbl": avail,
             "min_use_bbl": min_use,
             "cost_per_bbl": _fopt(f.get("cost_per_bbl")),
-            "allow_bypass": bool(f.get("allow_bypass", False)),
+            "allow_bypass": bool(f.get("allow_bypass", True)),
             "allowed_tank_ids": allowed_clean,
             "solvency_role": blending.clean_solvency_role(f.get("solvency_role")),
             "specs": copy.deepcopy(blending._parse_specs_list(f.get("specs") or f.get("specs_snapshot") or [])),
@@ -312,7 +312,7 @@ def evaluate_staged_plan(raw_plan: dict) -> dict:
         byp_tot = sum(byp_vec)
         used = routed_pools + byp_tot
         if byp_tot > 1e-6 and not f["allow_bypass"]:
-            ledger_issues.append(f"{f['label']}: direct bypass ({byp_tot:,.1f} bbl) is not enabled for this supply.")
+            ledger_issues.append(f"{f['label']}: shore loop (direct bypass of {byp_tot:,.1f} bbl) is disabled.")
         for l, p in enumerate(pools):
             if receipts[i][l] > 1e-6 and not _feed_allowed_in_pool(f, p):
                 ledger_issues.append(f"{f['label']}: routing to {p['label']} is not permitted.")
@@ -538,7 +538,7 @@ def evaluate_staged_plan(raw_plan: dict) -> dict:
                     "source_blend_id": f.get("source_blend_id"),
                     "source_forecast_id": f.get("source_forecast_id"),
                     "source_evidence": f.get("source_evidence"),
-                    "label": f"{f['label']} (Direct Bypass)",
+                    "label": f"{f['label']} (Shore loop)",
                     "volume_bbl": z_ij,
                     "input_qty": z_ij,
                     "input_unit": "BBL",
@@ -602,7 +602,7 @@ def evaluate_staged_plan(raw_plan: dict) -> dict:
         econ = pred_j["economics"] if (pred_j and pred_j.get("economics")) else {}
         p_cost = econ.get("avg_cost_per_bbl")
         p_margin_bbl = econ.get("margin_per_bbl")
-        p_tot_margin = econ.get("total_margin")
+        p_tot_margin = econ.get("margin_total_usd")
         vol_wt = p_net if p_net > 1e-6 else p_gross
         if p_cost is not None and vol_wt > 1e-6:
             priced_cost_num += float(p_cost) * vol_wt
@@ -1737,9 +1737,9 @@ def _direct_benchmark(
         if econ.get("avg_cost_per_bbl") is not None and wt > 1e-6:
             cost_num += float(econ["avg_cost_per_bbl"]) * wt
             cost_den += wt
-        if econ.get("total_margin") is not None:
+        if econ.get("margin_total_usd") is not None:
             any_margin = True
-            margin_sum += float(econ["total_margin"])
+            margin_sum += float(econ["margin_total_usd"])
             if wt > 1e-6:
                 margin_den += wt
         direct_parcels.append({
@@ -1750,7 +1750,7 @@ def _direct_benchmark(
             "headline": pred_j["headline"] if pred_j else {},
             "avg_cost_per_bbl": econ.get("avg_cost_per_bbl"),
             "margin_per_bbl": econ.get("margin_per_bbl"),
-            "total_margin": econ.get("total_margin"),
+            "total_margin": econ.get("margin_total_usd"),
         })
 
     return {
@@ -1817,6 +1817,39 @@ def _tier_specialized_receipt_seeds(plan: dict, elem_props: list[dict]) -> list[
     return seeds
 
 
+def _sheet_flows(plan: dict, flows: dict) -> dict:
+    """Quantize solver routes before checking them, preserving shared source totals."""
+    def rounded_row(row, limit, tolerance=1e-6):
+        # Round cumulative volume so a split cannot gain a hundredth on every
+        # leg. Only clip rounding excess, never hide an infeasible allocation.
+        total = 0.0
+        previous = 0
+        cap = math.floor(limit * 100 + 1e-6)
+        result = []
+        for value in row:
+            total += value
+            cents = round(total * 100)
+            if total <= limit + tolerance:
+                cents = min(cents, cap)
+            result.append((cents - previous) / 100)
+            previous = cents
+        return result
+
+    receipts, bypass, draws = [], [], []
+    n_p = len(plan["pools"])
+    for i, feed in enumerate(plan["feeds"]):
+        row = rounded_row(flows["receipts"][i] + flows["bypass"][i], feed["avail_bbl"])
+        receipts.append(row[:n_p])
+        bypass.append(row[n_p:])
+    for l, pool in enumerate(plan["pools"]):
+        available = pool["opening_bbl"] + sum(r[l] for r in receipts) - pool["drain_floor_bbl"]
+        if pool["max_draw_bbl"] is not None:
+            available = min(available, pool["max_draw_bbl"])
+        # Individually rounded receipts can reduce drawable volume slightly.
+        draws.append(rounded_row(flows["draws"][l], max(0.0, available), 0.01 * len(receipts) + 1e-6))
+    return {"receipts": receipts, "bypass": bypass, "draws": draws}
+
+
 def optimize_staged_plan(
     raw_plan: dict,
     *,
@@ -1829,10 +1862,10 @@ def optimize_staged_plan(
     feeds = plan["feeds"]
     pools = plan["pools"]
     parcels = plan["parcels"]
-    if not feeds:
-        raise ValueError("Add at least one incoming supply stream before optimizing.")
-    if not pools:
-        raise ValueError("Add at least one intermediate tank pool before optimizing.")
+    if not feeds and not pools:
+        raise ValueError("Select incoming parcels or tanks with opening stock.")
+    if not pools and not any(f["allow_bypass"] and f["avail_bbl"] > 0 for f in feeds):
+        raise ValueError("Select a tank or enable shore looping on an available incoming parcel.")
     if not parcels:
         raise ValueError("Add at least one outgoing parcel before optimizing.")
 
@@ -1856,6 +1889,10 @@ def optimize_staged_plan(
         blending._extract_stream_props(p["opening_specs"], cfg["censored_mode"], walther_slope=cfg["walther_slope"])
         for p in pools
     ]
+    # Unlike viscosity, sulfur lives in the normalized COA. Both the giveaway
+    # objective and sulfur-tier routing seeds use this resolved reading.
+    for props in elem_props:
+        props["sulfur"] = blending._reading_num(props["norm"], "sulfur", cfg["censored_mode"])
     elem_costs = [float(f["cost_per_bbl"] or 0.0) for f in feeds] + [
         float(p["opening_cost_per_bbl"] or 0.0) for p in pools
     ]
@@ -1881,6 +1918,24 @@ def optimize_staged_plan(
 
     desk_eval = evaluate_staged_plan(plan)
     desk_flows = copy.deepcopy(plan["flows"])
+
+    # With no mixing stage the problem is linear. Keep routing permissions,
+    # minimum use and shared limits (the hypothetical benchmark omits some).
+    if not pools or not feeds:
+        if not pools:
+            routes = _solve_alpha_fixed_lp(
+                plan, [], spec_rows_by_parcel, c_by_parcel, obj, vol_bounds, desk_flows
+            )
+        else:
+            routes = _solve_draws_given_receipts_lp(
+                plan, [], spec_rows_by_parcel, c_by_parcel, obj, vol_bounds
+            )
+        if obj == "min_change" and desk_eval["feasible"]:
+            routes = desk_flows
+        best = evaluate_staged_plan({**plan, "flows": _sheet_flows(plan, routes or desk_flows)})
+        label = "Feasible route" if best["feasible"] else "No feasible route found"
+        direct = _direct_benchmark(plan, elem_props, elem_costs, spec_rows_by_parcel, c_by_parcel, vol_bounds)
+        return _optimization_result(obj, desk_eval, best, direct, label, None, None)
 
     # 1. Solve Disaggregated PQ/RLT LP Relaxation for valid optimality bound AND warm-start seeds
     relax_val, relax_hint = _solve_pooling_relaxation_bound(
@@ -1943,7 +1998,8 @@ def optimize_staged_plan(
         pool_s_order = sorted(
             range(n_p),
             key=lambda l: (
-                float(elem_props[n_f + l].get("sulfur") or 1.0) if pools[l]["opening_bbl"] > 1e-6 else float(l),
+                elem_props[n_f + l]["sulfur"] if pools[l]["opening_bbl"] > 1e-6
+                and elem_props[n_f + l]["sulfur"] is not None else float(l),
                 l,
             ),
         )
@@ -1984,11 +2040,11 @@ def optimize_staged_plan(
         nonlocal best_eval, best_score
         if not cand_flows:
             return None
-        ev = evaluate_staged_plan({**plan, "flows": cand_flows})
+        ev = evaluate_staged_plan({**plan, "flows": _sheet_flows(plan, cand_flows)})
         sc = _score_evaluated(ev, obj, desk_flows)
         if avoid_high_compat_risk and ev["high_compat_pools"]:
             sc = (sc[0] + len(ev["high_compat_pools"]), sc[1])
-        if sc < best_score:
+        if best_eval is None or sc < best_score:
             best_score = sc
             best_eval = ev
         return ev
@@ -2019,6 +2075,9 @@ def optimize_staged_plan(
 
     # 3A. Run receipt-first multi-start seeds (Relaxation receipts + Sulfur/Visc tank-tier seeds + Desk receipts)
     receipt_seeds: list[list[list[float]]] = [desk_flows["receipts"]]
+    if any(f["allow_bypass"] for f in feeds) and any(map(any, desk_flows["receipts"])):
+        # A fully committed desk ledger must not hide a better shore-loop route.
+        receipt_seeds.append([[0.0] * n_p for _ in feeds])
     if relax_hint and relax_hint.get("receipts"):
         receipt_seeds.append(relax_hint["receipts"])
     receipt_seeds.extend(_tier_specialized_receipt_seeds(plan, elem_props))
@@ -2028,6 +2087,7 @@ def optimize_staged_plan(
             plan, rec_seed, spec_rows_by_parcel, c_by_parcel, obj, vol_bounds
         )
         if init_b:
+            consider(init_b)
             alternate_refine(init_b)
 
     # 3B. Run alpha-first multi-start seeds
@@ -2072,7 +2132,7 @@ def optimize_staged_plan(
     gap_pct = None
     if best_eval and best_eval["feasible"]:
         opt_val = _score_evaluated(best_eval, obj, desk_flows)[1]
-        if relax_val is not None and math.isfinite(relax_val) and math.isfinite(opt_val):
+        if obj in ("max_volume", "max_margin", "min_cost") and relax_val is not None and math.isfinite(relax_val) and math.isfinite(opt_val):
             denom = max(1.0, abs(relax_val), abs(opt_val))
             raw_gap = max(0.0, opt_val - relax_val)
             gap_pct = round(100.0 * raw_gap / denom, 2)
@@ -2086,7 +2146,10 @@ def optimize_staged_plan(
         cert_label = "Closest infeasible staged plan (review ledger or parcel spec blockers)"
 
     direct = _direct_benchmark(plan, elem_props, elem_costs, spec_rows_by_parcel, c_by_parcel, vol_bounds)
+    return _optimization_result(obj, desk_eval, best_eval, direct, cert_label, gap_pct, relax_val)
 
+
+def _optimization_result(obj, desk_eval, best_eval, direct, cert_label, gap_pct, relax_val):
     deltas = None
     if best_eval and desk_eval:
         bs = best_eval["summary"]

@@ -1,6 +1,7 @@
 import { get, post, put } from './api.js';
 import { state, refreshBoard, emit, loadMeta } from './state.js';
 import { h, setChildren, options, toast, fmtDateTime, fmtNum, parseNumber } from './util.js';
+import { locClass, inspClass } from './colorkey.js';
 
 let openStack = [];
 
@@ -389,10 +390,11 @@ function listsSection() {
       change(`/lists/${name}`, input.value, (r) => `${r.value} added to ${heading.toLowerCase()}`, name);
     };
     const mine = state.meta.added[name];
+    const chipColor = (v) => (name === 'locations' ? locClass(v) : name === 'inspectors' ? inspClass(v) : '');
     return h('tr', {},
       h('th', {}, heading),
       h('td', {}, h('div', { class: 'list-chips' }, state.meta[name].map((v) => (mine.includes(v)
-        ? h('span', { class: 'list-chip added' }, v, h('button', {
+        ? h('span', { class: `list-chip added ${chipColor(v)}`.trim() }, v, h('button', {
             title: `Remove ${v} (only while nothing uses it)`,
             onclick: () => change(`/lists/${name}/remove`, v, () => `${v} removed`),
           }, '✕'))
@@ -403,7 +405,8 @@ function listsSection() {
     setChildren(el,
       h('h4', {}, 'Lists'),
       h('div', { class: 'lead' },
-        'Add your own entries to the drop-downs. An entry is saved as soon as you add it — no need to press Save — and shows in slate grey. ',
+        'Add your own entries to the drop-downs. An entry is saved as soon as you add it — no need to press Save. ',
+        'New locations and inspection companies are each assigned a colour automatically; other added entries show in slate grey. ',
         'One you added can be removed (✕) while nothing uses it; the built-in ones stay. ',
         'A new movement type is treated like a vessel or barge: it needs a transport name and the inspector\'s final report. ',
         'A new grade counts as low sulphur. Tanks and T4 numbers stay with BOSTCO.'),

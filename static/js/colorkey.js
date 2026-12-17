@@ -1,6 +1,6 @@
 // Colour coding helpers. The colours themselves live in static/css/colors.css (one palette for every view);
 // this module only hands out the class names and builds the "Colour key" pop-up.
-import { h, sentenceCase, stageName } from './util.js';
+import { h, sentenceCase, stageName, hasLocation } from './util.js';
 import { state } from './state.js';
 
 /** "TANK TRANSFER" -> "TANK-TRANSFER", "N/A" -> "N-A": the tail of a colour class name. */
@@ -18,9 +18,31 @@ export function typeChip(movementType, extraClass = '') {
   return h('span', { class: `mtype mtype-${slug(movementType)} ${extraClass}`.trim() }, sentenceCase(movementType));
 }
 
-/** Class that gives a location tag the Excel schedule's colour for that location. */
+const BUILT_IN_LOCATIONS = new Set(['BOSTCO', 'HOFTI', 'MT AIRY', 'FREEPORT', 'ROCKY POINT', 'BOOKOUT']);
+const BUILT_IN_INSPECTORS = new Set(['AMSPEC', 'NMK', 'CAMIN', 'INTERTEK', 'INSPECTORATE', 'SGS', 'N/A']);
+const CUSTOM_PALETTE_SIZE = 12;
+
+function customSlot(listName, value) {
+  const added = state.meta?.added?.[listName] || [];
+  const idx = added.indexOf(value);
+  if (idx >= 0) return idx % CUSTOM_PALETTE_SIZE;
+  let hash = 0;
+  for (const ch of String(value || '')) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return hash % CUSTOM_PALETTE_SIZE;
+}
+
+/** Class that gives a location tag or cell its colour (Excel schedule colour for built-ins, assigned colour for added). */
 export function locClass(location) {
-  return `loc-${slug(location)}`;
+  const v = String(location || '').trim().toUpperCase();
+  if (!v || BUILT_IN_LOCATIONS.has(v)) return `loc-${slug(v)}`;
+  return `loc-custom-${customSlot('locations', v)}`;
+}
+
+/** Class that gives an inspector cell or chip its colour (Excel schedule colour for built-ins, assigned colour for added). */
+export function inspClass(inspector) {
+  const v = String(inspector || '').trim().toUpperCase();
+  if (!v || BUILT_IN_INSPECTORS.has(v)) return `insp-${slug(v)}`;
+  return `insp-custom-${customSlot('inspectors', v)}`;
 }
 
 /** Grade with its colour swatch (LSFO orange, HSFO blue, as on the tank columns). */
@@ -37,7 +59,7 @@ export function openFields(m, today) {
   const transport = (m.transport || '').trim().toUpperCase();
   return {
     transport: pre && needsTransport(m.movement_type) && (!transport || transport === 'TBN'),
-    t4: pre && m.location === 'BOSTCO' && m.movement_type !== 'BOOKOUT' && !(m.t4_number || '').trim(),
+    t4: pre && hasLocation(m, 'BOSTCO') && m.movement_type !== 'BOOKOUT' && !(m.t4_number || '').trim(),
     linkage: !!today && m.move_date <= today && !(m.linkage || '').trim(),
   };
 }
@@ -54,11 +76,15 @@ export function incotermTip(code) {
 const sw = (cls, text) => h('div', { class: 'ck-row' }, h('span', { class: `ck-sw ${cls}` }), h('span', {}, text));
 const group = (title, ...rows) => h('div', { class: 'ck-group' }, h('div', { class: 'ck-title' }, title), rows);
 // One chip per entry of a drop-down list, in its colour; entries added in Settings follow the built-in ones.
-const fills = (prefix, list) => h('div', { class: 'ck-chips' }, state.meta[list].map((v) =>
-  h('span', {
-    class: isAdded(list, v) ? 'ck-fill added' : `ck-fill ${prefix}-${slug(v)}`,
+const fills = (prefix, list) => h('div', { class: 'ck-chips' }, state.meta[list].map((v) => {
+  const cls = list === 'locations' ? `ck-fill ${locClass(v)}`
+    : list === 'inspectors' ? `ck-fill ${inspClass(v)}`
+    : isAdded(list, v) ? 'ck-fill added' : `ck-fill ${prefix}-${slug(v)}`;
+  return h('span', {
+    class: cls,
     title: list === 'incoterms' ? incotermTip(v) || null : null,
-  }, v)));
+  }, v);
+}));
 
 /** The same key is used on the board and in the help dialog. */
 export function colorKeyBody() {
@@ -93,7 +119,10 @@ export function colorKeyBody() {
           h('span', { class: 'ind-tag adj-tag', title: 'Viscosity price slider' }, 'V'),
           h('span', { class: 'ind-tag adj-tag', title: 'Flash point price slider' }, 'F'))),
       h('div', { class: 'ck-note' }, 'Yellow, green, orange linkage, and the grade, type, location, incoterm and inspector colours follow the Excel schedule. Stage and deal side are Scylla\'s own. ',
-        Object.values(state.meta.added || {}).some((list) => list.length) ? 'Entries added in Settings are slate grey.' : null)));
+        (state.meta.added?.locations?.length || state.meta.added?.inspectors?.length)
+          ? 'Added locations and inspectors are each assigned a colour automatically. ' : null,
+        ['movement_types', 'grades', 'incoterms', 'doc_types'].some((k) => state.meta.added?.[k]?.length)
+          ? 'Other entries added in Settings are slate grey.' : null)));
 }
 
 /** "Colour key" button with a pop-up panel, for the bar above the schedule. */

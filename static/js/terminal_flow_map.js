@@ -3,7 +3,7 @@
 // Every pipe is one straight lane, every tank taps in at its own manifold, every dock sits at the east end of
 // the lines that feed it. The picture answers one question: where is oil moving, and through which pipe.
 // No tank volumes here (they are on the Tanks tab). Schematic, not to scale.
-import { h, svg, fmtDate, fmtDay, addDays } from './util.js';
+import { h, svg, fmtDate, fmtDay, addDays, hasLocation } from './util.js';
 import { renderSiteMapSvg } from './terminal_site_map.js';
 
 const VIEW_W = 960;
@@ -305,7 +305,7 @@ export function renderOilFlowMap(ctx) {
 
   const dayFlows = activeMoves.map((m) => computeFlow(m, flowCtx)).filter(Boolean);
   const focusMove = highlightMoveId ? ((data.gantt_movements || []).find((m) => m.id === highlightMoveId) || null) : null;
-  const focusFlow = focusMove && focusMove.location === 'BOSTCO' ? computeFlow(focusMove, flowCtx) : null;
+  const focusFlow = focusMove && hasLocation(focusMove, 'BOSTCO') ? computeFlow(focusMove, flowCtx) : null;
   const shown = focusFlow ? [focusFlow] : dayFlows;
   const exploring = !focusFlow && (selectedTankId || selectedCorridor);
   const dim = Boolean(focusFlow || exploring);

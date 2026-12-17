@@ -195,6 +195,7 @@ export function openCarrierPickerModal({ ctx, blends = [], excludeBlendId = null
               : null;
             onAddStream?.({
               source_kind: m.unit_type,
+              scheduled_movement_id: m.movement_id,
               source_ref: m.move_code,
               source_evidence: matchAvg ? 'historical_average' : 'unknown',
               predicted: !!matchAvg,

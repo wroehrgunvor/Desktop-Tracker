@@ -4,7 +4,7 @@
 import { api, get, post, put, del, download } from './api.js';
 import { postBus, onBus, hasOpenPeer } from './bus.js';
 import { state, on, refreshBoard } from './state.js';
-import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, options, toast, parseNumber } from './util.js';
+import { h, setChildren, fmtNum, fmtSigned, fmtDate, fmtDay, options, toast, parseNumber, hasLocation } from './util.js';
 import { openModal, confirmDialog } from './modals.js';
 import { renderOilFlowMap } from './terminal_flow_map.js';
 import { reviewSource, showImportResult } from './import_review.js';
@@ -337,7 +337,7 @@ function moveTouchesDate(m, dayIso) {
 }
 
 function activeMapMovements() {
-  const bostcoMoves = (data.gantt_movements || []).filter((m) => m.location === 'BOSTCO');
+  const bostcoMoves = (data.gantt_movements || []).filter((m) => hasLocation(m, 'BOSTCO'));
   if (mapScope === 'window') return bostcoMoves;
   return bostcoMoves.filter((m) => moveTouchesDate(m, mapDate));
 }
@@ -402,7 +402,7 @@ function renderSwimlaneSchedule() {
       title: 'Dashed amber = waiting for a berth · solid = pumping · dotted = line waiting for a stripper · hatched = line strip · thin green = receiving tank settling (4 h)',
     }, '░ Wait · █ Pump · ▨ Strip · ▁ Settle'));
 
-  const alerts = (data.active_alerts || []).filter((a) => !ganttLoc || a.location === ganttLoc);
+  const alerts = (data.active_alerts || []).filter((a) => !ganttLoc || hasLocation(a, ganttLoc));
   let alertStrip = null;
   if (alerts.length) {
     alertStrip = h('details', { class: 'tm-alerts-drawer', ...(alertsOpen ? { open: '' } : {}) },
@@ -422,7 +422,7 @@ function renderSwimlaneSchedule() {
   }
 
   const allMoves = (data.gantt_movements || []).filter((m) => {
-    if (ganttLoc && m.location !== ganttLoc) return false;
+    if (ganttLoc && !hasLocation(m, ganttLoc)) return false;
     if (selectedTankId && !(m.tanks || []).includes(selectedTankId)) return false;
     if (selectedCorridor && m.execution?.corridor_id !== selectedCorridor) return false;
     return true;
@@ -459,11 +459,11 @@ function renderSwimlaneSchedule() {
   const groups = [];
   const placed = new Set();
   for (const lane of SWIMLANES) {
-    const rows = allMoves.filter((m) => m.location === 'BOSTCO' && !placed.has(m.id) && lane.match(m.execution || {}));
+    const rows = allMoves.filter((m) => hasLocation(m, 'BOSTCO') && !placed.has(m.id) && lane.match(m.execution || {}));
     rows.forEach((m) => placed.add(m.id));
     if (rows.length) groups.push({ label: lane.label, rows });
   }
-  const nonBostco = allMoves.filter((m) => m.location !== 'BOSTCO');
+  const nonBostco = allMoves.filter((m) => !hasLocation(m, 'BOSTCO'));
   if (nonBostco.length) {
     groups.push({ label: 'Other terminals', rows: nonBostco });
   }
@@ -500,7 +500,7 @@ function renderSwimlaneSchedule() {
     else if (m.status === 'warning') tone += ' warn';
 
     const titleTxt = m.transport && m.transport !== 'TBN' ? m.transport : (m.counterparty || m.description || m.move_code);
-    const tanksTxt = (m.tanks || []).length ? m.tanks.join(', ') : (m.location !== 'BOSTCO' ? m.location : 'no shore tank');
+    const tanksTxt = (m.tanks || []).length ? m.tanks.join(', ') : (!hasLocation(m, 'BOSTCO') ? m.location : 'no shore tank');
     const stripTip = ex.stripper
       ? `\nLine strip ${ex.strip_is_actual ? `${fmtNum(ex.strip_hours, 1)}h (actual)` : `${fmtNum(ex.strip_nominal_hours, 1)}h planned`}${ex.strip_wait_hours ? `, after waiting ${fmtNum(ex.strip_wait_hours, 1)}h for a stripper` : ''}`
       : '';
@@ -571,7 +571,7 @@ function renderContextualInspector() {
   if (mv) {
     const ex = mv.execution || {};
     const cor = corMap[ex.corridor_id] || null;
-    const isBostco = mv.location === 'BOSTCO';
+    const isBostco = hasLocation(mv, 'BOSTCO');
     const corOpts = [
       ['', `Auto (${ex.corridor_name || 'detect'})`],
       ...corridors.map((c) => [c.id, `${c.short_name}${c.service === 'LSFO' ? ' · LSFO only' : ''}`]),
@@ -728,7 +728,7 @@ function renderDelaySubview() {
   qInp.addEventListener('input', () => { delaySearch = qInp.value; render(); });
 
   const filtered = delays.filter((d) => {
-    if (delayLocFilter && d.location !== delayLocFilter) return false;
+    if (delayLocFilter && !hasLocation(d, delayLocFilter)) return false;
     if (delayCatFilter && d.category !== delayCatFilter) return false;
     if (delaySearch.trim()) {
       const q = delaySearch.trim().toLowerCase();
@@ -944,7 +944,7 @@ function renderPortalSubview() {
     : null;
 
   const bostcoMoveChoices = [['', '— Unlinked —']];
-  for (const m of [...(state.board?.movements || [])].filter((x) => x.location === 'BOSTCO').reverse()) {
+  for (const m of [...(state.board?.movements || [])].filter((x) => hasLocation(x, 'BOSTCO')).reverse()) {
     bostcoMoveChoices.push([
       String(m.id),
       `${m.move_code} (${fmtDate(m.move_date)}) · ${(m.transport || m.description || m.movement_type).slice(0, 28)}`,
@@ -1127,7 +1127,7 @@ function renderScadaAndShellElements() {
   });
 
   const bostcoMoveChoices = [['', '— Unlinked —']];
-  for (const m of [...(state.board?.movements || [])].filter((x) => x.location === 'BOSTCO').reverse()) {
+  for (const m of [...(state.board?.movements || [])].filter((x) => hasLocation(x, 'BOSTCO')).reverse()) {
     bostcoMoveChoices.push([String(m.id), `${m.move_code} (${fmtDate(m.move_date)}) · ${(m.transport || m.description || m.movement_type).slice(0, 30)}`]);
   }
 

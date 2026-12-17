@@ -32,8 +32,8 @@ from .blend_math import SEDIMENT_LABELS, VISC_TEMP_KEYS, synthetic_sediment
 from .constants import (
     API_MAX, API_MIN, BLEND_MODES, BLEND_SOURCE_KINDS, BLEND_STATUSES, BLEND_UNITS, BOSTCO_CORRIDOR_IDS,
     DELAY_CATEGORIES, DELAY_CATEGORY_LABELS, INCOTERM_INFO, SIDES, STAGES, UNIT_TYPES, UNITS,
-    api_from_sg, bbl_per_mt, default_bbl_per_unit, default_nominal_shell, default_unit_type, linkage_list, parse_term,
-    t4_list,
+    api_from_sg, bbl_per_mt, default_bbl_per_unit, default_nominal_shell, default_unit_type,
+    inspector_list, linkage_list, location_list, parse_term, primary_location, t4_list,
 )
 
 log = logging.getLogger("tracker.api")
@@ -253,6 +253,11 @@ def _enum(values, nullable=True):
     return ("enum", values, nullable)
 
 
+def _enum_list(values, nullable=True):
+    """One or more entries of a Settings list, stored together as 'A / B'."""
+    return ("enum_list", values, nullable)
+
+
 FIELDS = {
     "movements": {
         "move_date": ("date", None, False),
@@ -261,12 +266,12 @@ FIELDS = {
         "stage": _enum(STAGES, False),
         "is_potential": ("bool", None, False),
         "movement_type": _enum("movement_types", False),
-        "location": _enum("locations", False),
+        "location": _enum_list("locations", False),
         "description": ("text", None, True),
         "transport": ("text", None, True),
         "t4_number": ("t4s", None, True),
         "linkage": ("linkages", None, True),
-        "inspector": _enum("inspectors"),
+        "inspector": _enum_list("inspectors"),
         "notes": ("text", None, True),
         "corridor_id": _enum(BOSTCO_CORRIDOR_IDS, True),
         "depends_on_id": ("int", None, True),
@@ -393,6 +398,17 @@ def clean(table: str, data: dict, required=()) -> dict:
                 value = " / ".join(t4_list(value)) or None
             elif kind == "linkages":  # as many numbers as the movement needs, kept as "A / B / C"
                 value = " / ".join(linkage_list(value)) or None
+            elif kind == "enum_list":
+                items = location_list(value) if values == "locations" else inspector_list(value)
+                if not items:
+                    if not nullable:
+                        raise HTTPException(422, f"'{key}' is required")
+                    value = None
+                else:
+                    for item in items:
+                        if not (lists.allowed(values, item) if isinstance(values, str) else item in values):
+                            raise ValueError
+                    value = " / ".join(items)
             elif kind == "enum":
                 value = str(value) if values in (STAGES, DELAY_CATEGORIES) or values in lists.KEEPS_CASE else str(value).upper()
                 if not (lists.allowed(values, value) if isinstance(values, str) else value in values):
@@ -4156,6 +4172,7 @@ def charybdis_context(on: str | None = None, exclude_movement_id: int | None = N
                     "grade": d.get("grade"),
                     "contract_qty": d.get("contract_qty"),
                     "contract_unit": d.get("contract_unit"),
+                    "contract_bbl": domain.deal_bbl(d),
                     "is_platts_window": bool(d.get("is_platts_window")),
                     "platts_spec": d.get("platts_spec"),
                     "api_slider": bool(d.get("api_slider")),
@@ -4275,7 +4292,7 @@ def charybdis_from_movement(movement_id: int):
         "name": f"{m['move_code']} · {m.get('description') or (primary_deal.get('counterparty') if primary_deal else 'Blend')}",
         "blend_mode": "in_tank" if is_transfer else "inline_out",
         "target_date": m["move_date"],
-        "location": m["location"],
+        "location": primary_location(m["location"]),
         "target_grade": primary_deal.get("grade") if primary_deal else "LSFO",
         "spec_profile": profile_code,
         "receiving_tank_id": recv_tank_id,
@@ -4959,7 +4976,9 @@ def charybdis_staged_materialize(payload: dict = Body(...)):
     plan = pooling.normalize_staged_plan(enriched)
     ev = pooling.evaluate_staged_plan(plan)
     if ev["summary"]["parcel_gross_bbl"] <= 1e-6:
-        raise HTTPException(422, "Set positive draws or bypass volumes before saving linked blends.")
+        raise HTTPException(422, "Set positive tank draws or shore-loop volumes before saving linked blends.")
+    if ev["ledger_issues"]:
+        raise HTTPException(422, ev["ledger_issues"][0])
 
     base_name = plan["name"] or "Staged Blend Plan"
     default_date = plan["target_date"] or t.isoformat()
@@ -4982,7 +5001,7 @@ def charybdis_staged_materialize(payload: dict = Body(...)):
         with _writing(conn):
             for l, p in enumerate(pools):
                 pr = ev["pools"][l]
-                if pr["post_receipt_gross_bbl"] <= 1e-6:
+                if pr["receipts_bbl"] <= 0 and pr["draw_bbl"] <= 0:
                     continue
                 is_real_tank = bool(conn.execute("SELECT 1 FROM tanks WHERE id=?", (p["tank_id"],)).fetchone())
                 stage1_comps: list[dict] = []
@@ -5106,7 +5125,7 @@ def charybdis_staged_materialize(payload: dict = Body(...)):
                             "source_blend_id": f.get("source_blend_id"),
                             "source_forecast_id": f.get("source_forecast_id"),
                             "source_evidence": f.get("source_evidence"),
-                            "label": f"{f['label']} (Bypass)",
+                            "label": f"{f['label']} (Shore loop)",
                             "volume_bbl": round(z_ij, 2),
                             "input_qty": round(z_ij, 2),
                             "input_unit": "BBL",
@@ -5133,7 +5152,7 @@ def charybdis_staged_materialize(payload: dict = Body(...)):
                     "econ_sliders": pr_cfg["econ_sliders"],
                     "model_config": pr_cfg["model_config"],
                     "notes": (
-                        f"Staged Plan outgoing parcel ({pr_cfg['name']}) linked to {', '.join(used_codes) or 'direct streams'}. "
+                        f"Staged Plan outgoing parcel ({pr_cfg['name']}) linked to {', '.join(used_codes) or 'shore-loop supplies'}. "
                         f"Ending intermediate stock: {ev['summary']['total_ending_bbl']:,.0f} bbl."
                     ),
                     "components": parcel_comps,

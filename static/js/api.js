@@ -3,7 +3,10 @@ import { postBus } from './bus.js';
 /** One id per window, so the change feed can tell this window's own saves from everybody else's. */
 export const CLIENT = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
-const QUIET_MUTATION_PREFIXES = ['/heartbeat', '/backup', '/export', '/session', '/charybdis/calc/'];
+const QUIET_MUTATION_PREFIXES = [
+  '/heartbeat', '/backup', '/export', '/session', '/charybdis/calc/',
+  '/charybdis/staged/evaluate', '/charybdis/staged/optimize',
+];
 
 let reloading = false;
 

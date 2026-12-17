@@ -153,6 +153,44 @@ export function linkageList(text) {
   return out;
 }
 
+const NA_TOKEN = '\u0000NA\u0000';
+
+function splitMultiList(text) {
+  if (Array.isArray(text)) {
+    const out = [];
+    for (const item of text) {
+      const v = String(item || '').trim().toUpperCase().replace(/\s+/g, ' ');
+      if (v && !out.includes(v)) out.push(v);
+    }
+    return out;
+  }
+  const s = String(text || '').trim().toUpperCase().replace(/\bN\/A\b/g, NA_TOKEN);
+  if (!s) return [];
+  const out = [];
+  for (const part of s.split(/[/,;\n]+/)) {
+    const v = part.replaceAll(NA_TOKEN, 'N/A').trim().replace(/\s+/g, ' ');
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+/** Locations on a movement ("BOSTCO / HOFTI"), in order, each once. app/constants.py has the same rule. */
+export function locationList(text) {
+  return splitMultiList(text);
+}
+
+/** Inspection companies on a movement ("AMSPEC / NMK"), in order, each once ("N/A" stays intact).
+ *  app/constants.py has the same rule. */
+export function inspectorList(text) {
+  return splitMultiList(text);
+}
+
+/** True when `location` is among the movement's locations. */
+export function hasLocation(mOrText, location) {
+  const raw = typeof mOrText === 'string' ? mOrText : mOrText?.location;
+  return locationList(raw).includes(String(location || '').trim().toUpperCase());
+}
+
 export function sentenceCase(s) {
   return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : '';
 }

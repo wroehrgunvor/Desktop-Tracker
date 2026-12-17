@@ -1049,7 +1049,8 @@ export function initCharybdis() {
     stagedCtrl = createStagedPlanController({
       getCtx: () => ctx,
       getBlends: () => blendsList,
-      onRefreshContext: (d) => fetchContext(d, null).catch(() => {}),
+      onRefreshContext: (d) => loadStudioContext(d, null),
+      onPickFile: () => filePicker.click(),
       onMaterialized: async (res) => {
         await refreshBoard();
         await loadBlendsLibrary();
@@ -1171,17 +1172,22 @@ function normalizeTankCoaToLastLab(tk) {
 let contextSeq = 0;
 async function fetchContext(dateIso, excludeMoveId = null) {
   const request = ++contextSeq;
+  const next = await loadStudioContext(dateIso, excludeMoveId);
+  if (request === contextSeq) ctx = next;
+  return ctx;
+}
+
+// Staged campaigns can use a different projection date from the workbench draft.
+async function loadStudioContext(dateIso, excludeMoveId) {
   const q = new URLSearchParams();
   if (dateIso) q.set('on', dateIso);
   if (excludeMoveId != null && excludeMoveId !== '') q.set('exclude_movement_id', String(excludeMoveId));
   const qs = q.toString();
-  const next = await get(`/charybdis/context${qs ? `?${qs}` : ''}`);
-  if (request !== contextSeq) return ctx;
-  ctx = next;
-  for (const prof of (ctx?.profiles || [])) {
+  const snapshot = await get(`/charybdis/context${qs ? `?${qs}` : ''}`);
+  for (const prof of (snapshot?.profiles || [])) {
     if (prof.envelope?.api_min === 11.3) prof.envelope.api_min = 11.2;
   }
-  for (const tk of (ctx?.tanks || [])) {
+  for (const tk of (snapshot?.tanks || [])) {
     normalizeTankCoaToLastLab(tk);
     if (tk.critical_heel == null) {
       const g = Number(tk.gross_safe_fill || 0);
@@ -1194,7 +1200,7 @@ async function fetchContext(dateIso, excludeMoveId = null) {
       tk.unpumpable_heel_bbl = Math.round(Math.min(bal, tk.critical_heel) * 10) / 10;
     }
   }
-  return ctx;
+  return snapshot;
 }
 
 export async function showCharybdis() {
@@ -4181,6 +4187,7 @@ function fixStreamPairIndices() {
 
 async function handleSpotCoaFile(file) {
   try {
+    const staged = subMode === 'staged' ? stagedCtrl?.getPlan() : null;
     const form = new FormData();
     form.append('file', file, file.name);
     const parsed = await api('/charybdis/calc/parse-coa', { method: 'POST', form });
@@ -4195,6 +4202,14 @@ async function handleSpotCoaFile(file) {
       specs: parsed.specs || [],
     };
     ensureBaseSpecs(spotComp);
+    if (staged) {
+      if (stagedCtrl.getPlan() !== staged || subMode !== 'staged') {
+        toast('Plan changed while reading the assay. Add it again to the intended plan.', { kind: 'warn' });
+        return;
+      }
+      stagedCtrl.addFeed({ ...spotComp, volume_bbl: parsed.volume_bbl ?? 0 });
+      return;
+    }
     if (!isCharybdisPopout()) {
       const nextDraft = { ...freshDraft(ctx?.today), components: [...draft.components, spotComp] };
       popoutCharybdis({ handoffDraft: nextDraft });
@@ -4590,6 +4605,13 @@ function renderStudioLibrary() {
 function renderStudioTopBar() {
   const savedCount = blendsList.filter((b) => b.status !== 'archived').length;
   const hl = evalRes?.headline || {};
+  const exportBtn = document.getElementById('btn-export');
+  if (exportBtn && isCharybdisPopout()) {
+    const label = subMode === 'staged' ? 'Export Plan .xlsx' : 'Export Blend .xlsx';
+    exportBtn.querySelector('span').textContent = label;
+    exportBtn.setAttribute('aria-label', label);
+    exportBtn.title = subMode === 'staged' ? 'Download the visible plan, transfers, tank balances and quality checks' : 'Download an Excel Blend Sheet';
+  }
 
   setChildren(els.modeBar,
     h('div', { class: 'coa-seg' },
@@ -4599,7 +4621,7 @@ function renderStudioTopBar() {
       }, 'Blending Studio'),
       h('button', {
         class: `coa-seg-btn ${subMode === 'staged' ? 'active' : ''}`,
-        title: 'Multi-stage pooling & joint optimization (Incoming Supplies → Intermediate Tanks → Final Parcel)',
+        title: 'Route supplies through shore tanks to multiple outgoing parcels',
         onclick: () => { subMode = 'staged'; renderStudioAll(); },
       }, 'Staged Plan'),
       h('button', {
@@ -7066,7 +7088,10 @@ function buildStudioWorkbook({ draft, evalRes, blendsList, ctx, hubOnly = false 
     ];
     sheets.push([`Shore Tanks (${snapDate.slice(0, 10)})`, buildSheetXml(tRows, [9, 9, 17, 22, 18, 16, 14, 16, 14, 13, 10, 12, 12, 11, 11, 11])]);
   }
+  return workbookBytes(sheets);
+}
 
+function workbookBytes(sheets) {
   const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
     + `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
     + `<numFmts count="1"><numFmt numFmtId="164" formatCode="0.0%"/></numFmts>`
@@ -7130,6 +7155,20 @@ function buildStudioWorkbook({ draft, evalRes, blendsList, ctx, hubOnly = false 
 
 export async function exportCharybdisXlsx() {
   const inPopout = isCharybdisPopout();
+  if (inPopout && subMode === 'staged') {
+    const { title, tabs, date, preview } = stagedCtrl.exportSheet();
+    const sheets = tabs.map(([name, headers, data]) => {
+      const rows = [{ s: 1, cells: title }, { s: 3, cells: headers }, ...data.map(cells => ({ cells }))];
+      const widths = headers.map((_, i) => Math.min(65, rows.reduce((w, r) => Math.max(w, String(r.cells[i] ?? '').length + 4), 15)));
+      return [name, buildSheetXml(rows, widths)];
+    });
+    const filename = `Charybdis_${preview ? 'Proposal' : 'Plan'}_${date}.xlsx`;
+    triggerBlobDownload(new Blob([workbookBytes(sheets)], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }), filename);
+    toast(`Exported ${filename}`);
+    return filename;
+  }
   const hubOnly = !inPopout || subMode === 'library';
   const dateRef = hubOnly ? (hubState.snapshotDate || ctx?.target_date || state.meta?.today || '') : (draft.target_date || state.meta?.today || '');
   const slugRaw = hubOnly ? 'Hub_Blends' : (draft.blend_code || draft.name || 'Blend_Study');

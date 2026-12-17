@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from . import bostco, bostco_dock_log, lists, platts_specs
 from .constants import (
     FINAL_REPORT, INCOTERM_INFO, PRE_GAUGE_STAGES, SEA_INCOTERMS, SEA_TO_ANY_INCOTERM, STAGES, contract_bbl,
-    default_bbl_per_unit, default_critical_heel, grade_family,
+    default_bbl_per_unit, default_critical_heel, grade_family, has_location, primary_location,
 )
 
 MISMATCH_TOL = 0.10
@@ -545,7 +545,7 @@ def analyze(ds: Dataset, today: date, settings: dict) -> tuple[dict[int, list[di
         day = parse_date(m["move_date"])
         legs = ds.legs.get(mid, [])
         pos = deal_position(ds, mid)
-        bostco_physical = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+        bostco_physical = has_location(m, "BOSTCO") and m["movement_type"] != "BOOKOUT"
 
         # Tank limit breach (projected, i.e. today or later): what the tank holds right after this movement, taking
         # the day's movements in the order they are listed. So a tank that goes over in the course of a day is
@@ -657,7 +657,7 @@ def in_closeout(ds: Dataset, m: dict, today: date) -> bool:
     day = parse_date(m["move_date"])
     if day > today:
         return False
-    if m["location"] != "BOSTCO" or not is_physical(m):
+    if not has_location(m, "BOSTCO") or not is_physical(m):
         return day < today
     legs = ds.legs.get(m["id"], [])
     return bool(m["stage"] in ("Gauged", "Actualized") or m.get("completed_at")
@@ -672,7 +672,7 @@ def paperwork_gaps(ds: Dataset, m: dict) -> list[str]:
         missing.append("Linkage")
     legs = ds.legs.get(m["id"], [])
     sides = {d["side"] for d in ds.deals.get(m["id"], []) if d["side"] in ("BUY", "SELL")}
-    shore_expected = m["location"] == "BOSTCO" and is_physical(m) and (
+    shore_expected = has_location(m, "BOSTCO") and is_physical(m) and (
         len(sides) == 1 or m["movement_type"] == "TANK TRANSFER")
     if any(leg["actual_bbl"] is None for leg in legs) or (not legs and shore_expected):
         missing.append("Actual bbl")
@@ -688,7 +688,7 @@ def stage_checklist(ds: Dataset, m: dict) -> list[dict]:
     mid = m["id"]
     deals = ds.deals.get(mid, [])
     legs = ds.legs.get(mid, [])
-    bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+    bostco = has_location(m, "BOSTCO") and m["movement_type"] != "BOOKOUT"
     physical = is_physical(m)
     transport = (m.get("transport") or "").strip()
     pos = deal_position(ds, mid)
@@ -755,7 +755,7 @@ def incoterm_reminders(ds: Dataset, m: dict) -> list[dict]:
     if not is_physical(m):
         return []
     laycan = parse_date(m.get("window_start")) or parse_date(m["move_date"])
-    bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+    bostco = has_location(m, "BOSTCO") and m["movement_type"] != "BOOKOUT"
     mtype = m.get("movement_type") or ""
     transport = (m.get("transport") or "").strip()
     vessel_named = bool(transport) and transport.upper() != "TBN"
@@ -968,7 +968,7 @@ def todo(ds: Dataset, today: date, warnings: dict[int, list[dict]], since: date 
                                f"{key}:leg{d['id']}") for box, key, name, hint in ADJUSTMENTS if d.get(box)]
         elif m["stage"] != "Actualized":
             laycan = parse_date(m.get("window_start")) or day
-            bostco = m["location"] == "BOSTCO" and m["movement_type"] != "BOOKOUT"
+            bostco = has_location(m, "BOSTCO") and m["movement_type"] != "BOOKOUT"
             covered = set()  # checklist items the incoterm already words, with whose job they are
             for reminder in incoterm_reminders(ds, m) if is_physical(m) else ():
                 rule_tip = (f"{reminder['incoterm']} — {reminder['name']}: {reminder['summary']}"
@@ -1476,7 +1476,7 @@ def term_summary(ds: Dataset, month: str | None = None, include_archived: bool =
             "last_lifting_qty": latest.get("contract_qty") if latest else None,
             "last_lifting_unit": latest.get("contract_unit") if latest else None,
             "default_movement_type": latest["movement_type"] if latest else "BARGE",
-            "default_location": latest["location"] if latest else "BOSTCO",
+            "default_location": primary_location(latest["location"]) if latest else "BOSTCO",
             "last_date": latest["move_date"] if latest else "",
             "total_bbl": sum(x["bbl_equiv"] or 0 for x in lifts),
             "missing_numbers": sorted(set(range(1, max(numbers) + 1)) - set(numbers)) if numbers else [],
